@@ -1,0 +1,75 @@
+# 复制为 config.yaml（或通过 KW_CONFIG=config.yaml 指定），环境变量 KW_* 会覆盖本文件。
+
+workspace: workspace
+# raw_dir: workspace/raw
+
+# 单批目标 token 数（建议 15000~30000；中文约 1.5~2.0 字/token，英文约 3.5 字符/token）
+batch_tokens: 22000
+chars_per_token: 2.0
+
+# 根据本地 GPU 显存与 KV Cache 容量调整并发度（建议 2~4）
+max_concurrency: 3
+concurrency_mode: overlay   # overlay（推荐，零写冲突） | shared_lock（Phase 2 预留）
+retries: 1
+abort_on_analyzer_failure: false
+resolve_limit: 10
+git_snapshots: true
+language: zh                # zh | en
+
+# 自定义 Prompt 目录（可选）：只需在目录中放入你想覆盖的 .md 文件（如 steering.md、qa_system.md），
+# 其余未提供的文件会自动回退到内置 prompts/ 目录
+# prompts_dir: my_prompts
+
+# 业务语料背景（会注入 extractor / resolver 提示词）
+domain_context: "，面向研发团队的技术文档（PRD、方案设计、架构/接口文档）与会议纪要"
+
+# 自定义抽取的实体类型（支持「类型: 中文说明」映射，也支持简单列表 [service, api, ...]）
+entity_types:
+  system: 完整业务系统或子平台
+  service: 独立部署的后端服务/微服务
+  module: 服务内部核心模块或组件
+  feature: 业务功能/需求特性
+  api: 对外或跨服务核心接口
+  data_model: 核心数据表、消息结构或领域模型
+  decision: 重要架构或方案决策（ADR）
+  team: 研发/产品/运维团队
+  person: 负责人/Owner
+  milestone: 关键版本或上线里程碑
+
+# 开启后，write_file 写入 entities/ 时会强校验 metadata.type 必须在上述列表中（不通过则当场拒绝并提示模型修正）
+strict_entity_types: true
+
+limits:
+  max_steps: 40
+  repeat_threshold: 3
+  max_json_errors: 2
+  tool_result_max_chars: 12000
+  context_budget_chars: 140000
+  keep_recent_tool_results: 6
+
+# 默认自部署 OpenAI 兼容端点（vLLM / SGLang / Ollama 等）
+# 注意：推理服务务必开启 --enable-auto-tool-choice + 匹配的 --tool-call-parser，以及 Prefix Caching
+default_model:
+  base_url: http://localhost:8000/v1
+  api_key: EMPTY
+  model: qwen3-32b
+  temperature: 0.2
+  max_tokens: 4096
+  timeout_s: 600
+  # 对 Qwen3 等支持思考开关的模型，Extract/Analyze/QA 建议关闭思考以降低高频工具调用延迟：
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+
+# 按角色覆盖模型（复刻官方 Haiku + Sonnet 分层思路）
+models:
+  extract: {}
+  analyze: {}
+  qa: {}
+  resolve:
+    # 可路由到更强模型或开启推理模式
+    # model: qwen3-235b-a22b
+    max_tokens: 6144
+  organize:
+    # model: qwen3-235b-a22b
+    max_tokens: 8192

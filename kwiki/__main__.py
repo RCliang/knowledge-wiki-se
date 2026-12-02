@@ -1,0 +1,97 @@
+"""CLI entry point: python -m kwiki <preprocess | build | query | lint>."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+from pathlib import Path
+
+from . import lint, preprocess, query
+from .config import load_config
+from .pipeline import Pipeline, PipelineAborted
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="kwiki", description="Self-hosted knowledge wiki builder and Q&A.")
+    p.add_argument("-c", "--config", help="Path to config.yaml (or set KW_CONFIG)")
+    p.add_argument("-v", "--verbose", action="store_true")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("preprocess", help="Convert raw documents to provenance-stamped .txt and pack batches.")
+    sp.add_argument("--raw", help="Raw documents directory (default: cfg.raw)")
+
+    sb = sub.add_parser("build", help="Run the 5-stage wiki build pipeline.")
+    sb.add_argument("--resume", metavar="RUN_ID", help="Resume an interrupted run from checkpoint.json")
+    sb.add_argument("--skip-batching", action="store_true", help="Reuse existing workspace/data_room/batches/")
+
+    sq = sub.add_parser("query", help="Ask a read-only question against the wiki.")
+    sq.add_argument("question", help="Question to ask")
+    sq.add_argument("--json", action="store_true", help="Print full JSON result including token usage")
+
+    sl = sub.add_parser("lint", help="Sweep stubs (optional) and run static wiki_lint checks.")
+    sl.add_argument("--sweep-stubs", action="store_true", help="Delete MOVED TO stubs whose target exists")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    cfg = load_config(args.config)
+
+    if args.cmd == "preprocess":
+        raw = Path(args.raw) if args.raw else cfg.raw
+        docs = preprocess.preprocess_dir(raw, cfg.docs_dir)
+        batches = preprocess.batch_documents(docs, cfg.batch_chars)
+        dirs = preprocess.materialize_batches(batches, cfg.batches_dir)
+        print(f"Preprocessed {len(docs)} doc(s) -> {len(dirs)} batch(es) in {cfg.batches_dir}")
+        for d, b in zip(dirs, batches):
+            kb = sum(len(t) for _, t in b) / 1000
+            names = ", ".join(n for n, _ in b[:3]) + ("..." if len(b) > 3 else "")
+            print(f"  {d.name}: {len(b)} file(s), {kb:.1f} KB — {names}")
+        return 0
+
+    if args.cmd == "build":
+        try:
+            report = asyncio.run(
+                Pipeline(cfg).run(resume_run_id=args.resume, prepare_batches=not args.skip_batching)
+            )
+        except PipelineAborted as exc:
+            print(f"ABORTED: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1 if report.get("lint_blocking") else 0
+
+    if args.cmd == "query":
+        res = asyncio.run(query.ask(args.question, cfg))
+        if args.json:
+            print(json.dumps({
+                "status": res.status,
+                "answer": res.text,
+                "steps": res.steps,
+                "error": res.error,
+                "usage": res.usage.__dict__,
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(res.text if res.status != "failed" else f"ERROR: {res.error}")
+        return 0 if res.status != "failed" else 1
+
+    if args.cmd == "lint":
+        if args.sweep_stubs:
+            removed, left = lint.sweep_stubs(cfg.wiki_dir)
+            print(f"Stubs removed: {len(removed)}, left: {len(left)}")
+        allowed = frozenset(cfg.entity_type_names) if cfg.strict_entity_types else None
+        findings = lint.wiki_lint(lint.load_wiki(cfg.wiki_dir), allowed_entity_types=allowed)
+        print(lint.lint_summary(findings))
+        return 1 if lint.blocking_findings(findings) else 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,341 @@
+"""Local sandboxed file tools exposed to agents (replaces the Managed Agents toolset + memory store).
+
+Agents see a small virtual tree of *mounts*:
+
+    docs/   read-only source documents (one batch, or the whole corpus)
+    wiki/   the knowledge wiki; writable in build stages, read-only for Q&A
+
+A mount may carry an *overlay* directory (copy-on-write): reads fall through overlay -> base,
+writes land only in the overlay. Concurrent stages give each batch its own overlay, so peers can
+never overwrite each other; kwiki.merge folds the overlays back deterministically afterwards.
+
+Only five tools exist, on purpose (fewer tools -> fewer wrong picks by self-hosted models):
+list_dir, read_file, write_file, patch_file, grep_search. There is no delete: merges and renames
+leave a one-line "MOVED TO [[slug]]" stub that kwiki.lint.sweep_stubs removes after the run.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+from .lint import ROOT_FILES, SLUG_RULE, STUB, entity_type_of, frontmatter_of
+
+READ_DEFAULT_LINES = 200
+GREP_MAX_MATCHES = 100
+FREEFORM_ROOT = {"_index", "escalations", "escalations-lower-priority"}  # no frontmatter required
+PROTECTED = {"_schema.md"}  # seeded by the pipeline, never written by agents
+
+
+class ToolError(Exception):
+    """An error reported back to the model as the tool result (never raised past the runner)."""
+
+
+@dataclass
+class Mount:
+    name: str
+    base: Path
+    writable: bool = False
+    overlay: Path | None = None
+    validate_markdown: bool = False  # enforce frontmatter/slug rules on writes (the wiki)
+    allowed_entity_types: frozenset[str] | None = None  # if set, enforce metadata.type under entities/
+
+    def __post_init__(self):
+        self.base = Path(self.base).resolve()
+        self.base.mkdir(parents=True, exist_ok=True)
+        if self.overlay is not None:
+            self.overlay = Path(self.overlay).resolve()
+            self.overlay.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass
+class Sandbox:
+    mounts: dict[str, Mount]
+    written: set[str] = field(default_factory=set)  # virtual paths created or edited
+
+    # --- construction helpers --------------------------------------------------------------------
+    @classmethod
+    def of(cls, *mounts: Mount) -> "Sandbox":
+        return cls({m.name: m for m in mounts})
+
+    @property
+    def read_only(self) -> bool:
+        return not any(m.writable for m in self.mounts.values())
+
+    # --- path handling ---------------------------------------------------------------------------
+    def _split(self, vpath: str) -> tuple[Mount, PurePosixPath]:
+        raw = (vpath or "").strip().replace("\\", "/")
+        if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+            raise ToolError(f"use a relative path starting with one of {self._mount_names()}, not '{vpath}'")
+        parts = [p for p in PurePosixPath(raw).parts if p not in ("", ".")]
+        if not parts:
+            raise ToolError(f"path is empty; start with one of {self._mount_names()}")
+        if ".." in parts:
+            raise ToolError("'..' is not allowed in paths")
+        mount = self.mounts.get(parts[0])
+        if mount is None:
+            raise ToolError(f"unknown top-level directory '{parts[0]}'; available: {self._mount_names()}")
+        return mount, PurePosixPath(*parts[1:]) if len(parts) > 1 else PurePosixPath()
+
+    def _mount_names(self) -> str:
+        return ", ".join(f"{n}/" for n in self.mounts)
+
+    @staticmethod
+    def _inside(root: Path, rel: PurePosixPath) -> Path:
+        target = (root / rel).resolve()
+        if target != root and root not in target.parents:
+            raise ToolError("path escapes its directory")
+        return target
+
+    def _read_target(self, mount: Mount, rel: PurePosixPath) -> Path:
+        if mount.overlay is not None:
+            over = self._inside(mount.overlay, rel)
+            if over.exists():
+                return over
+        return self._inside(mount.base, rel)
+
+    def _write_target(self, mount: Mount, rel: PurePosixPath) -> Path:
+        if not mount.writable:
+            raise ToolError(f"{mount.name}/ is read-only")
+        if not str(rel) or str(rel) == ".":
+            raise ToolError("give a file path, not a directory")
+        root = mount.overlay if mount.overlay is not None else mount.base
+        return self._inside(root, rel)
+
+    def _iter_files(self, mount: Mount, rel: PurePosixPath):
+        """Yield (relative posix path, real path) for every file under rel, overlay shadowing base."""
+        seen: dict[str, Path] = {}
+        roots = [mount.base] + ([mount.overlay] if mount.overlay is not None else [])
+        for root in roots:  # later roots (the overlay) win
+            start = self._inside(root, rel)
+            if start.is_file():
+                seen[str(rel)] = start
+                continue
+            if not start.is_dir():
+                continue
+            for p in start.rglob("*"):
+                if p.is_file() and not p.name.endswith(".lock"):
+                    seen[p.relative_to(root).as_posix()] = p
+        yield from sorted(seen.items())
+
+    # --- the five tools --------------------------------------------------------------------------
+    def list_dir(self, path: str = ".") -> str:
+        if (path or ".").strip() in (".", "", "/"):
+            return "\n".join(
+                f"{n}/  ({'read-write' if m.writable else 'read-only'})" for n, m in self.mounts.items()
+            )
+        mount, rel = self._split(path)
+        entries: dict[str, str] = {}
+        roots = [mount.base] + ([mount.overlay] if mount.overlay is not None else [])
+        found_dir = False
+        for root in roots:
+            d = self._inside(root, rel)
+            if not d.is_dir():
+                continue
+            found_dir = True
+            for child in d.iterdir():
+                if child.name.endswith(".lock"):
+                    continue
+                if child.is_dir():
+                    entries[child.name + "/"] = "dir"
+                else:
+                    entries[child.name] = f"{child.stat().st_size} bytes"
+        if not found_dir:
+            raise ToolError(f"no such directory: {path}")
+        if not entries:
+            return f"{path} is empty"
+        return "\n".join(f"{name}  {info}" for name, info in sorted(entries.items()))
+
+    def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
+        mount, rel = self._split(path)
+        target = self._read_target(mount, rel)
+        if not target.is_file():
+            raise ToolError(f"no such file: {path} (use list_dir or grep_search to find it)")
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        start = max(1, int(start_line or 1))
+        end = int(end_line) if end_line else start + READ_DEFAULT_LINES - 1
+        end = min(end, total)
+        if total == 0:
+            return f"[{path}: empty file]"
+        if start > total:
+            raise ToolError(f"{path} has only {total} lines")
+        body = "\n".join(f"{i:>5}| {lines[i - 1]}" for i in range(start, end + 1))
+        more = f" — {total - end} more lines, continue with start_line={end + 1}" if end < total else ""
+        return f"[{path}: lines {start}-{end} of {total}{more}]\n{body}"
+
+    def write_file(self, path: str, content: str) -> str:
+        mount, rel = self._split(path)
+        if rel.name in PROTECTED:
+            raise ToolError(f"{path} is maintained by the pipeline; never edit it")
+        target = self._write_target(mount, rel)
+        content = _normalize_newlines(content)
+        if mount.validate_markdown:
+            _validate_wiki_file(rel, content, allowed_entity_types=mount.allowed_entity_types)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existed = self._read_target(mount, rel).exists()
+        target.write_text(content, encoding="utf-8")
+        self.written.add(f"{mount.name}/{rel.as_posix()}")
+        return f"{'overwrote' if existed else 'created'} {path} ({len(content.encode())} bytes)"
+
+    def patch_file(self, path: str, old_str: str, new_str: str) -> str:
+        mount, rel = self._split(path)
+        if rel.name in PROTECTED:
+            raise ToolError(f"{path} is maintained by the pipeline; never edit it")
+        source = self._read_target(mount, rel)
+        if not source.is_file():
+            raise ToolError(f"no such file: {path}; create it with write_file")
+        text = source.read_text(encoding="utf-8", errors="replace")
+        old_str, new_str = _normalize_newlines(old_str), _normalize_newlines(new_str)
+        if not old_str:
+            raise ToolError("old_str is empty; to append, pass the file's last line(s) as old_str")
+        count = text.count(old_str)
+        if count == 0:
+            raise ToolError("old_str not found; read_file the exact lines first (whitespace matters)")
+        if count > 1:
+            raise ToolError(f"old_str occurs {count} times; include more surrounding text to make it unique")
+        updated = text.replace(old_str, new_str, 1)
+        return self.write_file(path, updated).replace("overwrote", "patched", 1)
+
+    def grep_search(self, query: str, path: str = ".") -> str:
+        if not query:
+            raise ToolError("query is empty")
+        targets = (
+            [(m, PurePosixPath()) for m in self.mounts.values()]
+            if (path or ".").strip() in (".", "", "/")
+            else [self._split(path)]
+        )
+        needle = query.lower()
+        hits: list[str] = []
+        for mount, rel in targets:
+            for relpath, real in self._iter_files(mount, rel):
+                try:
+                    lines = real.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                for i, line in enumerate(lines, 1):
+                    if needle in line.lower():
+                        hits.append(f"{mount.name}/{relpath}:{i}: {line.strip()[:240]}")
+                        if len(hits) >= GREP_MAX_MATCHES:
+                            return "\n".join(hits) + f"\n[stopped at {GREP_MAX_MATCHES} matches; narrow the query or path]"
+        return "\n".join(hits) if hits else f"no matches for '{query}'"
+
+    # --- OpenAI tool schemas + dispatch ----------------------------------------------------------
+    def tool_specs(self) -> list[dict]:
+        specs = [_spec("list_dir", LIST_DIR_DOC, {"path": _str("directory, e.g. 'wiki/entities' or '.'")}, []),
+                 _spec("read_file", READ_DOC, {
+                     "path": _str("file path, e.g. 'wiki/_index.md'"),
+                     "start_line": {"type": "integer", "description": "first line (1-based), default 1"},
+                     "end_line": {"type": "integer", "description": f"last line, default start_line+{READ_DEFAULT_LINES - 1}"},
+                 }, ["path"]),
+                 _spec("grep_search", GREP_DOC, {
+                     "query": _str("case-insensitive literal text, e.g. a name or '[[some-slug]]'"),
+                     "path": _str("directory or file to search, default '.' (everything)"),
+                 }, ["query"])]
+        if not self.read_only:
+            specs[2:2] = [
+                _spec("write_file", WRITE_DOC, {"path": _str("file path under wiki/"), "content": _str("full file content")},
+                      ["path", "content"]),
+                _spec("patch_file", PATCH_DOC, {
+                    "path": _str("file path under wiki/"),
+                    "old_str": _str("exact existing text, unique in the file"),
+                    "new_str": _str("replacement text"),
+                }, ["path", "old_str", "new_str"]),
+            ]
+        return specs
+
+    def dispatch(self, name: str, args: dict) -> str:
+        fn = {
+            "list_dir": self.list_dir,
+            "read_file": self.read_file,
+            "grep_search": self.grep_search,
+            **({} if self.read_only else {"write_file": self.write_file, "patch_file": self.patch_file}),
+        }.get(name)
+        if fn is None:
+            raise ToolError(f"unknown tool '{name}'")
+        try:
+            return fn(**args)
+        except TypeError as exc:  # wrong / missing argument names
+            raise ToolError(f"bad arguments for {name}: {exc}") from None
+
+
+# --- validation ------------------------------------------------------------------------------------
+
+
+def _validate_wiki_file(
+    rel: PurePosixPath,
+    content: str,
+    allowed_entity_types: frozenset[str] | None = None,
+) -> None:
+    """Reject a wiki write that breaks the layout rules, with a message the model can act on."""
+    if rel.suffix != ".md":
+        raise ToolError("wiki files must be Markdown (.md)")
+    stem = rel.stem
+    if STUB.match(content):
+        return  # "MOVED TO [[slug]]" stubs are legal (organizer merges/renames)
+    if stem not in ROOT_FILES and not SLUG_RULE.match(stem):
+        raise ToolError(
+            f"bad file name '{rel.name}': slugs are lowercase ASCII letters, digits and single hyphens "
+            "(pinyin or English for Chinese names), e.g. 'order-service.md'"
+        )
+    if stem in FREEFORM_ROOT:
+        return
+    if not content.startswith("---\n"):
+        raise ToolError("file must start with a YAML frontmatter block: '---\\nname: <slug>\\ndescription: ...\\n---'")
+    if content.find("\n---", 4) == -1:
+        raise ToolError("frontmatter block is not closed with a '---' line")
+    fm = frontmatter_of(content)
+    missing = [k for k in ("name", "description") if not fm.get(k, "").strip("\"' ")]
+    if missing:
+        raise ToolError(f"frontmatter is missing: {', '.join(missing)}")
+    if stem != "SKILL" and fm["name"].strip("\"' ") != stem:
+        raise ToolError(f"frontmatter name '{fm['name']}' must equal the file name stem '{stem}'")
+    if allowed_entity_types and rel.parts and rel.parts[0] == "entities":
+        etype = entity_type_of(content)
+        if not etype or etype not in allowed_entity_types:
+            allowed = " | ".join(sorted(allowed_entity_types))
+            raise ToolError(
+                f"invalid or missing metadata.type '{etype}' for entities/{rel.name}; "
+                f"must be one of: {allowed}"
+            )
+
+
+def _normalize_newlines(text: str) -> str:
+    return (text or "").replace("\r\n", "\n")
+
+
+# --- schema helpers --------------------------------------------------------------------------------
+
+LIST_DIR_DOC = "List a directory: sub-directories end with '/', files show their size. '.' lists the top level."
+READ_DOC = (
+    f"Read a text file with line numbers, {READ_DEFAULT_LINES} lines at a time. "
+    "For long files, continue with start_line as the result tells you; read the top of a file first."
+)
+WRITE_DOC = (
+    "Create or overwrite a whole Markdown file in wiki/. Wiki pages must start with frontmatter "
+    "(name = file stem, description). Prefer patch_file for changes to an existing file."
+)
+PATCH_DOC = "Replace one exact, unique occurrence of old_str with new_str in an existing file (targeted edit)."
+GREP_DOC = "Find lines containing text (case-insensitive) across files; returns path:line: text."
+
+
+def _str(desc: str) -> dict:
+    return {"type": "string", "description": desc}
+
+
+def _spec(name: str, desc: str, props: dict, required: list[str]) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": required},
+        },
+    }
+
+
+def args_key(name: str, args: dict) -> str:
+    """Stable key for repeat-call detection."""
+    return name + json.dumps(args, sort_keys=True, ensure_ascii=False)

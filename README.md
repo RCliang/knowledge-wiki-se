@@ -19,16 +19,7 @@
 
 ## 整体架构
 
-```mermaid
-flowchart TD
-    A["原始文档语料<br/>(MD/TXT/DOCX/PDF/XLSX/PPTX/EML/CSV)"] --> B["预处理 preprocess<br/>(转带 [SOURCE:] 溯源头 .txt + 按 Token 切批)"]
-    B --> C["阶段 1: 并发 Extract<br/>(Semaphore 限流 + 独立 CoW Overlay → 确定性归并)"]
-    C --> D["阶段 2: 单线程 Resolve<br/>(处理 open_questions/ 高优待澄清项)"]
-    D --> E["阶段 3: 并发 Analyze<br/>(对照原文核验、标 CONFLICT / 演进历史、补 [[slug]])"]
-    E --> F["阶段 4: 单线程 Organize<br/>(跨页合并去重、写 MOVED TO 存根、维护 _index.md & SKILL.md)"]
-    F --> G["阶段 5: Finalize<br/>(sweep_stubs + wiki_lint + Git 阶段快照)"]
-    G --> H["只读问答 query<br/>(仅开放 list/read/grep，强制带出处与双口径冲突呈现)"]
-```
+![knowledge-wiki-se 整体架构](assets/architecture.png)
 
 ---
 

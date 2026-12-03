@@ -53,6 +53,37 @@ def test_overlay_cow_and_validation(tmp_path):
     assert "Fact B" in sb.grep_search("Fact B", "wiki")
 
 
+def test_missing_dir_and_dotted_slug_do_not_need_a_retry(tmp_path):
+    docs, wiki = tmp_path / "docs", tmp_path / "wiki"
+    docs.mkdir()
+    (docs / "a.txt").write_text("hello\n", encoding="utf-8")
+    wiki.mkdir()
+    sb = Sandbox.of(
+        Mount("docs", docs, writable=False),
+        Mount("wiki", wiki, writable=True, validate_markdown=True),
+    )
+
+    missing = sb.list_dir("wiki/entities")
+    assert "does not exist" in missing
+    assert "docs/<batch>/" in missing
+    assert "does not exist" in sb.list_dir("docs/batch-16")
+    assert "does not exist" in sb.grep_search("order", "docs/batch-16")
+
+    content = "---\nname: qwen3.5\ndescription: model card\n---\n\nA fact.\n"
+    res = sb.write_file("wiki/entities/qwen3.5.md", content)
+    assert "qwen3-5.md" in res
+    written = (wiki / "entities" / "qwen3-5.md").read_text(encoding="utf-8")
+    assert "name: qwen3-5\n" in written
+    assert not (wiki / "entities" / "qwen3.5.md").exists()
+
+    dotted = "---\nname: prd-process-monitoring-v4.1\ndescription: prd\n---\n\nA fact.\n"
+    res = sb.write_file("wiki/entities/prd-process-monitoring-v4.1.md", dotted)
+    assert "prd-process-monitoring-v4-1.md" in res
+
+    with pytest.raises(ToolError, match="Do not retry this filename"):
+        sb.write_file("wiki/entities/中文名.md", _valid_page("中文名"))
+
+
 def test_read_pagination(tmp_path):
     docs = tmp_path / "docs"
     docs.mkdir()

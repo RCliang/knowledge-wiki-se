@@ -89,6 +89,18 @@ class Sandbox:
             raise ToolError("path escapes its directory")
         return target
 
+    def _locate(self, mount: Mount, rel: PurePosixPath) -> str:
+        """'dir', 'file', or 'missing' across the base and the overlay."""
+        kind = "missing"
+        roots = [mount.base] + ([mount.overlay] if mount.overlay is not None else [])
+        for root in roots:
+            target = self._inside(root, rel)
+            if target.is_dir():
+                return "dir"
+            if target.is_file():
+                kind = "file"
+        return kind
+
     def _read_target(self, mount: Mount, rel: PurePosixPath) -> Path:
         if mount.overlay is not None:
             over = self._inside(mount.overlay, rel)
@@ -143,7 +155,10 @@ class Sandbox:
                 else:
                     entries[child.name] = f"{child.stat().st_size} bytes"
         if not found_dir:
-            raise ToolError(f"no such directory: {path}")
+            kind = self._locate(mount, rel)
+            if kind == "file":
+                return f"{path} is a file, not a directory. Use read_file on it, and do not list_dir this path again."
+            return _missing_path_message(path)
         if not entries:
             return f"{path} is empty"
         return "\n".join(f"{name}  {info}" for name, info in sorted(entries.items()))
@@ -170,15 +185,18 @@ class Sandbox:
         mount, rel = self._split(path)
         if rel.name in PROTECTED:
             raise ToolError(f"{path} is maintained by the pipeline; never edit it")
-        target = self._write_target(mount, rel)
         content = _normalize_newlines(content)
+        note = ""
         if mount.validate_markdown:
+            rel, content, note = _normalize_wiki_write(rel, content)
             _validate_wiki_file(rel, content, allowed_entity_types=mount.allowed_entity_types)
+        target = self._write_target(mount, rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         existed = self._read_target(mount, rel).exists()
         target.write_text(content, encoding="utf-8")
-        self.written.add(f"{mount.name}/{rel.as_posix()}")
-        return f"{'overwrote' if existed else 'created'} {path} ({len(content.encode())} bytes)"
+        shown = f"{mount.name}/{rel.as_posix()}"
+        self.written.add(shown)
+        return f"{'overwrote' if existed else 'created'} {shown} ({len(content.encode())} bytes){note}"
 
     def patch_file(self, path: str, old_str: str, new_str: str) -> str:
         mount, rel = self._split(path)
@@ -202,11 +220,14 @@ class Sandbox:
     def grep_search(self, query: str, path: str = ".") -> str:
         if not query:
             raise ToolError("query is empty")
-        targets = (
-            [(m, PurePosixPath()) for m in self.mounts.values()]
-            if (path or ".").strip() in (".", "", "/")
-            else [self._split(path)]
-        )
+        scoped = (path or ".").strip() not in (".", "", "/")
+        if scoped:
+            mount, rel = self._split(path)
+            if self._locate(mount, rel) == "missing":
+                return _missing_path_message(path)
+            targets = [(mount, rel)]
+        else:
+            targets = [(m, PurePosixPath()) for m in self.mounts.values()]
         needle = query.lower()
         hits: list[str] = []
         for mount, rel in targets:
@@ -278,7 +299,8 @@ def _validate_wiki_file(
     if stem not in ROOT_FILES and not SLUG_RULE.match(stem):
         raise ToolError(
             f"bad file name '{rel.name}': slugs are lowercase ASCII letters, digits and single hyphens "
-            "(pinyin or English for Chinese names), e.g. 'order-service.md'"
+            "(pinyin or English for Chinese names), e.g. 'order-service.md'. "
+            "Do not retry this filename; choose one such slug and write it once."
         )
     if stem in FREEFORM_ROOT:
         return
@@ -306,9 +328,67 @@ def _normalize_newlines(text: str) -> str:
     return (text or "").replace("\r\n", "\n")
 
 
+_ASCII_SLUG_SOURCE = re.compile(r"[A-Za-z0-9._ -]+")
+
+
+def _canonicalize_stem(stem: str) -> str | None:
+    """Fold case, dots, underscores and spaces into a legal slug. None when the name is not ASCII noise."""
+    if not stem or not _ASCII_SLUG_SOURCE.fullmatch(stem):
+        return None
+    slug = re.sub(r"[._\s]+", "-", stem.lower())
+    slug = re.sub(r"-+", "-", slug).strip("-")
+    if not slug or slug == stem or not SLUG_RULE.match(slug):
+        return None
+    return slug
+
+
+def _normalize_wiki_write(rel: PurePosixPath, content: str) -> tuple[PurePosixPath, str, str]:
+    """Rewrite mechanically illegal slugs (qwen3.5.md, Foo_Bar.md) so the write succeeds on the first try."""
+    if rel.suffix != ".md" or rel.stem in ROOT_FILES or rel.stem in FREEFORM_ROOT:
+        return rel, content, ""
+    new_stem = _canonicalize_stem(rel.stem)
+    if new_stem is None:
+        return rel, content, ""
+    content = _rename_frontmatter_name(content, rel.stem, new_stem)
+    rel = rel.with_name(new_stem + rel.suffix)
+    note = f" (normalized to {rel.as_posix()}; keep using this path, do not write the old name again)"
+    return rel, content, note
+
+
+def _rename_frontmatter_name(content: str, old: str, new: str) -> str:
+    """Point frontmatter name at the normalized stem when it was just the old file name in another spelling."""
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return content
+    for i, line in enumerate(lines[1:], 1):
+        if line.strip() == "---":
+            break
+        if not line.startswith("name:"):
+            continue
+        value = line.partition(":")[2].strip().strip("'\"")
+        canon = value if SLUG_RULE.match(value) else _canonicalize_stem(value)
+        if value == old or value == new or canon == new:
+            lines[i] = f"name: {new}"
+        break
+    trailing = "\n" if content.endswith("\n") else ""
+    return "\n".join(lines) + trailing
+
+
+def _missing_path_message(path: str) -> str:
+    return (
+        f"{path} does not exist. Treat it as empty and do not list or search this path again. "
+        "Source files sit directly in docs/ — there is no docs/<batch>/ subdirectory. "
+        "wiki/entities, wiki/relations, wiki/metrics and wiki/open_questions appear after the first write_file."
+    )
+
+
 # --- schema helpers --------------------------------------------------------------------------------
 
-LIST_DIR_DOC = "List a directory: sub-directories end with '/', files show their size. '.' lists the top level."
+LIST_DIR_DOC = (
+    "List a directory: sub-directories end with '/', files show their size. '.' lists the top level. "
+    "A missing directory is empty — do not list it again. Source files are directly under docs/, "
+    "never docs/<batch>/; wiki/entities and the other wiki subdirectories appear after the first write_file."
+)
 READ_DOC = (
     f"Read a text file with line numbers, {READ_DEFAULT_LINES} lines at a time. "
     "For long files, continue with start_line as the result tells you; read the top of a file first."

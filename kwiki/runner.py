@@ -3,7 +3,8 @@
 One AgentRunner.run() call = one agent working one task to completion against a Sandbox.
 Guards for self-hosted models:
   * max_steps, then one forced tool-less wrap-up turn;
-  * repeat detection: the same (tool, args) N times in a row is refused with a nudge;
+  * repeat detection: the same (tool, args) N times in a row is refused; one more identical call ends the task;
+  * write_file to the same path is capped, and a long streak of list_dir/grep_search with no read or write ends the task;
   * malformed tool-call JSON is reported back to the model (up to max_json_errors in a row);
   * <think>...</think> stripped from content; Hermes-style <tool_call> blocks left in content by a
     server without a tool parser are recovered;
@@ -27,6 +28,8 @@ THINK = re.compile(r"<think>.*?</think>\s*", re.S)
 INLINE_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 ELIDED = "[已折叠较早的工具返回以节省上下文；如仍需内容请重新调用工具]"
+SEARCH_TOOLS = {"list_dir", "grep_search"}
+MAX_WRITES_PER_PATH = 2  # create plus one correction; further overwrites are idle rewrites
 
 WRAP_UP = (
     "你已达到本任务的工具调用步数上限。请不要再调用任何工具，"
@@ -63,6 +66,8 @@ class AgentRunner:
         usage = Usage()
         t0 = time.monotonic()
         last_key, repeats, json_errors = None, 0, 0
+        write_counts: dict[str, int] = {}
+        search_streak = 0
         status, text, error = "max_steps", "", None
         steps = 0
         try:
@@ -78,6 +83,7 @@ class AgentRunner:
                     messages.append({"role": "assistant", "content": content})
                     break
                 messages.append({"role": "assistant", "content": content or None, "tool_calls": calls})
+                force_wrap = False
                 for call in calls:
                     fn = call["function"]
                     usage.tool_calls += 1
@@ -93,23 +99,33 @@ class AgentRunner:
                         result = f"ERROR: 工具 {fn.get('name')} 的参数不是合法 JSON（{exc}）。请修正为合法 JSON 对象后重新调用。"
                     else:
                         json_errors = 0
-                        key = args_key(fn.get("name", ""), args)
+                        name = fn.get("name", "")
+                        key = args_key(name, args)
                         repeats = repeats + 1 if key == last_key else 1
                         last_key = key
-                        if repeats >= lim.repeat_threshold:
-                            usage.tool_errors += 1
-                            result = (
-                                f"ERROR: 你已连续 {repeats} 次以完全相同的参数调用 {fn.get('name')}，返回结果不会变化。"
-                                "请直接使用已有信息、更换参数，或直接结束任务。"
-                            )
+                        path = str(args.get("path") or "").strip().replace("\\", "/")
+                        if name == "write_file" and path:
+                            write_counts[path] = write_counts.get(path, 0) + 1
+                        if name in SEARCH_TOOLS:
+                            search_streak += 1
                         else:
-                            result = self._execute(sandbox, fn.get("name", ""), args, usage)
+                            search_streak = 0
+                        refusal = _idle_refusal(
+                            name, path, repeats, write_counts.get(path, 0), search_streak, lim.repeat_threshold
+                        )
+                        if refusal is not None:
+                            usage.tool_errors += 1
+                            result, force_wrap = refusal
+                        else:
+                            result = self._execute(sandbox, name, args, usage)
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": _truncate(result, lim.tool_result_max_chars)})
+                    if force_wrap:
+                        break
+                if force_wrap:
+                    text = await self._wrap_up(messages, usage)
+                    break
             else:
-                messages.append({"role": "user", "content": WRAP_UP})
-                msg = await self._complete(messages, None, usage)
-                text = THINK.sub("", msg.content or "").strip()
-                messages.append({"role": "assistant", "content": text})
+                text = await self._wrap_up(messages, usage)
         except AgentFailure as exc:
             status, error = "failed", str(exc)
         except Exception as exc:  # transport errors, server 5xx, timeouts ...
@@ -120,6 +136,13 @@ class AgentRunner:
         return AgentResult(status, text, extract_json_object(text), usage, steps, sorted(sandbox.written), error)
 
     # --- internals -------------------------------------------------------------------------------
+    async def _wrap_up(self, messages: list[dict], usage: Usage) -> str:
+        messages.append({"role": "user", "content": WRAP_UP})
+        msg = await self._complete(messages, None, usage)
+        text = THINK.sub("", msg.content or "").strip()
+        messages.append({"role": "assistant", "content": text})
+        return text
+
     async def _complete(self, messages: list[dict], tools: list[dict] | None, usage: Usage):
         m = self.model
         kwargs: dict[str, Any] = dict(
@@ -170,6 +193,36 @@ class AgentRunner:
 
 
 # --- helpers ---------------------------------------------------------------------------------------
+
+
+def _idle_refusal(
+    name: str, path: str, repeats: int, writes: int, search_streak: int, repeat_threshold: int
+) -> tuple[str, bool] | None:
+    """Refuse a call that continues a spin. The bool asks the runner to wrap the task up now.
+
+    The first refusal is a nudge the model can obey. The same spin one step later ends the task,
+    instead of burning the rest of max_steps.
+    """
+    search_limit = repeat_threshold * 2
+    if repeats >= repeat_threshold:
+        return (
+            f"ERROR: 你已连续 {repeats} 次以完全相同的参数调用 {name}，返回结果不会变化。"
+            "请直接使用已有信息、更换参数，或直接结束任务。",
+            repeats > repeat_threshold,
+        )
+    if name == "write_file" and path and writes > MAX_WRITES_PER_PATH:
+        return (
+            f"ERROR: 你已用 write_file 覆盖 {path} {writes - 1} 次。停止重写该文件；"
+            "需要修改请用 patch_file，否则去处理其他文件，或直接结束任务。",
+            writes > MAX_WRITES_PER_PATH + 1,
+        )
+    if name in SEARCH_TOOLS and search_streak >= search_limit:
+        return (
+            "ERROR: 你已连续多次 list_dir / grep_search 而没有阅读或写入。"
+            "请改为 read_file 读具体文件，或 write_file 写入页面。路径不存在就不要再搜它，docs/ 下没有批次子目录。",
+            search_streak > search_limit,
+        )
+    return None
 
 
 def _tool_calls_of(msg) -> list[dict]:

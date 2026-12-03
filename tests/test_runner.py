@@ -50,6 +50,65 @@ def test_repeat_detection_and_json_error_recovery(tmp_path):
     assert res.usage.tool_errors == 2  # 1 bad json + 1 repeat refusal
 
 
+def test_same_path_rewrites_and_search_streak_stop_early(tmp_path):
+    docs, wiki = tmp_path / "docs", tmp_path / "wiki"
+    docs.mkdir()
+    (docs / "a.txt").write_text("hello\n", encoding="utf-8")
+    wiki.mkdir()
+    sb = Sandbox.of(
+        Mount("docs", docs, writable=False),
+        Mount("wiki", wiki, writable=True, validate_markdown=True),
+    )
+
+    def page(n: int) -> str:
+        return f"---\nname: acme\ndescription: test page\n---\n## Overview\n- Fact {n}\n"
+
+    client = FakeClient([
+        _resp(tool_calls=[_tc("write_file", json.dumps({"path": "wiki/acme.md", "content": page(1)}), "w1")]),
+        _resp(tool_calls=[_tc("write_file", json.dumps({"path": "wiki/acme.md", "content": page(2)}), "w2")]),
+        _resp(tool_calls=[_tc("write_file", json.dumps({"path": "wiki/acme.md", "content": page(3)}), "w3")]),
+        _resp(tool_calls=[_tc("write_file", json.dumps({"path": "wiki/acme.md", "content": page(4)}), "w4")]),
+        _resp(content='{"stopped": true}'),
+    ])
+    runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=20, repeat_threshold=3))
+    res = asyncio.run(runner.run("sys", "task", sb, name="writes"))
+    assert res.status == "max_steps"
+    assert res.data == {"stopped": True}
+    assert client.calls == 5  # 2 writes, 2 refusals, 1 wrap-up — not the remaining step budget
+    text = (wiki / "acme.md").read_text(encoding="utf-8")
+    assert "Fact 2" in text and "Fact 3" not in text
+
+    searches = [
+        _resp(tool_calls=[_tc("list_dir", json.dumps({"path": path}), f"s{i}")])
+        for i, path in enumerate(["docs", "wiki", "wiki/a", "wiki/b", "wiki/c", "wiki/d", "wiki/e"])
+    ]
+    client = FakeClient(searches + [_resp(content='{"stopped": true}')])
+    runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=20, repeat_threshold=3))
+    res = asyncio.run(runner.run("sys", "task", sb, name="searches"))
+    assert res.status == "max_steps"
+    assert client.calls == 8  # 5 searches, 2 refusals, 1 wrap-up
+
+
+def test_identical_repeat_after_the_nudge_wraps_up(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.txt").write_text("hello\n", encoding="utf-8")
+    sb = Sandbox.of(Mount("docs", docs, writable=False))
+    same = json.dumps({"path": "docs/a.txt"})
+    client = FakeClient([
+        _resp(tool_calls=[_tc("read_file", same, "r1")]),
+        _resp(tool_calls=[_tc("read_file", same, "r2")]),
+        _resp(tool_calls=[_tc("read_file", same, "r3")]),
+        _resp(tool_calls=[_tc("read_file", same, "r4")]),
+        _resp(content='{"stopped": true}'),
+    ])
+    runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=20, repeat_threshold=3))
+    res = asyncio.run(runner.run("sys", "task", sb, name="repeat"))
+    assert res.status == "max_steps"
+    assert res.data == {"stopped": True}
+    assert client.calls == 5
+
+
 def test_inline_tool_call_and_max_steps_wrapup(tmp_path):
     docs = tmp_path / "docs"
     docs.mkdir()

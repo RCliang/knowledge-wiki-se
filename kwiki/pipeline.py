@@ -214,7 +214,11 @@ class Pipeline:
                     stage="extract",
                     task_name=bdir.name,
                     system=system,
-                    task=f"请完整阅读 docs/（批次 {bdir.name}）下的所有文档，并严格按照 wiki/_schema.md 提取写入 wiki/。",
+                    task=(
+                        f"请完整阅读 docs/ 根目录下的全部文件（批次 {bdir.name}），并严格按照 wiki/_schema.md 提取写入 wiki/。"
+                        f"文件直接位于 docs/，不要访问 docs/{bdir.name}/。"
+                        "尚不存在的 wiki 子目录视为空目录，用 write_file 创建一次即可，不要反复 list_dir 或覆盖同一文件。"
+                    ),
                     make_sandbox=lambda: self._fresh_overlay_sandbox(bdir, overlay),
                     run_dir=run_dir,
                     metrics=metrics,
@@ -333,7 +337,10 @@ class Pipeline:
                     stage="analyze",
                     task_name=bdir.name,
                     system=system,
-                    task=f"请对照 docs/（批次 {bdir.name}）下的全部原文，核验、补全并标注 wiki/ 中的相关页面。",
+                    task=(
+                        f"请对照 docs/ 根目录下的全部原文（批次 {bdir.name}），核验、补全并标注 wiki/ 中的相关页面。"
+                        f"不要访问 docs/{bdir.name}/，那里没有这个子目录。"
+                    ),
                     make_sandbox=lambda: self._fresh_overlay_sandbox(bdir, overlay),
                     run_dir=run_dir,
                     metrics=metrics,

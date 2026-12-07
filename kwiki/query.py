@@ -12,7 +12,7 @@ from typing import Any, Callable
 from . import prompts
 from .config import Config, ModelConfig
 from .pipeline import default_client_factory
-from .runner import AgentResult, AgentRunner
+from .runner import AgentResult, AgentRunner, EventHook
 from .tools import Mount, Sandbox
 
 
@@ -22,6 +22,7 @@ async def ask(
     client_factory: Callable[[ModelConfig], Any] = default_client_factory,
     prompts_dir: Path | None = None,
     transcript_dir: Path | None = None,
+    on_event: EventHook | None = None,
 ) -> AgentResult:
     if not cfg.wiki_dir.is_dir():
         raise FileNotFoundError(f"wiki directory does not exist: {cfg.wiki_dir}")
@@ -30,4 +31,8 @@ async def ask(
     sandbox = Sandbox.of(Mount("wiki", cfg.wiki_dir, writable=False))
     pdir = prompts_dir if prompts_dir is not None else (cfg.prompts_dir or prompts.PROMPTS_DIR)
     system = prompts.load("qa_system", pdir)
-    return await runner.run(system, question, sandbox, name="qa")
+    try:
+        return await runner.run(system, question, sandbox, name="qa", on_event=on_event)
+    finally:
+        if client_factory is default_client_factory:
+            await runner.client.close()

@@ -41,6 +41,7 @@ class Mount:
     overlay: Path | None = None
     validate_markdown: bool = False  # enforce frontmatter/slug rules on writes (the wiki)
     allowed_entity_types: frozenset[str] | None = None  # if set, enforce metadata.type under entities/
+    allowed_paths: set[str] | None = None
 
     def __post_init__(self):
         self.base = Path(self.base).resolve()
@@ -72,8 +73,8 @@ class Sandbox:
         parts = [p for p in PurePosixPath(raw).parts if p not in ("", ".")]
         if not parts:
             raise ToolError(f"path is empty; start with one of {self._mount_names()}")
-        if ".." in parts:
-            raise ToolError("'..' is not allowed in paths")
+        if any(p.startswith(".") or ":" in p for p in parts):
+            raise ToolError("hidden and parent paths are not allowed")
         mount = self.mounts.get(parts[0])
         if mount is None:
             raise ToolError(f"unknown top-level directory '{parts[0]}'; available: {self._mount_names()}")
@@ -111,6 +112,8 @@ class Sandbox:
     def _write_target(self, mount: Mount, rel: PurePosixPath) -> Path:
         if not mount.writable:
             raise ToolError(f"{mount.name}/ is read-only")
+        if mount.allowed_paths is not None and rel.as_posix() not in mount.allowed_paths:
+            raise ToolError("file is outside the scope of this update")
         if not str(rel) or str(rel) == ".":
             raise ToolError("give a file path, not a directory")
         root = mount.overlay if mount.overlay is not None else mount.base
@@ -128,7 +131,9 @@ class Sandbox:
             if not start.is_dir():
                 continue
             for p in start.rglob("*"):
-                if p.is_file() and not p.name.endswith(".lock"):
+                if (p.is_file() and p.resolve().is_relative_to(root)
+                        and not any(s.startswith(".") for s in p.relative_to(root).parts)
+                        and not p.name.endswith(".lock")):
                     seen[p.relative_to(root).as_posix()] = p
         yield from sorted(seen.items())
 
@@ -148,7 +153,7 @@ class Sandbox:
                 continue
             found_dir = True
             for child in d.iterdir():
-                if child.name.endswith(".lock"):
+                if child.name.startswith(".") or child.name.endswith(".lock"):
                     continue
                 if child.is_dir():
                     entries[child.name + "/"] = "dir"

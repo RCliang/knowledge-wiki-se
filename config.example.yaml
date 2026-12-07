@@ -1,6 +1,20 @@
 # 复制为 config.yaml（或通过 KW_CONFIG=config.yaml 指定），环境变量 KW_* 会覆盖本文件。
 
 workspace: workspace
+sync:
+  enabled: false
+  poll_interval_minutes: 60
+  debounce_seconds: 600
+  full_organize_cron: "0 3 * * 0"
+  feishu:
+    app_id: "${FEISHU_APP_ID}"
+    app_secret: "${FEISHU_APP_SECRET}"
+    verification_token: "${FEISHU_VERIFICATION_TOKEN}"
+    sources: []
+    # sources:
+    #   - {type: wiki_space, space_id: "7312345678901234567", recursive: true}
+    #   - {type: drive_folder, folder_token: "fldcnExample"}
+    #   - {type: doc_list, tokens: ["doxcnExample"]}
 # raw_dir: workspace/raw
 
 # 单批目标 token 数（建议 15000~30000；中文约 1.5~2.0 字/token，英文约 3.5 字符/token）

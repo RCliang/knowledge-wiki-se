@@ -5,3 +5,7 @@ __pycache__/
 .env
 config.yaml
 .venv/
+web/node_modules/
+web/dist/
+.kwiki-server.lock
+*.tsbuildinfo

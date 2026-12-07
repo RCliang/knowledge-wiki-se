@@ -1,0 +1,19 @@
+[SOURCE: 订单服务架构设计_v2.md | type: md | as-of: 2026-03-15]
+
+# 订单核心服务（order-service / OMS）技术方案 v2
+
+## 1. 服务归属
+由交易中台团队（trade-team）负责维护，Owner 为张伟。
+
+## 2. 核心接口契约
+- `POST /api/v2/orders`：必传 `idempotency_key`（UUID，24h 幂等窗口）、`sku_list`、`buyer_id`；重复提交返回错误码 `ORD_409_DUPLICATE`。
+- 异步消费 `payment-service` 发出的 `payment.succeeded` 事件推进订单至 `PAID` 状态。
+- 同步调用 `inventory-service` 的 `POST /internal/inventory/reserve` 预占库存。
+
+## 3. 缓存与超时配置
+- 初版热点缓存采用 Redis 单机主从。
+- 延迟关单队列配置：`order.close_timeout_sec=900`（15 分钟自动关单）。
+- 支付回调 Webhook 最大重试配置：`payment.webhook.max_retries=3`。
+
+## 4. 压测基线
+- 预发环境（4C8G × 8 实例）：下单峰值 12,000 QPS，P99 延迟 85ms。

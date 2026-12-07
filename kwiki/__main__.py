@@ -33,6 +33,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sl = sub.add_parser("lint", help="Sweep stubs (optional) and run static wiki_lint checks.")
     sl.add_argument("--sweep-stubs", action="store_true", help="Delete MOVED TO stubs whose target exists")
+
+    ss = sub.add_parser("serve", help="Start the local Web UI & API server (single-command mode).")
+    ss.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ss.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    ss.add_argument("--demo", action="store_true", help="Launch with the built-in zero-GPU demo wiki")
     return p
 
 
@@ -89,6 +94,18 @@ def main(argv: list[str] | None = None) -> int:
         findings = lint.wiki_lint(lint.load_wiki(cfg.wiki_dir), allowed_entity_types=allowed)
         print(lint.lint_summary(findings))
         return 1 if lint.blocking_findings(findings) else 0
+
+    if args.cmd == "serve":
+        import uvicorn
+        from .server import create_app
+
+        cfg_path = args.config
+        if args.demo:
+            cfg_path = str(Path(__file__).resolve().parent.parent / "examples" / "demo_config.yaml")
+        app = create_app(config_path=cfg_path)
+        print(f"kwiki Web UI & API running at http://{args.host}:{args.port} (demo={args.demo})")
+        uvicorn.run(app, host=args.host, port=args.port)
+        return 0
 
     return 2
 

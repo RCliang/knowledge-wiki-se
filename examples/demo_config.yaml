@@ -1,0 +1,27 @@
+# Built-in Demo configuration (launch with: python -m kwiki serve --demo)
+workspace: examples/demo_workspace
+batch_tokens: 22000
+chars_per_token: 2.0
+max_concurrency: 2
+git_snapshots: true
+language: zh
+domain_context: "，面向电商交易中台研发团队的技术文档（PRD、方案设计）与架构评审会议纪要"
+strict_entity_types: true
+entity_types:
+  system: 完整业务系统或子平台
+  service: 独立部署的后端服务/微服务
+  module: 服务内部核心模块或组件
+  feature: 业务功能/需求特性
+  api: 对外或跨服务核心接口
+  data_model: 核心数据表、消息结构或领域模型
+  decision: 重要架构或方案决策（ADR）
+  team: 研发/产品/运维团队
+  person: 负责人/Owner
+  milestone: 关键版本或上线里程碑
+
+default_model:
+  base_url: http://localhost:8000/v1
+  api_key: EMPTY
+  model: qwen3-32b
+  temperature: 0.2
+  max_tokens: 4096

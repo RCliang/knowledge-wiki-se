@@ -8,6 +8,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .storage import write_json
+
 
 @dataclass
 class Usage:
@@ -74,4 +76,4 @@ class Metrics:
             "stages": {k: asdict(v) for k, v in self.by_stage().items()},
             "tasks": [{**asdict(r), "usage": asdict(r.usage)} for r in self.records],
         }
-        self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(self.path, payload)

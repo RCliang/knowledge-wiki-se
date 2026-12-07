@@ -32,8 +32,9 @@ from typing import Any, Callable
 from . import gitops, lint, merge, preprocess, prompts
 from .config import Config, ModelConfig
 from .metrics import Metrics, TaskRecord
-from .runner import AgentResult, AgentRunner
+from .runner import AgentResult, AgentRunner, EventHook, emit
 from .tools import Mount, Sandbox
+from .storage import write_json
 
 log = logging.getLogger("kwiki.pipeline")
 
@@ -70,7 +71,7 @@ class Checkpoint:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(path, asdict(self))
 
     @classmethod
     def load(cls, path: Path) -> "Checkpoint":
@@ -87,8 +88,10 @@ class Pipeline:
         cfg: Config,
         client_factory: Callable[[ModelConfig], Any] = default_client_factory,
         prompts_dir: Path | None = None,
+        on_event: EventHook | None = None,
     ):
         self.cfg = cfg
+        self.on_event = on_event
         self.client_factory = client_factory
         self.prompts_dir = prompts_dir if prompts_dir is not None else (cfg.prompts_dir or prompts.PROMPTS_DIR)
         self._clients: dict[tuple[str, str], Any] = {}
@@ -128,13 +131,14 @@ class Pipeline:
 
     # --- public entrypoint -----------------------------------------------------------------------
 
-    async def run(self, resume_run_id: str | None = None, prepare_batches: bool = True) -> dict:
+    async def run(self, resume_run_id: str | None = None, prepare_batches: bool = True, *,
+                  run_id: str | None = None) -> dict:
         if self.cfg.concurrency_mode != "overlay":
             raise NotImplementedError(
                 f"concurrency_mode={self.cfg.concurrency_mode!r} is reserved for Phase 2; use 'overlay'"
             )
 
-        run_id = resume_run_id or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        run_id = resume_run_id or run_id or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         run_dir = self.cfg.runs_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         ckpt_path = run_dir / "checkpoint.json"
@@ -149,7 +153,7 @@ class Pipeline:
             batch_dirs = self._prepare_batches() if prepare_batches else sorted(
                 p for p in self.cfg.batches_dir.iterdir() if p.is_dir()
             )
-            if not batch_dirs:
+            if not batch_dirs and not self._organize_without_batches:
                 raise RuntimeError(f"no batches found under {self.cfg.batches_dir}; run preprocess first")
             ckpt = Checkpoint(run_id=run_id, batches=[d.name for d in batch_dirs])
             ckpt.save(ckpt_path)
@@ -160,21 +164,26 @@ class Pipeline:
         self._snapshot(f"init ({run_id})")
 
         # Stage 1: Extract
+        await emit(self.on_event, {"type": "stage_start", "stage": "extract"})
         await self._stage_extract(batch_dirs, ckpt, ckpt_path, run_dir, metrics)
 
         # Stage 2: Resolve
+        await emit(self.on_event, {"type": "stage_start", "stage": "resolve"})
         await self._stage_resolve(ckpt, ckpt_path, run_dir, metrics)
 
         # Stage 3: Analyze
+        await emit(self.on_event, {"type": "stage_start", "stage": "analyze"})
         await self._stage_analyze(batch_dirs, ckpt, ckpt_path, run_dir, metrics)
 
         # Stage 4: Organize (only if >= 1 analyzer succeeded)
-        if ckpt.analyzed:
+        if ckpt.analyzed or self._organize_without_batches:
+            await emit(self.on_event, {"type": "stage_start", "stage": "organize"})
             await self._stage_organize(ckpt, ckpt_path, run_dir, metrics)
         else:
             log.warning("skipping organize: no analyzer succeeded")
 
         # Stage 5: Finalize (sweep stubs + lint + commit)
+        await emit(self.on_event, {"type": "stage_start", "stage": "finalize"})
         report = self._stage_finalize(ckpt, ckpt_path, run_dir)
         return report
 
@@ -184,6 +193,11 @@ class Pipeline:
             raise RuntimeError(f"no .txt documents found under {self.cfg.docs_dir}; run preprocess first")
         batches = preprocess.batch_documents(doc_files, self.cfg.batch_chars)
         return preprocess.materialize_batches(batches, self.cfg.batches_dir)
+
+    _organize_without_batches = False
+
+    def task_instructions(self, stage: str, task: str, sandbox: Sandbox) -> str:
+        return task
 
     # --- Stage 1: Extract ------------------------------------------------------------------------
 
@@ -456,7 +470,7 @@ class Pipeline:
             "lint_summary": lint.lint_summary(findings),
             "failures": ckpt.failures,
         }
-        (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(run_dir / "report.json", report)
         return report
 
     # --- helpers ---------------------------------------------------------------------------------
@@ -494,7 +508,13 @@ class Pipeline:
         last: AgentResult | None = None
         for attempt in range(1, retries + 2):
             t0 = time.time()
-            res = await runner.run(system, task, make_sandbox(), name=f"{stage}_{task_name}_try{attempt}")
+            context = {"stage": stage, "task": task_name, "attempt": attempt}
+            await emit(self.on_event, {"type": "task_start", **context})
+            sandbox = make_sandbox()
+            res = await runner.run(system, self.task_instructions(stage, task, sandbox), sandbox,
+                                   name=f"{stage}_{task_name}_try{attempt}",
+                                   on_event=(lambda event: emit(self.on_event, {**event, **context}))
+                                   if self.on_event else None)
             metrics.add(TaskRecord(
                 stage=stage,
                 task=task_name,
@@ -506,6 +526,7 @@ class Pipeline:
                 started_at=t0,
             ))
             last = res
+            await emit(self.on_event, {"type": "task_end", **context, "status": res.status, "error": res.error})
             if res.status != "failed":
                 return res
             log.warning("[%s/%s] attempt %d failed: %s", stage, task_name, attempt, res.error)

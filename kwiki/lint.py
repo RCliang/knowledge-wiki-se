@@ -88,7 +88,7 @@ def load_wiki(wiki_dir: Path) -> dict[str, str]:
     out = {}
     for p in sorted(wiki_dir.rglob("*.md")):
         rel = p.relative_to(wiki_dir)
-        if rel.parts and rel.parts[0].startswith("."):
+        if any(part.startswith(".") for part in rel.parts) or not p.resolve().is_relative_to(wiki_dir.resolve()):
             continue
         out[rel.as_posix()] = p.read_text(encoding="utf-8", errors="replace")
     return out

@@ -1,0 +1,13 @@
+services:
+  kwiki:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./workspace:/app/workspace
+      - ./config.yaml:/app/config.yaml:ro
+    # 默认以内置零 GPU Demo 模式启动；切换为你自己的语料与模型时，取消下面注释：
+    # command: ["python", "-m", "kwiki", "-c", "/app/config.yaml", "serve", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      - KW_BASE_URL=${KW_BASE_URL:-http://host.docker.internal:8000/v1}
+      - KW_MODEL=${KW_MODEL:-qwen3-32b}

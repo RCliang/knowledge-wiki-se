@@ -13,15 +13,18 @@ Guards for self-hosted models:
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .config import ModelConfig, RunnerLimits
 from .metrics import Usage
+from .storage import write_text
 from .tools import Sandbox, ToolError, args_key
 
 THINK = re.compile(r"<think>.*?</think>\s*", re.S)
@@ -30,6 +33,14 @@ FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 ELIDED = "[已折叠较早的工具返回以节省上下文；如仍需内容请重新调用工具]"
 SEARCH_TOOLS = {"list_dir", "grep_search"}
 MAX_WRITES_PER_PATH = 2  # create plus one correction; further overwrites are idle rewrites
+EventHook = Callable[[dict], Awaitable[None] | None]
+
+
+async def emit(hook: EventHook | None, event: dict) -> None:
+    if hook is not None:
+        pending = hook(event)
+        if inspect.isawaitable(pending):
+            await pending
 
 WRAP_UP = (
     "你已达到本任务的工具调用步数上限。请不要再调用任何工具，"
@@ -59,7 +70,8 @@ class AgentRunner:
         self.limits = limits
         self.transcript_dir = Path(transcript_dir) if transcript_dir else None
 
-    async def run(self, system: str, task: str, sandbox: Sandbox, name: str = "agent") -> AgentResult:
+    async def run(self, system: str, task: str, sandbox: Sandbox, name: str = "agent",
+                  on_event: EventHook | None = None) -> AgentResult:
         lim = self.limits
         messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": task}]
         tools = sandbox.tool_specs()
@@ -72,6 +84,7 @@ class AgentRunner:
         steps = 0
         try:
             for steps in range(1, lim.max_steps + 1):
+                await emit(on_event, {"type": "step_start", "step": steps, "max_steps": lim.max_steps})
                 self._elide(messages)
                 msg = await self._complete(messages, tools, usage)
                 content = THINK.sub("", msg.content or "").strip()
@@ -86,12 +99,15 @@ class AgentRunner:
                 force_wrap = False
                 for call in calls:
                     fn = call["function"]
+                    tool = fn.get("name", "")
+                    errors_before = usage.tool_errors
                     usage.tool_calls += 1
                     try:
                         args = json.loads(fn.get("arguments") or "{}")
                         if not isinstance(args, dict):
                             raise ValueError("arguments must be a JSON object")
                     except (json.JSONDecodeError, ValueError) as exc:
+                        await emit(on_event, {"type": "tool_call", "step": steps, "tool": tool, "args": None})
                         json_errors += 1
                         usage.tool_errors += 1
                         if json_errors > lim.max_json_errors:
@@ -99,25 +115,27 @@ class AgentRunner:
                         result = f"ERROR: 工具 {fn.get('name')} 的参数不是合法 JSON（{exc}）。请修正为合法 JSON 对象后重新调用。"
                     else:
                         json_errors = 0
-                        name = fn.get("name", "")
-                        key = args_key(name, args)
+                        await emit(on_event, {"type": "tool_call", "step": steps, "tool": tool, "args": args})
+                        key = args_key(tool, args)
                         repeats = repeats + 1 if key == last_key else 1
                         last_key = key
                         path = str(args.get("path") or "").strip().replace("\\", "/")
-                        if name == "write_file" and path:
+                        if tool == "write_file" and path:
                             write_counts[path] = write_counts.get(path, 0) + 1
-                        if name in SEARCH_TOOLS:
+                        if tool in SEARCH_TOOLS:
                             search_streak += 1
                         else:
                             search_streak = 0
                         refusal = _idle_refusal(
-                            name, path, repeats, write_counts.get(path, 0), search_streak, lim.repeat_threshold
+                            tool, path, repeats, write_counts.get(path, 0), search_streak, lim.repeat_threshold
                         )
                         if refusal is not None:
                             usage.tool_errors += 1
                             result, force_wrap = refusal
                         else:
-                            result = self._execute(sandbox, name, args, usage)
+                            result = self._execute(sandbox, tool, args, usage)
+                    await emit(on_event, {"type": "tool_result", "step": steps, "tool": tool,
+                                          "ok": usage.tool_errors == errors_before, "preview": result[:512]})
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": _truncate(result, lim.tool_result_max_chars)})
                     if force_wrap:
                         break
@@ -133,6 +151,7 @@ class AgentRunner:
         finally:
             usage.seconds += time.monotonic() - t0
             self._save_transcript(name, messages, status, error)
+        await emit(on_event, {"type": "answer", "status": status, "text": text, "error": error, "usage": asdict(usage)})
         return AgentResult(status, text, extract_json_object(text), usage, steps, sorted(sandbox.written), error)
 
     # --- internals -------------------------------------------------------------------------------
@@ -186,10 +205,8 @@ class AgentRunner:
             return
         self.transcript_dir.mkdir(parents=True, exist_ok=True)
         path = self.transcript_dir / f"{name}.jsonl"
-        with path.open("w", encoding="utf-8") as f:
-            f.write(json.dumps({"status": status, "error": error, "model": self.model.model}, ensure_ascii=False) + "\n")
-            for m in messages:
-                f.write(json.dumps(m, ensure_ascii=False) + "\n")
+        header = {"status": status, "error": error, "model": self.model.model}
+        write_text(path, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in [header, *messages]))
 
 
 # --- helpers ---------------------------------------------------------------------------------------

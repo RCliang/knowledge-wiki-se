@@ -27,6 +27,9 @@ concurrency_mode: overlay   # overlay（推荐，零写冲突） | shared_lock�
 retries: 1
 abort_on_analyzer_failure: false
 resolve_limit: 10
+# 保留最近 N 次运行的暂存区、语料快照与执行轨迹，更早的运行只保留报告等小文件（构建历史列表不受影响）。
+# 已发布版本对应的语料快照永不清理。回滚到快照已被清理的版本后，增量构建会提示手动发起全量构建。
+runs_retention: 20
 git_snapshots: true
 language: zh                # zh | en
 
@@ -53,7 +56,20 @@ entity_types:
 # 开启后，write_file 写入 entities/ 时会强校验 metadata.type 必须在上述列表中（不通过则当场拒绝并提示模型修正）
 strict_entity_types: true
 
+# 源文档里的图片（扫描页、架构图、截图、图表）交给多模态模型转写为文字，放回原文对应位置。
+# 未能转写的图片会在文档开头和语料清单里标出，不会静默丢失。
+# 使用的模型是 models.vision（默认沿用 default_model）；如果 default_model 不是多模态模型，请单独配置或设为 false。
+transcribe_images: true
+max_images_per_doc: 50      # 单份文档最多转写的图片数，超出部分标记为「未转写」
+
+# 溯源问答
+qa_stream: true             # 回答边生成边推送到页面。端点不支持流式时自动回退为一次性返回并记住，后续不再尝试
+qa_concurrency: 4           # 同时回答的问题数；超出的按到达顺序排队，页面显示「排队中，前面还有 N 个问题」
+qa_history_turns: 5         # 追问时带上最近几轮问答（只用于理解指代与省略，事实仍以 wiki/ 当前内容为准）
+qa_history_chars: 20000     # 带上的历史总字符上限，超出时从最早的一轮开始丢弃
+
 limits:
+  # 单个 Agent 任务的工具调用轮数上限。跑满步数被截断的任务按失败处理（重试后仍如此则中止发布）。
   max_steps: 40
   repeat_threshold: 3
   max_json_errors: 2
@@ -80,6 +96,10 @@ models:
   extract: {}
   analyze: {}
   qa: {}
+  vision:
+    # 转写文档图片（扫描页、架构图、截图）用的多模态模型，默认沿用 default_model
+    # model: qwen2.5-vl-7b-instruct
+    max_tokens: 4096
   resolve:
     # 可路由到更强模型或开启推理模式
     # model: qwen3-235b-a22b

@@ -24,10 +24,13 @@ import { api, type ConflictsResponse, type SourceRef } from '../api';
 import { WikiMarkdown } from '../components/WikiMarkdown';
 
 export function ConflictsPage({
+  isHidden = false,
   onJumpToPath,
   onJumpToSlug,
   onOpenSource,
 }: {
+  /** Shown as hidden rather than unmounted when another page is open, so nothing here is lost. */
+  isHidden?: boolean;
   onJumpToPath: (path: string) => void;
   onJumpToSlug: (slug: string) => void;
   onOpenSource: (source: SourceRef) => void;
@@ -56,6 +59,7 @@ export function ConflictsPage({
 
   return (
     <Layout
+      hidden={isHidden}
       height="fill"
       defaultHasDividers
       header={
@@ -162,7 +166,7 @@ export function ConflictsPage({
                                       variant="secondary"
                                       size="sm"
                                       icon={<Icon icon={DocumentTextIcon} size="sm" />}
-                                      onClick={() => onOpenSource(src)}
+                                      onClick={() => onOpenSource({ ...src, quote: item.text })}
                                     />
                                     {src.url && (
                                       <Button

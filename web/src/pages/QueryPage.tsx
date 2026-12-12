@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Layout, LayoutHeader, LayoutContent, LayoutFooter } from '@astryxdesign/core/Layout';
 import { VStack, HStack, StackItem } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -23,12 +23,20 @@ import {
   ArrowTopRightOnSquareIcon,
   TrashIcon,
   ClipboardDocumentIcon,
+  ArrowPathIcon,
 } from '@heroicons/react/24/outline';
 import { api, type SourceRef, type StreamEvent } from '../api';
 import { WikiMarkdown } from '../components/WikiMarkdown';
+import { citationQuote } from '../locate';
+
+const KEPT_TURNS = 20; // turns kept on the page and in the browser
+const HISTORY_TURNS = 5; // earlier turns a follow-up question is sent with
+const IN_PROGRESS = ['queued', 'streaming'];
+
+type Status = 'queued' | 'streaming' | 'done' | 'error' | 'aborted';
 
 interface TraceStep {
-  type: string;
+  type: 'step_start' | 'tool_call' | 'tool_result' | 'narration';
   step?: number;
   tool?: string;
   args?: unknown;
@@ -39,8 +47,8 @@ interface TraceStep {
 interface QATurn {
   id: string;
   question: string;
-  status: 'streaming' | 'done' | 'error';
-  traces: TraceStep[];
+  status: Status;
+  /** While answering: the text received so far. Once done: the answer. */
   answer: string;
   sources: SourceRef[];
   outlinks: string[];
@@ -50,8 +58,61 @@ interface QATurn {
     tool_calls?: number;
     seconds?: number;
   };
+  /** True when the tool-call step limit cut the agent off before it finished on its own. */
+  truncated?: boolean;
   error?: string;
+  /** While queued: how many questions are waiting ahead of this one. */
+  ahead?: number;
+  /** The agent's steps. Bulky, and over once the answer is in: never kept in the browser. */
+  traces: TraceStep[];
 }
+
+function storageKey(config: Record<string, unknown>): string {
+  // One conversation per knowledge base: the demo and a real workspace on the same address do not mix.
+  return `kwiki.qa.${String(config.workspace ?? 'default')}`;
+}
+
+function loadTurns(key: string): QATurn[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
+    if (!Array.isArray(stored)) return [];
+    return stored
+      .filter((turn) => turn && typeof turn.id === 'string' && typeof turn.question === 'string')
+      .map((turn) => ({
+        ...turn,
+        traces: [],
+        // Whatever was being answered when the page was closed or reloaded never finished.
+        status: IN_PROGRESS.includes(turn.status) ? 'error' : turn.status,
+        error: IN_PROGRESS.includes(turn.status) ? '页面在回答完成前已关闭，这一轮没有结果。' : turn.error,
+      }));
+  } catch {
+    return []; // nothing stored, or storage the browser will not give out
+  }
+}
+
+function saveTurns(key: string, turns: QATurn[]): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(turns.map(({ traces, ...turn }) => turn)));
+  } catch {
+    // Storage is full or unavailable: the conversation then lasts this visit.
+  }
+}
+
+function scrollerOf(element: HTMLElement): HTMLElement | null {
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    const { overflowY } = getComputedStyle(node);
+    if (overflowY === 'auto' || overflowY === 'scroll') return node;
+  }
+  return null;
+}
+
+const STATUS_LABELS: Record<Status, string> = {
+  queued: '排队中',
+  streaming: '正在检索知识库',
+  done: '已完成',
+  error: '回答失败',
+  aborted: '已停止',
+};
 
 const STARTER_PROMPTS = [
   '当前知识库里有哪些核心系统、服务和关键冲突（CONFLICT）？',
@@ -60,53 +121,116 @@ const STARTER_PROMPTS = [
 ];
 
 export function QueryPage({
+  isHidden = false,
   onJumpToSlug,
   onOpenSource,
 }: {
+  /** The page stays mounted while another one is shown, so an answer in progress is not cut off. */
+  isHidden?: boolean;
   onJumpToSlug: (slug: string) => void;
   onOpenSource: (source: SourceRef) => void;
 }) {
   const showToast = useToast();
   const [turns, setTurns] = useState<QATurn[]>([]);
+  const [ready, setReady] = useState(false);
   const [input, setInput] = useState('');
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const key = useRef('kwiki.qa.default');
+  const latest = useRef<QATurn[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const inFlight = useRef(false);
+  const follow = useRef(true); // bring the next answer into view, wherever the reader has scrolled
+  const tailRef = useRef<HTMLElement | null>(null);
 
-  const submitQuestion = async (questionText: string) => {
-    const q = questionText.trim();
-    if (!q || isStreaming) return;
-    setInput('');
-    const id = `${Date.now()}`;
-    const initialTurn: QATurn = {
-      id,
-      question: q,
-      status: 'streaming',
-      traces: [],
-      answer: '',
-      sources: [],
-      outlinks: [],
+  useEffect(() => {
+    latest.current = turns;
+  }, [turns]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getConfig()
+      .then((config) => {
+        if (!cancelled) key.current = storageKey(config);
+      })
+      .catch(() => undefined) // without the configuration, the conversation is kept under one name
+      .finally(() => {
+        if (cancelled) return;
+        setTurns(loadTurns(key.current));
+        setReady(true);
+      });
+    return () => {
+      cancelled = true;
     };
-    setTurns((prev) => [...prev, initialTurn]);
-    setIsStreaming(true);
+  }, []);
 
+  useEffect(() => {
+    if (ready) saveTurns(key.current, turns);
+  }, [turns, ready]);
+
+  const last = turns[turns.length - 1];
+  const answering = !!last && IN_PROGRESS.includes(last.status);
+
+  // Keep a growing answer in view while the reader is at its end, and jump to a question just asked.
+  // A reader who scrolled up to read something earlier is left there.
+  useEffect(() => {
+    const tail = tailRef.current;
+    if (isHidden || !tail) return;
+    if (!answering) {
+      follow.current = true;
+      return;
+    }
+    const box = scrollerOf(tail);
+    const atEnd = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 160;
+    const move = follow.current || atEnd;
+    follow.current = false;
+    if (move) tail.scrollIntoView({ block: 'end' });
+  }, [turns, answering, isHidden]);
+
+  const ask = async (text: string, replacing?: string) => {
+    const question = text.trim();
+    if (!question || inFlight.current) return;
+    inFlight.current = true;
+    follow.current = true;
+    setInput('');
+    const id = replacing ?? `${Date.now()}`;
+    const turn: QATurn = { id, question, status: 'streaming', answer: '', sources: [], outlinks: [], traces: [] };
+    setTurns((prev) =>
+      replacing ? prev.map((t) => (t.id === replacing ? turn : t)) : [...prev.slice(1 - KEPT_TURNS), turn],
+    );
+    // A follow-up is read in the light of the turns before it: the finished ones, and a stopped one
+    // with what it had said. A failed one said nothing.
+    const history = latest.current
+      .filter((t) => t.id !== id && (t.status === 'done' || (t.status === 'aborted' && t.answer)))
+      .slice(-HISTORY_TURNS)
+      .map(({ question: q, answer }) => ({ question: q, answer }));
+    const patch = (change: (t: QATurn) => QATurn) =>
+      setTurns((prev) => prev.map((t) => (t.id === id ? change(t) : t)));
     const controller = new AbortController();
     abortRef.current = controller;
-
-    const patchTurn = (updater: (t: QATurn) => QATurn) => {
-      setTurns((prev) => prev.map((t) => (t.id === id ? updater(t) : t)));
-    };
-
+    setBusy(true);
     try {
       await api.streamQuery(
-        q,
+        question,
+        history,
         (event: StreamEvent) => {
-          if (event.type === 'tool_call' || event.type === 'tool_result' || event.type === 'step_start') {
-            patchTurn((t) => ({
+          if (event.type === 'answer_delta') {
+            patch((t) => ({ ...t, status: 'streaming', answer: t.answer + String(event.text ?? '') }));
+          } else if (event.type === 'answer_reset') {
+            // What was shown of this step was the agent's narration before a tool call, not the answer.
+            patch((t) =>
+              t.answer
+                ? { ...t, answer: '', traces: [...t.traces, { type: 'narration', preview: t.answer }] }
+                : t,
+            );
+          } else if (['step_start', 'tool_call', 'tool_result'].includes(event.type)) {
+            patch((t) => ({
               ...t,
+              status: t.status === 'queued' ? 'streaming' : t.status,
               traces: [
-                ...t.traces,
+                ...t.traces.slice(-200),
                 {
-                  type: event.type,
+                  type: event.type as TraceStep['type'],
                   step: typeof event.step === 'number' ? event.step : undefined,
                   tool: typeof event.tool === 'string' ? event.tool : undefined,
                   args: event.args,
@@ -116,43 +240,62 @@ export function QueryPage({
               ],
             }));
           } else if (event.type === 'answer') {
-            patchTurn((t) => ({
+            if (event.status === 'failed') {
+              // What streamed before the failure stays: it is what the reader was shown.
+              patch((t) => ({ ...t, status: 'error', error: String(event.error || '回答失败'), ahead: undefined }));
+            } else {
+              patch((t) => ({
+                ...t,
+                status: 'done',
+                answer: String(event.text ?? ''),
+                sources: Array.isArray(event.sources) ? (event.sources as SourceRef[]) : [],
+                outlinks: Array.isArray(event.outlinks) ? (event.outlinks as string[]) : [],
+                usage: (event.usage as QATurn['usage']) || undefined,
+                truncated: event.stop_reason === 'budget',
+                ahead: undefined,
+              }));
+            }
+          } else if (event.type === 'queued') {
+            patch((t) => ({
               ...t,
-              status: 'done',
-              answer: String(event.text || ''),
-              sources: Array.isArray(event.sources) ? (event.sources as SourceRef[]) : [],
-              outlinks: Array.isArray(event.outlinks) ? (event.outlinks as string[]) : [],
-              usage: (event.usage as QATurn['usage']) || undefined,
+              status: 'queued',
+              ahead: typeof event.ahead === 'number' ? event.ahead : undefined,
             }));
           } else if (event.type === 'error') {
-            patchTurn((t) => ({
-              ...t,
-              status: 'error',
-              error: String(event.error || '查询失败'),
-            }));
+            patch((t) => ({ ...t, status: 'error', error: String(event.error || '查询失败') }));
           }
         },
         controller.signal,
       );
-      patchTurn((t) => (t.status === 'streaming' ? { ...t, status: 'done' } : t));
+      // A stream that ends without an answer did not finish: the connection went before the answer did.
+      patch((t) =>
+        IN_PROGRESS.includes(t.status)
+          ? {
+              ...t,
+              status: 'error',
+              error: t.answer ? '连接在回答完成前中断，以上是已收到的部分。' : '连接中断，没有收到回答。',
+            }
+          : t,
+      );
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
-        patchTurn((t) => ({ ...t, status: 'done', error: '已手动中止检索' }));
+        patch((t) => ({ ...t, status: 'aborted', ahead: undefined }));
       } else {
-        patchTurn((t) => ({
-          ...t,
-          status: 'error',
-          error: err instanceof Error ? err.message : String(err),
-        }));
+        patch((t) => ({ ...t, status: 'error', error: err instanceof Error ? err.message : String(err) }));
       }
     } finally {
-      setIsStreaming(false);
+      inFlight.current = false;
+      setBusy(false);
       abortRef.current = null;
     }
   };
 
+  const openSource = (turn: QATurn, source: SourceRef) =>
+    onOpenSource({ ...source, quote: citationQuote(turn.answer, source.doc_slug) });
+
   return (
     <Layout
+      hidden={isHidden}
       height="fill"
       contentWidth={900}
       defaultHasDividers
@@ -160,7 +303,7 @@ export function QueryPage({
         <LayoutHeader padding={3} hasDivider>
           <HStack hAlign="between" vAlign="center">
             <HStack gap={2} vAlign="center">
-              <Heading level={2}>溯源只读问答</Heading>
+              <Heading level={2}>溯源问答</Heading>
               <Badge label="只读沙箱 · 强制带出处" variant="yellow" />
             </HStack>
             {turns.length > 0 && (
@@ -169,8 +312,15 @@ export function QueryPage({
                 variant="ghost"
                 size="sm"
                 icon={<Icon icon={TrashIcon} size="sm" />}
-                isDisabled={isStreaming}
-                onClick={() => setTurns([])}
+                isDisabled={busy}
+                onClick={() => {
+                  setTurns([]);
+                  try {
+                    localStorage.removeItem(key.current);
+                  } catch {
+                    // nothing to remove
+                  }
+                }}
               />
             )}
           </HStack>
@@ -179,29 +329,27 @@ export function QueryPage({
       content={
         <LayoutContent padding={5}>
           <VStack gap={5}>
-            {turns.length === 0 && (
+            {ready && turns.length === 0 && (
               <VStack gap={4} paddingBlockStart={6}>
                 <EmptyState
                   icon={<Icon icon={SparklesIcon} size="lg" />}
                   title="向知识库提问"
-                  description="问答 Agent 仅使用 list_dir / read_file / grep_search 检索本地稳定快照，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。"
+                  description="问答 Agent 仅使用 list_dir / read_file / grep_search 检索本地稳定快照，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。可以追问，对话会保存在本浏览器中。"
                 />
                 <HStack gap={2} wrap="wrap" hAlign="center">
                   {STARTER_PROMPTS.map((sp) => (
-                    <Button
-                      key={sp}
-                      label={sp}
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => submitQuestion(sp)}
-                    />
+                    <Button key={sp} label={sp} variant="secondary" size="sm" onClick={() => ask(sp)} />
                   ))}
                 </HStack>
               </VStack>
             )}
 
-            {turns.map((turn) => (
-              <VStack key={turn.id} gap={3}>
+            {turns.map((turn, index) => (
+              <VStack
+                key={turn.id}
+                gap={3}
+                ref={index === turns.length - 1 ? tailRef : undefined}
+              >
                 <HStack hAlign="end">
                   <Card variant="yellow" padding={3} maxWidth="80%">
                     <Text weight="medium">{turn.question}</Text>
@@ -214,57 +362,65 @@ export function QueryPage({
                       <HStack gap={2} vAlign="center">
                         <StatusDot
                           variant={
-                            turn.status === 'streaming'
+                            turn.status === 'streaming' || turn.status === 'queued'
                               ? 'accent'
                               : turn.status === 'error'
                                 ? 'error'
-                                : 'success'
+                                : turn.status === 'aborted'
+                                  ? 'warning'
+                                  : 'success'
                           }
-                          label={
-                            turn.status === 'streaming'
-                              ? '正在检索知识库'
-                              : turn.status === 'error'
-                                ? '检索失败'
-                                : '已完成'
-                          }
+                          label={STATUS_LABELS[turn.status]}
                         />
                         <Text weight="semibold" size="sm">
-                          {turn.status === 'streaming' ? '正在检索知识库...' : '知识库回答'}
+                          {turn.status === 'queued'
+                            ? turn.ahead
+                              ? `排队中，前面还有 ${turn.ahead} 个问题`
+                              : '排队中，等待正在回答的问题完成'
+                            : turn.status === 'streaming'
+                              ? '正在检索知识库...'
+                              : STATUS_LABELS[turn.status]}
                         </Text>
                       </HStack>
-                      {turn.usage && (
-                        <HStack gap={1.5} wrap="wrap">
-                          {turn.usage.tool_calls !== undefined && (
-                            <Badge label={`${turn.usage.tool_calls} 次工具调用`} variant="neutral" />
-                          )}
-                          {turn.usage.prompt_tokens !== undefined && (
+                      <HStack gap={1.5} wrap="wrap" vAlign="center">
+                        {turn.usage &&
+                          (turn.usage.prompt_tokens ?? 0) + (turn.usage.completion_tokens ?? 0) > 0 && (
                             <Badge
-                              label={`${turn.usage.prompt_tokens + (turn.usage.completion_tokens || 0)} tokens`}
+                              label={`${(turn.usage.prompt_tokens ?? 0) + (turn.usage.completion_tokens ?? 0)} tokens`}
                               variant="blue"
                             />
                           )}
-                          {turn.usage.seconds !== undefined && (
-                            <Badge label={`${turn.usage.seconds.toFixed(1)}s`} variant="neutral" />
-                          )}
-                          {turn.answer && (
-                            <Button
-                              label="复制"
-                              variant="ghost"
-                              size="sm"
-                              icon={<Icon icon={ClipboardDocumentIcon} size="sm" />}
-                              onClick={() => {
-                                navigator.clipboard?.writeText(turn.answer);
-                                showToast({ body: '已复制 Markdown 回答' });
-                              }}
-                            />
-                          )}
-                        </HStack>
-                      )}
+                        {turn.usage?.seconds !== undefined && (
+                          <Badge label={`${turn.usage.seconds.toFixed(1)}s`} variant="neutral" />
+                        )}
+                        {turn.answer && turn.status !== 'streaming' && (
+                          <Button
+                            label="复制"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={ClipboardDocumentIcon} size="sm" />}
+                            onClick={() => {
+                              navigator.clipboard?.writeText(turn.answer);
+                              showToast({ body: '已复制 Markdown 回答' });
+                            }}
+                          />
+                        )}
+                        {turn.status === 'error' && (
+                          <Button
+                            label="重试"
+                            variant="secondary"
+                            size="sm"
+                            icon={<Icon icon={ArrowPathIcon} size="sm" />}
+                            isDisabled={busy}
+                            onClick={() => ask(turn.question, turn.id)}
+                          />
+                        )}
+                      </HStack>
                     </HStack>
 
                     {turn.traces.length > 0 && (
                       <Collapsible
-                        defaultIsOpen={turn.status === 'streaming'}
+                        defaultIsOpen={IN_PROGRESS.includes(turn.status)}
                         trigger={
                           <HStack gap={1.5} vAlign="center">
                             <Text size="sm" color="secondary" weight="medium">
@@ -277,15 +433,22 @@ export function QueryPage({
                           <VStack gap={1}>
                             {turn.traces.map((tr, idx) => (
                               <HStack key={idx} gap={2} vAlign="center" wrap="wrap">
-                                <Badge label={tr.type} variant={tr.type === 'tool_call' ? 'blue' : 'neutral'} />
-                                {tr.tool && <Text type="code" size="sm">{tr.tool}</Text>}
+                                <Badge
+                                  label={tr.type === 'narration' ? '说明' : tr.type}
+                                  variant={tr.type === 'tool_call' ? 'blue' : 'neutral'}
+                                />
+                                {tr.tool && (
+                                  <Text type="code" size="sm">
+                                    {tr.tool}
+                                  </Text>
+                                )}
                                 {tr.args !== undefined && (
                                   <Text size="sm" color="secondary" maxLines={1}>
                                     {JSON.stringify(tr.args)}
                                   </Text>
                                 )}
                                 {tr.preview && (
-                                  <Text size="sm" color="secondary" maxLines={1}>
+                                  <Text size="sm" color="secondary" maxLines={tr.type === 'narration' ? 3 : 1}>
                                     {tr.preview}
                                   </Text>
                                 )}
@@ -296,24 +459,43 @@ export function QueryPage({
                       </Collapsible>
                     )}
 
-                    {turn.status === 'streaming' && !turn.answer && (
-                      <HStack padding={2}>
-                        <Spinner size="sm" label="Agent 正在阅读相关页面..." />
+                    {IN_PROGRESS.includes(turn.status) && !turn.answer && (
+                      <HStack gap={2} padding={2} vAlign="center">
+                        <Spinner size="sm" label={turn.status === 'queued' ? '等待可用的回答名额...' : 'Agent 正在阅读相关页面...'} />
                       </HStack>
                     )}
 
-                    {turn.error && <Banner status="error" title="问答异常" description={turn.error} />}
+                    {turn.status === 'error' && (
+                      <Banner
+                        status="error"
+                        title={turn.answer ? '回答中断' : '没能回答这个问题'}
+                        description={turn.error}
+                      />
+                    )}
+                    {turn.status === 'aborted' && (
+                      <Banner
+                        status="info"
+                        title={turn.answer ? '已手动停止，以上是停止前已生成的内容。' : '已手动停止。'}
+                      />
+                    )}
+                    {turn.truncated && (
+                      <Banner
+                        status="warning"
+                        title="回答可能不完整"
+                        description="已到达工具调用步数上限，检索被提前结束。可在配置中调高 limits.max_steps 后重新提问。"
+                      />
+                    )}
 
                     {turn.answer && (
                       <WikiMarkdown
                         markdown={turn.answer}
                         sources={turn.sources}
                         onSelectSlug={onJumpToSlug}
-                        onSelectSource={onOpenSource}
+                        onSelectSource={(source) => onOpenSource(source)}
                       />
                     )}
 
-                    {turn.sources.length > 0 && (
+                    {turn.status === 'done' && turn.sources.length > 0 && (
                       <>
                         <Divider />
                         <VStack gap={2}>
@@ -328,7 +510,7 @@ export function QueryPage({
                                   variant="secondary"
                                   size="sm"
                                   icon={<Icon icon={DocumentTextIcon} size="sm" />}
-                                  onClick={() => onOpenSource(src)}
+                                  onClick={() => openSource(turn, src)}
                                 />
                                 {src.url && (
                                   <Button
@@ -362,14 +544,14 @@ export function QueryPage({
               <TextArea
                 label="输入问题"
                 isLabelHidden
-                placeholder="输入你的技术问题（例如：订单服务的幂等策略和关单超时是否存在冲突？）"
+                placeholder="输入你的技术问题，可以追问（例如：订单服务的幂等策略和关单超时是否存在冲突？）"
                 value={input}
                 onChange={setInput}
                 rows={2}
-                isDisabled={isStreaming}
+                isDisabled={busy}
               />
             </StackItem>
-            {isStreaming ? (
+            {busy ? (
               <Button
                 label="停止"
                 variant="destructive"
@@ -382,7 +564,7 @@ export function QueryPage({
                 variant="primary"
                 icon={<Icon icon={PaperAirplaneIcon} size="sm" />}
                 isDisabled={!input.trim()}
-                onClick={() => submitQuestion(input)}
+                onClick={() => ask(input)}
               />
             )}
           </HStack>

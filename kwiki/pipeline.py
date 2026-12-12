@@ -12,6 +12,8 @@ Failure policy (inherited from upstream lead_system.md, enforced in code):
   * resolver failure: no retry; record & continue.
   * analyzer failure: retry `cfg.retries` times; record & continue (or abort if configured).
   * organizer: runs only if >= 1 analyzer succeeded; no retry; record on failure.
+  A task the step limit cut off counts as a failure. A guard ending an idle spin does not (the work is
+  usually done by then), but it is reported as `stopped_early` so nobody mistakes it for a clean finish.
 
 Checkpoint state is persisted to `runs/<run_id>/checkpoint.json` after every task so `--resume`
 can skip completed batches and stages.
@@ -80,6 +82,23 @@ class Checkpoint:
 
 class PipelineAborted(RuntimeError):
     """Raised when a critical stage (such as extraction) cannot complete after retries."""
+
+
+def _incomplete(stage: str, res: AgentResult, max_steps: int) -> str | None:
+    """Why an attempt does not count, or None when it does.
+
+    A task the step limit cut off is as unusable as a crash. A guard's early wrap-up is no guarantee
+    either: an extractor that wrote nothing leaves its batch's documents out of the wiki, which then
+    answers as if they had said nothing.
+    """
+    if res.status == "failed":
+        return res.error or "unknown error"
+    if res.stop_reason == "budget":
+        return (f"hit the step limit ({max_steps} tool calls) and was cut off; "
+                "raise limits.max_steps or lower batch_tokens")
+    if stage == "extract" and not res.written:
+        return "wrote no wiki files"
+    return None
 
 
 class Pipeline:
@@ -245,21 +264,24 @@ class Pipeline:
         for bname, res in results:
             if res is None:
                 continue
-            if res.status == "failed":
-                failed.append((bname, res.error or "unknown error"))
-                ckpt.failures.append(asdict(Failure("extract", bname, res.error or "unknown error")))
+            reason = _incomplete("extract", res, self.cfg.limits.max_steps)
+            if reason:
+                failed.append((bname, reason))
+                ckpt.failures.append(asdict(Failure("extract", bname, reason)))
             else:
                 ckpt.extracted[bname] = {
                     "status": res.status,
+                    "stop_reason": res.stop_reason,
                     "written": res.written,
                     "data": res.data or {},
                 }
         ckpt.save(ckpt_path)
 
         if failed:
-            names = ", ".join(b for b, _ in failed)
+            detail = "; ".join(f"{b}: {why}" for b, why in failed)
             raise PipelineAborted(
-                f"extraction failed for batch(es): {names}. Fix the issue and re-run with --resume {ckpt.run_id}."
+                f"extraction failed for batch(es) {detail}. "
+                f"Fix the issue and re-run with --resume {ckpt.run_id}."
             )
 
         overlays = [(d.name, draft_root / d.name) for d in batch_dirs]
@@ -315,11 +337,13 @@ class Pipeline:
             metrics=metrics,
             retries=0,
         )
-        if res.status == "failed":
-            ckpt.failures.append(asdict(Failure("resolve", "resolver", res.error or "unknown error")))
-            ckpt.resolved = {"status": "failed", "error": res.error}
+        reason = _incomplete("resolve", res, self.cfg.limits.max_steps)
+        if reason:
+            ckpt.failures.append(asdict(Failure("resolve", "resolver", reason)))
+            ckpt.resolved = {"status": "failed", "error": reason}
         else:
-            ckpt.resolved = {"status": res.status, "written": res.written, "data": res.data or {}}
+            ckpt.resolved = {"status": res.status, "stop_reason": res.stop_reason,
+                             "written": res.written, "data": res.data or {}}
             self._snapshot("resolve")
         ckpt.save(ckpt_path)
 
@@ -367,20 +391,22 @@ class Pipeline:
         for bname, res in results:
             if res is None:
                 continue
-            if res.status == "failed":
-                failed.append((bname, res.error or "unknown error"))
-                ckpt.failures.append(asdict(Failure("analyze", bname, res.error or "unknown error")))
+            reason = _incomplete("analyze", res, self.cfg.limits.max_steps)
+            if reason:
+                failed.append((bname, reason))
+                ckpt.failures.append(asdict(Failure("analyze", bname, reason)))
             else:
                 ckpt.analyzed[bname] = {
                     "status": res.status,
+                    "stop_reason": res.stop_reason,
                     "written": res.written,
                     "data": res.data or {},
                 }
         ckpt.save(ckpt_path)
 
         if failed and self.cfg.abort_on_analyzer_failure:
-            names = ", ".join(b for b, _ in failed)
-            raise PipelineAborted(f"analysis failed for batch(es): {names}")
+            detail = "; ".join(f"{b}: {why}" for b, why in failed)
+            raise PipelineAborted(f"analysis failed for batch(es) {detail}")
 
         succeeded_overlays = [(d.name, draft_root / d.name) for d in batch_dirs if d.name in ckpt.analyzed]
         mrep = merge.merge_overlays(self.cfg.wiki_dir, succeeded_overlays, stage="analyze")
@@ -436,11 +462,13 @@ class Pipeline:
             metrics=metrics,
             retries=0,
         )
-        if res.status == "failed":
-            ckpt.failures.append(asdict(Failure("organize", "organizer", res.error or "unknown error")))
-            ckpt.organized = {"status": "failed", "error": res.error}
+        reason = _incomplete("organize", res, self.cfg.limits.max_steps)
+        if reason:
+            ckpt.failures.append(asdict(Failure("organize", "organizer", reason)))
+            ckpt.organized = {"status": "failed", "error": reason}
         else:
-            ckpt.organized = {"status": res.status, "written": res.written, "data": res.data or {}}
+            ckpt.organized = {"status": res.status, "stop_reason": res.stop_reason,
+                              "written": res.written, "data": res.data or {}}
             self._snapshot("organize")
         ckpt.save(ckpt_path)
 
@@ -457,6 +485,12 @@ class Pipeline:
         ckpt.save(ckpt_path)
         self._snapshot("finalize (sweep stubs + lint)")
 
+        stopped = [{"stage": stage, "task": task}
+                   for stage, done in (("extract", ckpt.extracted), ("analyze", ckpt.analyzed))
+                   for task, info in done.items() if info.get("stop_reason") == "idle"]
+        stopped += [{"stage": stage, "task": task} for stage, task, info in (
+            ("resolve", "resolver", ckpt.resolved), ("organize", "organizer", ckpt.organized))
+                    if info and info.get("stop_reason") == "idle"]
         report = {
             "run_id": ckpt.run_id,
             "batches_expected": len(ckpt.batches),
@@ -469,6 +503,7 @@ class Pipeline:
             "lint_blocking": blocking,
             "lint_summary": lint.lint_summary(findings),
             "failures": ckpt.failures,
+            "stopped_early": stopped,
         }
         write_json(run_dir / "report.json", report)
         return report
@@ -523,12 +558,15 @@ class Pipeline:
                 attempt=attempt,
                 usage=res.usage,
                 error=res.error,
+                stop_reason=res.stop_reason,
                 started_at=t0,
             ))
             last = res
-            await emit(self.on_event, {"type": "task_end", **context, "status": res.status, "error": res.error})
-            if res.status != "failed":
+            reason = _incomplete(stage, res, self.cfg.limits.max_steps)
+            await emit(self.on_event, {"type": "task_end", **context, "status": res.status,
+                                       "error": res.error, "reason": reason})
+            if reason is None:
                 return res
-            log.warning("[%s/%s] attempt %d failed: %s", stage, task_name, attempt, res.error)
+            log.warning("[%s/%s] attempt %d does not count: %s", stage, task_name, attempt, reason)
         assert last is not None
         return last

@@ -72,7 +72,7 @@ def test_same_path_rewrites_and_search_streak_stop_early(tmp_path):
     ])
     runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=20, repeat_threshold=3))
     res = asyncio.run(runner.run("sys", "task", sb, name="writes"))
-    assert res.status == "max_steps"
+    assert res.status == "max_steps" and res.stop_reason == "idle"  # a guard ended the spin, not the budget
     assert res.data == {"stopped": True}
     assert client.calls == 5  # 2 writes, 2 refusals, 1 wrap-up — not the remaining step budget
     text = (wiki / "acme.md").read_text(encoding="utf-8")
@@ -85,7 +85,7 @@ def test_same_path_rewrites_and_search_streak_stop_early(tmp_path):
     client = FakeClient(searches + [_resp(content='{"stopped": true}')])
     runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=20, repeat_threshold=3))
     res = asyncio.run(runner.run("sys", "task", sb, name="searches"))
-    assert res.status == "max_steps"
+    assert res.status == "max_steps" and res.stop_reason == "idle"
     assert client.calls == 8  # 5 searches, 2 refusals, 1 wrap-up
 
 
@@ -104,7 +104,7 @@ def test_identical_repeat_after_the_nudge_wraps_up(tmp_path):
     ])
     runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=20, repeat_threshold=3))
     res = asyncio.run(runner.run("sys", "task", sb, name="repeat"))
-    assert res.status == "max_steps"
+    assert res.status == "max_steps" and res.stop_reason == "idle"
     assert res.data == {"stopped": True}
     assert client.calls == 5
 
@@ -122,6 +122,6 @@ def test_inline_tool_call_and_max_steps_wrapup(tmp_path):
     ])
     runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=2))
     res = asyncio.run(runner.run("sys", "task", sb, name="t2"))
-    assert res.status == "max_steps"
+    assert res.status == "max_steps" and res.stop_reason == "budget"  # the step budget ran out
     assert res.data == {"wrapped": True}
     assert res.usage.tool_calls == 2

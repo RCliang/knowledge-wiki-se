@@ -23,7 +23,12 @@ async def ask(
     prompts_dir: Path | None = None,
     transcript_dir: Path | None = None,
     on_event: EventHook | None = None,
+    history: list[dict] | None = None,
+    stream: bool = False,
 ) -> AgentResult:
+    """Answer one question from the wiki. `history` holds earlier turns of the conversation as
+    {"question", "answer"} pairs, so a follow-up question can be read in context; they change what
+    the question means, not where the facts come from, which stays wiki/ alone."""
     if not cfg.wiki_dir.is_dir():
         raise FileNotFoundError(f"wiki directory does not exist: {cfg.wiki_dir}")
     model = cfg.model_for("qa")
@@ -31,8 +36,12 @@ async def ask(
     sandbox = Sandbox.of(Mount("wiki", cfg.wiki_dir, writable=False))
     pdir = prompts_dir if prompts_dir is not None else (cfg.prompts_dir or prompts.PROMPTS_DIR)
     system = prompts.load("qa_system", pdir)
+    note = prompts.load_optional("qa_history", pdir) if history else ""
+    if note:  # a qa_history.md of one's own, even an empty one, replaces the built-in note
+        system = f"{system.rstrip()}\n\n{note}"
     try:
-        return await runner.run(system, question, sandbox, name="qa", on_event=on_event)
+        return await runner.run(system, question, sandbox, name="qa", on_event=on_event,
+                                history=history, stream=stream and on_event is not None)
     finally:
         if client_factory is default_client_factory:
             await runner.client.close()

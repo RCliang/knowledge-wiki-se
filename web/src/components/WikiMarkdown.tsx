@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from 'react';
+import { createContext, Fragment, useContext, useEffect, isValidElement, useRef, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { VStack, HStack } from '@astryxdesign/core/Stack';
@@ -10,17 +10,47 @@ import { CodeBlock } from '@astryxdesign/core/CodeBlock';
 import { Divider } from '@astryxdesign/core/Divider';
 import { Card } from '@astryxdesign/core/Card';
 import type { SourceRef } from '../api';
+import { isBlockOf } from '../search';
 
 const FRONTMATTER_RE = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 const INLINE_TOKEN_RE = /(\[\[[^\]|#]+(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]|\[source:\s*[^\]|]+(?:\|\s*as-of:\s*[^\]]+)?\])/g;
+
+/** A line of the page's markdown, to be set off from the rest: where a search hit points. */
+export interface PageFocus {
+  line: number;
+  text: string;
+}
+
+/** Whether the table row being drawn is the one a hit points at; its cells cannot tell on their own. */
+const InHitRow = createContext(false);
+
+function Marked({ isMarked, children }: { isMarked: boolean; children: ReactNode }) {
+  // Set off until another page is opened, so the reader can see where the search led.
+  return isMarked ? (
+    <Card variant="yellow" padding={3} data-kwiki-hit="">
+      {children}
+    </Card>
+  ) : (
+    <>{children}</>
+  );
+}
 
 function stripFrontmatter(md: string): string {
   return md.replace(FRONTMATTER_RE, '').trim();
 }
 
+function sentenceText(node: ReactNode): string {
+  /** The text of a paragraph through its inline markup, so a citation carries the whole sentence. */
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(sentenceText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) return sentenceText(node.props.children);
+  return '';
+}
+
 function renderInlineTokens(
   text: string,
   sources: SourceRef[],
+  quote: string,
   onSelectSlug?: (slug: string) => void,
   onSelectSource?: (source: SourceRef) => void,
 ): ReactNode[] {
@@ -63,7 +93,7 @@ function renderInlineTokens(
           label={label}
           variant="secondary"
           size="sm"
-          onClick={() => onSelectSource?.(matched)}
+          onClick={() => onSelectSource?.({ ...matched, quote })}
         />
       );
     }
@@ -74,15 +104,16 @@ function renderInlineTokens(
 function transformChildren(
   children: ReactNode,
   sources: SourceRef[],
+  quote: string,
   onSelectSlug?: (slug: string) => void,
   onSelectSource?: (source: SourceRef) => void,
 ): ReactNode {
   if (typeof children === 'string') {
-    return renderInlineTokens(children, sources, onSelectSlug, onSelectSource);
+    return renderInlineTokens(children, sources, quote, onSelectSlug, onSelectSource);
   }
   if (Array.isArray(children)) {
     return children.map((child, i) => (
-      <Fragment key={i}>{transformChildren(child, sources, onSelectSlug, onSelectSource)}</Fragment>
+      <Fragment key={i}>{transformChildren(child, sources, quote, onSelectSlug, onSelectSource)}</Fragment>
     ));
   }
   return children;
@@ -97,45 +128,72 @@ function extractPlainText(node: ReactNode): string {
 export function WikiMarkdown({
   markdown,
   sources = [],
+  focus = null,
   onSelectSlug,
   onSelectSource,
 }: {
   markdown: string;
   sources?: SourceRef[];
+  /** The line the reader was brought to this page for: its block is set off and scrolled into view. */
+  focus?: PageFocus | null;
   onSelectSlug?: (slug: string) => void;
   onSelectSource?: (source: SourceRef) => void;
 }) {
   const clean = stripFrontmatter(markdown);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const hit = (node: ReactNode) => focus !== null && isBlockOf(sentenceText(node), focus.text);
+
+  useEffect(() => {
+    if (focus === null) return;
+    rootRef.current?.querySelector('[data-kwiki-hit]')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [focus, markdown]);
 
   return (
-    <VStack gap={3}>
+    <VStack ref={rootRef} gap={3}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          h1: ({ children }) => <Heading level={1}>{children}</Heading>,
+          h1: ({ children }) => (
+            <Marked isMarked={hit(children)}>
+              <Heading level={1}>{children}</Heading>
+            </Marked>
+          ),
           h2: ({ children }) => (
             <VStack gap={1} paddingBlockStart={2}>
-              <Heading level={2}>{children}</Heading>
+              <Marked isMarked={hit(children)}>
+                <Heading level={2}>{children}</Heading>
+              </Marked>
               <Divider />
             </VStack>
           ),
-          h3: ({ children }) => <Heading level={3}>{children}</Heading>,
-          h4: ({ children }) => <Heading level={4}>{children}</Heading>,
+          h3: ({ children }) => (
+            <Marked isMarked={hit(children)}>
+              <Heading level={3}>{children}</Heading>
+            </Marked>
+          ),
+          h4: ({ children }) => (
+            <Marked isMarked={hit(children)}>
+              <Heading level={4}>{children}</Heading>
+            </Marked>
+          ),
           p: ({ children }) => {
             const plain = extractPlainText(children);
-            if (plain.includes('CONFLICT:')) {
-              return (
-                <Banner
-                  status="warning"
-                  title="跨文档口径冲突（CONFLICT）"
-                  description={transformChildren(children, sources, onSelectSlug, onSelectSource)}
-                />
-              );
-            }
+            const cite = (node: ReactNode) =>
+              transformChildren(node, sources, sentenceText(node), onSelectSlug, onSelectSource);
             return (
-              <Text as="p" display="block">
-                {transformChildren(children, sources, onSelectSlug, onSelectSource)}
-              </Text>
+              <Marked isMarked={hit(children)}>
+                {plain.includes('CONFLICT:') ? (
+                  <Banner
+                    status="warning"
+                    title="跨文档口径冲突（CONFLICT）"
+                    description={cite(children)}
+                  />
+                ) : (
+                  <Text as="p" display="block">
+                    {cite(children)}
+                  </Text>
+                )}
+              </Marked>
             );
           },
           ul: ({ children }) => (
@@ -150,19 +208,22 @@ export function WikiMarkdown({
           ),
           li: ({ children }) => {
             const plain = extractPlainText(children);
-            if (plain.includes('CONFLICT:')) {
-              return (
-                <Banner
-                  status="warning"
-                  title="跨文档口径冲突（CONFLICT）"
-                  description={transformChildren(children, sources, onSelectSlug, onSelectSource)}
-                />
-              );
-            }
+            const cite = (node: ReactNode) =>
+              transformChildren(node, sources, sentenceText(node), onSelectSlug, onSelectSource);
             return (
-              <Text as="p" display="block">
-                • {transformChildren(children, sources, onSelectSlug, onSelectSource)}
-              </Text>
+              <Marked isMarked={hit(children)}>
+                {plain.includes('CONFLICT:') ? (
+                  <Banner
+                    status="warning"
+                    title="跨文档口径冲突（CONFLICT）"
+                    description={cite(children)}
+                  />
+                ) : (
+                  <Text as="p" display="block">
+                    • {cite(children)}
+                  </Text>
+                )}
+              </Marked>
             );
           },
           blockquote: ({ children }) => (
@@ -194,23 +255,29 @@ export function WikiMarkdown({
               </VStack>
             </Card>
           ),
-          tr: ({ children }) => <tr>{children}</tr>,
-          th: ({ children }) => (
-            <th>
+          tr: ({ children }) => <InHitRow.Provider value={hit(children)}><tr>{children}</tr></InHitRow.Provider>,
+          th: ({ children }) => {
+            const inHitRow = useContext(InHitRow);
+            const cell = (
               <HStack padding={1.5}>
                 <Text weight="semibold" size="sm">
                   {children}
                 </Text>
               </HStack>
-            </th>
-          ),
-          td: ({ children }) => (
-            <td>
+            );
+            return <th>{inHitRow ? <Marked isMarked>{cell}</Marked> : cell}</th>;
+          },
+          td: ({ children }) => {
+            const inHitRow = useContext(InHitRow);
+            const cell = (
               <HStack padding={1.5}>
-                <Text size="sm">{transformChildren(children, sources, onSelectSlug, onSelectSource)}</Text>
+                <Text size="sm">
+                  {transformChildren(children, sources, sentenceText(children), onSelectSlug, onSelectSource)}
+                </Text>
               </HStack>
-            </td>
-          ),
+            );
+            return <td>{inHitRow ? <Marked isMarked>{cell}</Marked> : cell}</td>;
+          },
         }}>
         {clean}
       </ReactMarkdown>

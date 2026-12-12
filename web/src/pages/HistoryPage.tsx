@@ -15,35 +15,50 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { ArrowPathIcon, ArrowUturnLeftIcon } from '@heroicons/react/24/outline';
 import { api, type HistoryCommit } from '../api';
 
-export function HistoryPage() {
+export function HistoryPage({
+  isHidden = false,
+  selectedSha,
+  onSelectSha,
+  onWikiChanged,
+}: {
+  /** Shown as hidden rather than unmounted when another page is open. */
+  isHidden?: boolean;
+  /** The commit whose diff is shown; it is in the address, so `onSelectSha` changes that too. */
+  selectedSha: string;
+  onSelectSha: (sha: string, replace?: boolean) => void;
+  /** Called when a rollback replaced the wiki. */
+  onWikiChanged?: () => void;
+}) {
   const showToast = useToast();
   const confirm = useImperativeAlertDialog();
   const [commits, setCommits] = useState<HistoryCommit[]>([]);
-  const [selectedSha, setSelectedSha] = useState<string>('');
   const [diffText, setDiffText] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Read when the page opens, on Refresh, and after a rollback. Choosing a commit does not change the list,
+  // so it is not read again for that.
   const loadHistory = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const list = await api.getHistory(100);
-      setCommits(list);
-      if (list.length > 0 && !selectedSha) {
-        setSelectedSha(list[0].sha);
-      }
+      setCommits(await api.getHistory(100));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [selectedSha]);
+  }, []);
 
   useEffect(() => {
     loadHistory();
   }, [loadHistory]);
+
+  // The latest commit is shown by default; that is not a move in the browser's history.
+  useEffect(() => {
+    if (commits.length > 0 && !selectedSha) onSelectSha(commits[0].sha, true);
+  }, [commits, selectedSha, onSelectSha]);
 
   useEffect(() => {
     if (!selectedSha) return;
@@ -77,7 +92,9 @@ export function HistoryPage() {
         try {
           const res = await api.rollback(commit.sha);
           showToast({ body: `已回滚，新提交：${res.sha.slice(0, 7)}` });
-          setSelectedSha(res.sha);
+          if (res.warning) showToast({ body: res.warning });
+          onSelectSha(res.sha);
+          onWikiChanged?.();
           await loadHistory();
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err));
@@ -89,6 +106,7 @@ export function HistoryPage() {
   return (
     <>
       <Layout
+        hidden={isHidden}
         height="fill"
         defaultHasDividers
         header={
@@ -142,7 +160,7 @@ export function HistoryPage() {
                     size="sm"
                     width="100%"
                     endContent={<Badge label={c.sha.slice(0, 7)} variant="neutral" />}
-                    onClick={() => setSelectedSha(c.sha)}
+                    onClick={() => onSelectSha(c.sha)}
                   />
                   <Text size="2xs" color="secondary">
                     {c.date}

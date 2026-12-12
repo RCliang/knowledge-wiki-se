@@ -28,11 +28,77 @@ from .sync.base import recover, synchronize
 from .sync.feishu import FeishuConnector
 from .sync.scheduler import Scheduler
 from .sync.settings import SyncSettings, credential
-from .tools import Mount, Sandbox
+from .vision import Vision
+
+
+class HistoryTurn(BaseModel):
+    question: str = Field(min_length=1, max_length=50000)
+    answer: str = Field(max_length=200000)
 
 
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=50000)
+    history: list[HistoryTurn] = Field(default_factory=list, max_length=100)  # earlier turns, oldest first
+
+
+def clip_history(history: list[dict], turns: int, chars: int) -> list[dict]:
+    """The most recent turns that fit in `chars` characters, the oldest dropped first. The latest turn
+    stays even when it is too long on its own: it is what a follow-up question refers to most."""
+    kept, used = [], 0
+    for turn in reversed(history[-turns:] if turns > 0 else []):
+        size = len(turn["question"]) + len(turn["answer"])
+        if kept and used + size > chars:
+            break
+        kept.append(turn)
+        used += size
+    return kept[::-1]
+
+
+class Gate:
+    """Lets a limited number of questions run at once and keeps the others waiting, in order of
+    arrival. Each caller names the limit, so a changed setting applies without a restart."""
+
+    def __init__(self):
+        self.limit, self.active = 1, 0
+        self.waiters: list[asyncio.Future] = []
+
+    def enter(self, limit: int) -> asyncio.Future | None:
+        """Take a slot, or get a ticket to wait for one."""
+        self.limit = max(1, limit)
+        if not self.waiters and self.active < self.limit:
+            self.active += 1
+            return None
+        ticket = asyncio.get_running_loop().create_future()
+        self.waiters.append(ticket)
+        return ticket
+
+    def ahead(self, ticket: asyncio.Future) -> int:
+        return self.waiters.index(ticket)
+
+    async def wait(self, ticket: asyncio.Future) -> None:
+        """Return holding a slot, or raise without holding one."""
+        try:
+            await ticket
+        except asyncio.CancelledError:
+            # Cancelling the waiter cancels the ticket it waits on, unless the slot had already come to it.
+            if ticket.done() and not ticket.cancelled():
+                self.release()  # the slot came as the question was given up: pass it on
+            else:
+                self.drop(ticket)
+            raise
+
+    def release(self) -> None:
+        self.active -= 1
+        while self.waiters and self.active < self.limit:
+            ticket = self.waiters.pop(0)
+            if not ticket.done():  # one that was given up while waiting needs no slot
+                self.active += 1
+                ticket.set_result(None)
+
+    def drop(self, ticket: asyncio.Future | None) -> None:
+        """A ticket that will not be waited for after all."""
+        if ticket is not None and ticket in self.waiters:
+            self.waiters.remove(ticket)
 
 
 class Build(BaseModel):
@@ -71,6 +137,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return SyncSettings.model_validate(config().sync)
 
     builds = Builds(client_factory)
+    questions = Gate()
 
     async def sync(dry_run=False):
         if builds.writer.locked():
@@ -107,6 +174,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         with FileLock(str(cfg.workspace / ".kwiki-server.lock"), timeout=0):
             recover(cfg.docs_dir.parent)
             settings()
+            await asyncio.to_thread(builds.prune, cfg)
             task = asyncio.create_task(scheduler.run())
             try:
                 yield
@@ -142,8 +210,15 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     @api.get("/api/wiki/tree")
     def tree():
+        cfg = config()
         with builds.view_lock:
-            return browse.tree(lint.load_wiki(config().wiki_dir))
+            return {**browse.tree(lint.load_wiki(cfg.wiki_dir)), "revision": browse.revision(cfg.wiki_dir)}
+
+    @api.get("/api/wiki/revision")
+    def wiki_revision():
+        """Lets the browser tell whether the wiki it shows is still the published one."""
+        with builds.view_lock:
+            return {"revision": browse.revision(config().wiki_dir)}
 
     @api.get("/api/wiki/conflicts")
     def list_conflicts():
@@ -173,14 +248,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     @api.get("/api/wiki/search")
     def search(q: str = Query(min_length=1)):
         with builds.view_lock:
-            wiki = config().wiki_dir
-            if not wiki.is_dir():
-                return {"pages": [], "matches": []}
-            result = Sandbox.of(Mount("wiki", wiki)).grep_search(q, "wiki")
-            hits = result.splitlines() if result.startswith("wiki/") else []
-            pages = {line[5:].split(":", 1)[0] for line in hits if line.startswith("wiki/")}
-            pages.update(p for p in lint.load_wiki(wiki) if q.casefold() in p.casefold())
-            return {"pages": sorted(pages), "matches": hits}
+            return browse.search(lint.load_wiki(config().wiki_dir), q)
 
     @api.get("/api/wiki/history")
     def history(limit: int = Query(100, ge=1, le=1000)):
@@ -202,47 +270,70 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
         with builds.view_lock:
-            return {"sha": worktree.rollback(config().wiki_dir, body.sha)}
+            cfg = config()
+            target = worktree.revision(cfg.wiki_dir, body.sha)
+            result = {"sha": worktree.rollback(cfg.wiki_dir, body.sha)}
+            previous = worktree.corpus_id(cfg.wiki_dir, target)
+            if previous and not (cfg.runs_dir / previous / "stage/data_room/docs").is_dir():
+                result["warning"] = ("the corpus snapshot of this version was cleaned up: citations cannot open "
+                                     "their source until a full build is started by hand")
+            return result
 
     @api.post("/api/query")
     async def ask(body: Question):
         cfg = config()
         if not cfg.wiki_dir.is_dir():
             raise HTTPException(404, "wiki has not been built")
+        history = clip_history([turn.model_dump() for turn in body.history],
+                               cfg.qa_history_turns, cfg.qa_history_chars)
 
         async def events():
-            queue = asyncio.Queue()
-            with tempfile.TemporaryDirectory() as tmp:
-                snapshot = replace(cfg, workspace=Path(tmp))
-                def pin():
-                    with builds.view_lock:
-                        snapshot.wiki_dir.mkdir()
-                        for name, value in lint.load_wiki(cfg.wiki_dir).items():
-                            write_text(snapshot.wiki_dir / name, value)
-                        room = published_room(cfg)
-                        rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return read_json(room / "manifest.json", {}), rid
-                refs, rid = await asyncio.to_thread(pin)
-                async def run():
-                    def emit(event):
-                        if event["type"] == "answer":
-                            event["sources"] = browse.sources(event["text"], refs, rid)
-                            event["outlinks"] = browse.links(event["text"])
-                        queue.put_nowait(event)
+            # The page is told at once when the question has to wait, so it can say so.
+            ticket = questions.enter(cfg.qa_concurrency)
+            holding = ticket is None  # a slot taken at once is held from here on
+            try:
+                if ticket is not None:
+                    yield frame({"type": "queued", "ahead": questions.ahead(ticket)})
+                    await questions.wait(ticket)
+                    holding = True
+                queue = asyncio.Queue()
+                with tempfile.TemporaryDirectory() as tmp:
+                    snapshot = replace(cfg, workspace=Path(tmp))
+                    def pin():
+                        with builds.view_lock:
+                            snapshot.wiki_dir.mkdir()
+                            for name, value in lint.load_wiki(cfg.wiki_dir).items():
+                                write_text(snapshot.wiki_dir / name, value)
+                            room = published_room(cfg)
+                            rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
+                            return read_json(room / "manifest.json", {}), rid
+                    refs, rid = await asyncio.to_thread(pin)
+                    async def run():
+                        def emit(event):
+                            if event["type"] == "answer":
+                                event["sources"] = browse.sources(event["text"], refs, rid)
+                                event["outlinks"] = browse.links(event["text"])
+                            queue.put_nowait(event)
+                        try:
+                            await query.ask(body.question, snapshot, client_factory=client_factory, on_event=emit,
+                                            history=history, stream=cfg.qa_stream)
+                        except Exception as exc:
+                            emit({"type": "error", "error": str(exc)})
+                        finally:
+                            queue.put_nowait(None)
+                    task = asyncio.create_task(run())
                     try:
-                        await query.ask(body.question, snapshot, client_factory=client_factory, on_event=emit)
-                    except Exception as exc:
-                        emit({"type": "error", "error": str(exc)})
+                        while (event := await queue.get()) is not None:
+                            yield frame(event)
                     finally:
-                        queue.put_nowait(None)
-                task = asyncio.create_task(run())
-                try:
-                    while (event := await queue.get()) is not None:
-                        yield frame(event)
-                finally:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+            finally:
+                if holding:
+                    questions.release()
+                else:
+                    questions.drop(ticket)
         return stream(events())
 
     @api.get("/api/docs")
@@ -252,6 +343,14 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         for f in cfg.docs_dir.glob("*.txt"):
             records.setdefault(f.stem, {"doc_slug": f.stem, "provider": "local", "status": "active",
                                         "updated_at": f.stat().st_mtime})
+        for slug, record in records.items():
+            try:
+                with (cfg.docs_dir / f"{slug}.txt").open(encoding="utf-8") as stream:
+                    counted = preprocess.picture_counts(stream.readline())
+            except OSError:  # a document that is deleted, or was never fetched
+                counted = None
+            if counted:
+                record["pictures"] = counted
         return [records[k] for k in sorted(records)]
 
     @api.post("/api/docs/upload")
@@ -280,11 +379,11 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 with source.open("wb") as out:
                     await asyncio.to_thread(shutil.copyfileobj, file.file, out)
                 try:
-                    text = (await asyncio.to_thread(preprocess.normalize_any, source)).strip()
+                    # The writer is held, so nothing else is using the model endpoint right now.
+                    vision = Vision.from_config(cfg, client_factory, cfg.prompts_dir)
+                    text = (await asyncio.to_thread(preprocess.stamped, source, vision)).strip()
                 except Exception as exc:
                     raise HTTPException(422, f"conversion failed: {exc}") from exc
-                if not text.startswith("[SOURCE:"):
-                    text = preprocess.provenance_header(source) + "\n\n" + text
                 shutil.copyfile(source, target)
                 write_text(dest, text + "\n")
             return {"doc_slug": slug}
@@ -374,6 +473,29 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
         return await builds.start(config(), None, resume=run_id)
+
+    @api.post("/api/runs/{run_id}/cancel", status_code=202)
+    async def cancel(run_id: str):
+        run_folder(run_id)
+        try:
+            builds.cancel(run_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        return {"run_id": run_id}
+
+    @api.delete("/api/runs/{run_id}")
+    async def discard(run_id: str):
+        folder = run_folder(run_id)
+        if builds.writer.locked():
+            raise HTTPException(409, "another write operation is running")
+        async with builds.writer:
+            cfg = config()
+            room = published_room(cfg)
+            published = None if room == cfg.docs_dir.parent else room.parent.parent.name
+            if run_id == published:
+                raise HTTPException(409, "this run's corpus snapshot is the published one")
+            await asyncio.to_thread(builds.discard, cfg, folder)
+        return {"run_id": run_id}
 
     @api.get("/api/runs/{run_id}/events")
     async def run_events(run_id: str, after: int = Query(0, ge=0)):
@@ -478,8 +600,13 @@ def validate_config(cfg):
     validated = TypeAdapter(Config).validate_python(asdict(cfg))
     if asdict(validated) != asdict(cfg):
         raise ValueError("incorrect YAML value type")
-    if min(cfg.batch_chars, cfg.batch_tokens, cfg.max_concurrency, cfg.limits.max_steps) <= 0 or cfg.retries < 0:
-        raise ValueError("batch size, concurrency and step limits must be positive")
+    if min(cfg.batch_chars, cfg.batch_tokens, cfg.max_concurrency, cfg.limits.max_steps, cfg.max_images_per_doc,
+           cfg.qa_concurrency, cfg.qa_history_chars) <= 0 or cfg.retries < 0:
+        raise ValueError("batch size, concurrency, image and step limits must be positive")
+    if cfg.qa_history_turns < 0:
+        raise ValueError("qa_history_turns cannot be negative")
+    if cfg.runs_retention < 0:
+        raise ValueError("runs_retention cannot be negative")
 
 
 SECRET_FIELDS = {"api_key", "app_secret", "verification_token"}

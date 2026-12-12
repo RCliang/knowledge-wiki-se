@@ -12,7 +12,7 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { useToast } from '@astryxdesign/core/Toast';
 import { api, type PromptDetail } from '../api';
 
-export function SettingsPage() {
+export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
   const showToast = useToast();
   const [activeTab, setActiveTab] = useState<'config' | 'prompts'>('config');
 
@@ -115,6 +115,7 @@ export function SettingsPage() {
 
   return (
     <Layout
+      hidden={isHidden}
       height="fill"
       defaultHasDividers
       header={

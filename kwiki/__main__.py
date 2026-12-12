@@ -9,9 +9,10 @@ import logging
 import sys
 from pathlib import Path
 
-from . import lint, preprocess, query
+from . import lint, preprocess, prompts, query
 from .config import load_config
-from .pipeline import Pipeline, PipelineAborted
+from .pipeline import Pipeline, PipelineAborted, default_client_factory
+from .vision import Vision
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -51,7 +52,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "preprocess":
         raw = Path(args.raw) if args.raw else cfg.raw
-        docs = preprocess.preprocess_dir(raw, cfg.docs_dir)
+        vision = Vision.from_config(cfg, default_client_factory, cfg.prompts_dir or prompts.PROMPTS_DIR)
+        docs = preprocess.preprocess_dir(raw, cfg.docs_dir, vision)
         batches = preprocess.batch_documents(docs, cfg.batch_chars)
         dirs = preprocess.materialize_batches(batches, cfg.batches_dir)
         print(f"Preprocessed {len(docs)} doc(s) -> {len(dirs)} batch(es) in {cfg.batches_dir}")

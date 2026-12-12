@@ -1,0 +1,485 @@
+"""Questions: the answer streamed as it is written, earlier turns read in context, and a line when the
+model is busy."""
+import asyncio
+import contextlib
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import yaml
+
+from kwiki import query
+from kwiki.config import Config, ModelConfig, RunnerLimits
+from kwiki.query import ask
+from kwiki.runner import AgentRunner, STREAM_UNSUPPORTED
+from kwiki.server import Gate, clip_history, create_app
+from kwiki.tools import Mount, Sandbox
+
+from test_pipeline_e2e import ScriptedLLM, _resp, _tc
+
+USAGE = SimpleNamespace(prompt_tokens=20, completion_tokens=10, prompt_tokens_details=None)
+
+
+@pytest.fixture(autouse=True)
+def endpoints_not_yet_tried():
+    """The runner remembers per endpoint whether it can stream; every test starts without that memory."""
+    STREAM_UNSUPPORTED.clear()
+
+
+def chunk(content=None, calls=(), usage=None):
+    """One streamed piece of a response: a bit of text, bits of tool calls, and (on the last one) usage."""
+    parts = [SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(name=name, arguments=arguments))
+             for index, call_id, name, arguments in calls]
+    return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content, tool_calls=parts))],
+                           usage=usage)
+
+
+def final(content=None, calls=()):
+    return chunk(content, calls, usage=USAGE)
+
+
+class Rejected(Exception):
+    """An HTTP error the client library would raise, as far as the runner can tell."""
+    status_code = 400
+
+
+class StreamClient:
+    """Answers each request with the next item of `plans`: a list of chunks (a stream), a whole
+    response, or an exception to raise."""
+
+    def __init__(self, *plans):
+        self.plans, self.requests = list(plans), []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, messages, tools=None, **kwargs):
+        # A copy: the runner keeps adding to the conversation after the request.
+        self.requests.append({"messages": [dict(message) for message in messages], "tools": tools, **kwargs})
+        plan = self.plans.pop(0)
+        if isinstance(plan, Exception):
+            raise plan
+        if not isinstance(plan, list):
+            return plan  # a whole response, as a client that cannot stream gives
+
+        async def pieces():
+            for piece in plan:
+                yield piece
+        return pieces()
+
+
+class StiffClient:
+    """A client whose create() takes no streaming options at all."""
+
+    def __init__(self, response):
+        self.response = response
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, messages, tools=None, **kwargs):
+        if "stream" in kwargs or "stream_options" in kwargs:
+            raise TypeError("create() got an unexpected keyword argument 'stream'")
+        return self.response
+
+
+def run(client, tmp_path, history=None, stream=True, **limits):
+    """One streamed task against a sandbox holding docs/a.txt. Gives the result, the text the page was
+    shown while it ran, and every event in order."""
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "a.txt").write_text("hello\n", encoding="utf-8")
+    events = []
+    runner = AgentRunner(client, ModelConfig(base_url="http://streaming.test/v1"), RunnerLimits(**limits))
+
+    async def main():
+        result = await runner.run("sys", "question", Sandbox.of(Mount("docs", tmp_path / "docs")), name="t",
+                                  on_event=events.append, history=history, stream=stream)
+        return result, "".join(e["text"] for e in events if e["type"] == "answer_delta")
+    result, shown = asyncio.run(main())
+    return result, shown, events
+
+
+def kinds(events):
+    return [(e["type"], e.get("step")) for e in events]
+
+
+READ = [(0, "call_1", "read_file", '{"path": "docs/a.txt"}')]
+
+
+# --- streaming -------------------------------------------------------------------------------------
+
+
+def test_text_is_streamed_without_reasoning_and_tool_calls_are_executed(tmp_path):
+    split_call = [(0, "call_1", "read_file", '{"path": '), (0, None, None, '"docs/a.txt"}')]
+    client = StreamClient(
+        [chunk("<thi"), chunk("nk>reasoning about the question</think>\n\nLet me "), chunk(calls=split_call[:1]),
+         chunk(calls=split_call[1:]), final()],
+        [chunk("The answer is hel"), final("lo.")])
+    result, shown, events = run(client, tmp_path)
+    assert result.status == "ok" and result.text == "The answer is hello."
+    assert shown == "\n\nLet me The answer is hello."  # the <think> block never left the server
+    # "Let me" was narration beside a tool call, so the page is told to take it back.
+    assert kinds(events) == [("step_start", 1), ("answer_delta", 1), ("answer_reset", 1), ("tool_call", 1),
+                             ("tool_result", 1), ("step_start", 2), ("answer_delta", 2), ("answer_delta", 2),
+                             ("answer", None)]  # the answer is the task's, not one step's
+    assert events[3]["args"] == {"path": "docs/a.txt"}  # the arguments came back together
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.requests) == (40, 20, 2)
+    assert client.requests[0]["stream"] is True and client.requests[0]["stream_options"] == {"include_usage": True}
+
+
+def test_narration_beside_a_tool_call_is_taken_back(tmp_path):
+    client = StreamClient([chunk("I will look that up."), chunk(calls=READ), final()], [final("Found it.")])
+    result, shown, events = run(client, tmp_path)
+    assert result.text == "Found it."
+    assert kinds(events)[1:4] == [("answer_delta", 1), ("answer_reset", 1), ("tool_call", 1)]
+
+
+def test_inline_tool_calls_in_content_are_not_shown(tmp_path):
+    inline = '<tool_call>{"name": "read_file", "arguments": {"path": "docs/a.txt"}}</tool_call>'
+    client = StreamClient([chunk(inline[:5]), chunk(inline[5:40]), chunk(inline[40:]), final()], [final("Done.")])
+    result, shown, events = run(client, tmp_path)
+    assert result.text == "Done." and result.usage.tool_calls == 1
+    assert shown == "Done." and ("answer_reset", 1) not in kinds(events)
+
+
+def test_the_wrap_up_is_streamed_too(tmp_path):
+    client = StreamClient([chunk(calls=READ), final()], [chunk("wrap"), final("ped")])
+    result, shown, events = run(client, tmp_path, max_steps=1)
+    assert result.status == "max_steps" and result.stop_reason == "budget"
+    assert shown == "wrapped"
+
+
+def test_a_never_closed_think_block_stays_in_the_answer(tmp_path):
+    result, shown, events = run(StreamClient([chunk("<think>still thinking")]), tmp_path)
+    assert result.text == "<think>still thinking" == shown  # the whole-text rule keeps it, so the page saw it too
+
+
+def test_a_tag_split_across_pieces_does_not_flash_on_the_page(tmp_path):
+    result, shown, events = run(StreamClient([chunk("a <"), chunk("b"), final()]), tmp_path)
+    assert (result.text, shown) == ("a <b", "a <b")
+
+
+def test_a_stream_without_usage_counts_the_requests_and_no_tokens(tmp_path):
+    result, shown, events = run(StreamClient([chunk("no usage here")]), tmp_path)
+    assert (result.usage.requests, result.usage.prompt_tokens) == (1, 0)
+
+
+# --- falling back to plain requests ----------------------------------------------------------------
+
+
+def test_an_endpoint_that_rejects_streaming_is_asked_plainly_from_then_on(tmp_path):
+    client = StreamClient(Rejected("stream is not supported"), _resp(content="first"), _resp(content="second"))
+    result, shown, events = run(client, tmp_path)
+    assert result.text == "first" and shown == ""
+    assert client.requests[0]["stream"] is True and "stream" not in client.requests[1]
+    assert "http://streaming.test/v1" in STREAM_UNSUPPORTED
+    result, shown, events = run(client, tmp_path)
+    assert result.text == "second" and "stream" not in client.requests[2]  # and no failed attempt first
+
+
+def test_an_endpoint_that_sends_nothing_is_not_read_as_an_empty_answer(tmp_path):
+    client = StreamClient([], _resp(tool_calls=[_tc("read_file", '{"path": "docs/a.txt"}')]), _resp(content="here"))
+    result, shown, events = run(client, tmp_path)
+    assert result.text == "here" and result.usage.tool_calls == 1
+    assert "http://streaming.test/v1" in STREAM_UNSUPPORTED
+
+
+def test_nothing_is_remembered_when_the_plain_request_fails_too(tmp_path):
+    client = StreamClient(Rejected("context length exceeded"), Rejected("context length exceeded"))
+    result, shown, events = run(client, tmp_path)
+    assert result.status == "failed" and "context length exceeded" in result.error
+    assert "http://streaming.test/v1" not in STREAM_UNSUPPORTED
+
+
+def test_other_failures_while_streaming_are_not_retried(tmp_path):
+    client = StreamClient(ConnectionError("connection reset"), _resp(content="never asked"))
+    result, shown, events = run(client, tmp_path)
+    assert result.status == "failed" and "connection reset" in result.error
+    assert len(client.requests) == 1 and "http://streaming.test/v1" not in STREAM_UNSUPPORTED
+
+
+def test_a_client_without_streaming_options_gets_plain_requests(tmp_path):
+    client = StiffClient(_resp(content="plain"))
+    result, shown, events = run(client, tmp_path)
+    assert result.text == "plain" and shown == ""
+    assert "http://streaming.test/v1" in STREAM_UNSUPPORTED
+
+
+# --- earlier turns ---------------------------------------------------------------------------------
+
+
+def test_earlier_turns_precede_the_question_and_reach_the_model(tmp_path):
+    history = [{"question": "first?", "answer": "first answer"}, {"question": "second?", "answer": "second answer"}]
+    client = StreamClient([final("again")])
+    result, shown, events = run(client, tmp_path, history=history)
+    assert result.text == "again"
+    assert [(m["role"], m["content"]) for m in client.requests[0]["messages"]] == [
+        ("system", "sys"), ("user", "first?"), ("assistant", "first answer"),
+        ("user", "second?"), ("assistant", "second answer"), ("user", "question")]
+
+
+def test_history_is_dropped_oldest_first_within_both_limits():
+    turns = [{"question": f"q{n}", "answer": "a" * 47} for n in range(1, 6)]  # 50 characters each
+    assert clip_history(turns, 5, 10_000) == turns
+    assert clip_history(turns, 5, 160) == turns[2:]  # the three oldest do not fit
+    assert clip_history(turns, 2, 10_000) == turns[3:]
+    assert clip_history(turns, 2, 60) == turns[4:]  # the latest turn stays even when the limit is smaller
+    assert clip_history(turns, 0, 10_000) == []
+    long = [{"question": "q", "answer": "x" * 500}]
+    assert clip_history(long, 5, 20) == long
+
+
+def test_the_history_note_joins_the_system_prompt_only_when_there_is_history(tmp_path):
+    seen = []
+
+    class Whole:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, messages, tools=None, **kwargs):
+            seen.append([dict(message) for message in messages])
+            return _resp(content="ok")
+
+    client = Whole()
+    cfg = Config(workspace=tmp_path / "ws", models={"qa": ModelConfig()})
+    cfg.wiki_dir.mkdir(parents=True)
+    history = [{"question": "q", "answer": "a"}]
+    asyncio.run(ask("alone", cfg, client_factory=lambda _: client))
+    asyncio.run(ask("follow-up", cfg, client_factory=lambda _: client, history=history))
+    assert "多轮追问" not in seen[0][0]["content"] and "多轮追问" in seen[1][0]["content"]
+    assert seen[1][1:-1] == [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+
+    # A prompt directory of one's own that has no qa_history.md: the question still works, and the
+    # built-in note stands in. An empty qa_history.md of one's own switches the note off.
+    mine = tmp_path / "prompts"
+    mine.mkdir()
+    (mine / "qa_system.md").write_text("my system prompt\n", encoding="utf-8")
+    own = Config(workspace=cfg.workspace, prompts_dir=mine, models=cfg.models)
+    asyncio.run(ask("follow-up", own, client_factory=lambda _: client, history=history))
+    assert seen[2][0]["content"].startswith("my system prompt\n\n### 多轮追问")
+    (mine / "qa_history.md").write_text("\n", encoding="utf-8")
+    asyncio.run(ask("follow-up", own, client_factory=lambda _: client, history=history))
+    assert seen[3][0]["content"] == "my system prompt\n"  # left exactly as written
+
+
+# --- waiting for the model -------------------------------------------------------------------------
+
+
+def test_gate_serves_the_limit_and_keeps_the_rest_in_order():
+    async def scenario():
+        gate = Gate()
+        assert gate.enter(2) is None and gate.enter(2) is None  # two slots, taken at once
+        third, fourth = gate.enter(2), gate.enter(2)
+        assert (gate.ahead(third), gate.ahead(fourth)) == (0, 1)
+        waiting = [asyncio.create_task(gate.wait(ticket)) for ticket in (third, fourth)]
+        await asyncio.sleep(0)
+        gate.release()
+        await asyncio.sleep(0)
+        assert third.done() and not fourth.done()  # one slot freed went to the earlier waiter
+        gate.release()
+        await asyncio.sleep(0)
+        assert [task.done() for task in waiting] == [True, True]
+        for _ in range(2):
+            gate.release()
+        assert (gate.active, gate.waiters) == (0, [])
+
+        line = Gate()
+        assert line.enter(1) is None
+
+        # A question given up while it waits leaves the line, and takes no slot with it.
+        ticket = line.enter(1)
+        task = asyncio.create_task(line.wait(ticket))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert (line.active, line.waiters) == (1, [])
+
+        # ...and one given up after its slot came hands the slot back.
+        ticket = line.enter(1)
+        task = asyncio.create_task(line.wait(ticket))
+        await asyncio.sleep(0)
+        line.release()  # the slot goes to the waiting task...
+        task.cancel()  # ...whose question is given up before the task can take it
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert (line.active, line.waiters) == (0, [])
+
+        # A ticket that is never waited for, or was cancelled outright, is skipped when its turn comes.
+        assert line.enter(1) is None
+        gone = line.enter(1)
+        line.drop(gone)
+        cancelled = line.enter(1)
+        cancelled.cancel()
+        last = line.enter(1)
+        assert line.ahead(last) == 1  # behind the cancelled one, which is still listed
+        line.release()
+        assert (cancelled.done(), last.done(), line.active) == (True, True, 1)
+        line.release()
+        assert (line.active, line.waiters) == (0, [])
+    asyncio.run(scenario())
+
+
+def service(tmp_path, model, **options):
+    settings = tmp_path / "config.yaml"
+    settings.write_text(yaml.safe_dump({"workspace": str(tmp_path / "ws"), "batch_tokens": 60, "chars_per_token": 1,
+                                        "default_model": {"api_key": "test-key"}, **options}), encoding="utf-8")
+    return create_app(settings, client_factory=lambda _: model)
+
+
+@contextlib.asynccontextmanager
+async def session(tmp_path, model, **options):
+    """A running service whose workspace holds a wiki built from one uploaded document."""
+    app = service(tmp_path, model, **options)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        assert (await api.post("/api/docs/upload", files={"file": ("doc-a.md", b"design")})).is_success
+        run_id = (await api.post("/api/runs/build", json={"mode": "full"})).json()["run_id"]
+        assert "event: done" in (await asyncio.wait_for(api.get(f"/api/runs/{run_id}/events"), 90)).text
+        yield api
+
+
+def frames(text):
+    return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+
+
+class Held(ScriptedLLM):
+    """ScriptedLLM whose analyst takes its time on questions starting with "slow", and notes when it
+    starts on any question. It runs on the test's own loop, so plain asyncio objects will do."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        self.started = []
+
+    async def _create(self, messages, tools=None, **kwargs):
+        if "只读问答的技术分析师 Agent" in messages[0]["content"]:
+            question = messages[-1]["content"]
+            self.started.append(question)
+            if question.startswith("slow"):
+                self.entered.set()
+                while not self.release.is_set():
+                    await asyncio.sleep(0.02)
+            return _resp(f"answer to {question}")
+        return await super()._create(messages, tools, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_questions_wait_their_turn_and_are_told_how_many_are_ahead(tmp_path):
+    model = Held()
+    async with session(tmp_path, model, qa_concurrency=1) as api:
+        first = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        waiting = []
+        try:
+            await asyncio.wait_for(model.entered.wait(), 30)
+            waiting = [asyncio.create_task(api.post("/api/query", json={"question": name}))
+                       for name in ("fast one", "last one")]
+            await asyncio.sleep(0.1)
+            assert model.started == ["slow one"]  # one at a time: the others have not reached the model
+        finally:
+            model.release.set()
+        texts = [(await task).text for task in (first, *waiting)]
+        assert frames(texts[0])[-1]["text"] == "answer to slow one" and "event: queued" not in texts[0]
+        # Each later question was told its place in line, and got its own answer.
+        assert all(frames(text)[0]["type"] == "queued" for text in texts[1:])
+        assert sorted(frames(text)[0]["ahead"] for text in texts[1:]) == [0, 1]
+        assert frames(texts[1])[-1]["text"] == "answer to fast one" and frames(texts[2])[-1]["text"] == "answer to last one"
+        assert model.started[0] == "slow one" and sorted(model.started[1:]) == ["fast one", "last one"]
+
+        later = await api.post("/api/query", json={"question": "after"})
+        assert "event: queued" not in later.text and model.started[-1] == "after"  # nothing was left waiting
+
+
+@pytest.mark.asyncio
+async def test_a_question_whose_page_closes_while_it_waits_takes_no_slot_with_it(tmp_path):
+    model = Held()
+    async with session(tmp_path, model, qa_concurrency=1) as api:
+        first = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        await asyncio.wait_for(model.entered.wait(), 30)
+        gone = asyncio.create_task(api.post("/api/query", json={"question": "never answered"}))
+        kept = asyncio.create_task(api.post("/api/query", json={"question": "kept"}))
+        try:
+            await asyncio.sleep(0.1)
+            gone.cancel()  # the page is closed while its question waits
+            with pytest.raises(asyncio.CancelledError):
+                await gone
+        finally:
+            model.release.set()
+        assert frames((await kept).text)[-1]["text"] == "answer to kept"
+        assert "answer to slow one" in (await first).text
+        assert "never answered" not in model.started
+        # The given-up question left nobody waiting and no empty slot behind.
+        after = await api.post("/api/query", json={"question": "after"})
+        assert "event: queued" not in after.text and frames(after.text)[-1]["text"] == "answer to after"
+
+
+class Recorder(ScriptedLLM):
+    """ScriptedLLM that keeps what the analyst was asked, and how the request was made."""
+
+    def __init__(self):
+        super().__init__()
+        self.questions, self.streamed = [], []
+
+    async def _create(self, messages, tools=None, **kwargs):
+        self.streamed.append(kwargs.get("stream", False))
+        if "只读问答的技术分析师 Agent" in messages[0]["content"]:
+            self.questions.append([dict(message) for message in messages])
+            raise ConnectionError("model endpoint unreachable")
+        return await super()._create(messages, tools, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_history_reaches_the_model_trimmed_and_a_failure_is_reported_in_the_answer(tmp_path):
+    model = Recorder()
+    async with session(tmp_path, model, qa_history_turns=2, qa_history_chars=60) as api:
+        history = [{"question": f"q{n}", "answer": "a" * 47} for n in range(1, 6)]  # 50 characters each
+        response = await api.post("/api/query", json={"question": "follow-up", "history": history})
+        # Two turns are allowed, but only the latest of them fits the character limit.
+        assert [(m["role"], m["content"]) for m in model.questions[0][1:]] == [
+            ("user", "q5"), ("assistant", "a" * 47), ("user", "follow-up")]
+        assert "多轮追问" in model.questions[0][0]["content"]
+        answer = frames(response.text)[-1]
+        assert (answer["type"], answer["status"], answer["text"]) == ("answer", "failed", "")
+        assert "model endpoint unreachable" in answer["error"]
+        assert model.streamed[-1] is True  # the analyst's request was streamed, and builds never are
+        assert not any(model.streamed[:-1])
+
+        bad = await api.post("/api/query", json={"question": "ok", "history": [{"question": "", "answer": "a"}]})
+        assert bad.status_code == 422
+
+        raw = (await api.get("/api/config")).json()
+        assert (await api.put("/api/config", json={**raw, "qa_concurrency": 0})).status_code == 422
+        assert (await api.put("/api/config", json={**raw, "qa_history_turns": -1})).status_code == 422
+        assert (await api.put("/api/config", json={**raw, "qa_stream": False, "qa_concurrency": 2})).is_success
+
+
+class Streaming(ScriptedLLM):
+    """ScriptedLLM that streams the analyst's final answer as a chat endpoint would."""
+
+    def __init__(self):
+        super().__init__()
+        self.streamed = []
+
+    async def _create(self, messages, tools=None, **kwargs):
+        self.streamed.append(kwargs.get("stream", False))
+        if "只读问答的技术分析师 Agent" not in messages[0]["content"]:
+            return await super()._create(messages, tools, **kwargs)
+        if not any(m["role"] == "tool" for m in messages):
+            return _resp(tool_calls=[_tc("read_file", {"path": "wiki/entities/acme.md"})])
+
+        async def pieces():
+            yield chunk("Reading <think>done</think>do")
+            yield final("ne. [source: doc-a | as-of: 2024-02-28]")
+        return pieces()
+
+
+@pytest.mark.asyncio
+async def test_the_page_receives_the_answer_as_it_is_written(tmp_path):
+    model = Streaming()
+    async with session(tmp_path, model) as api:
+        events = frames((await api.post("/api/query", json={"question": "Acme?"})).text)
+        assert model.streamed == [False] * (len(model.streamed) - 2) + [True, True]  # the build plainly, the question streamed
+        text = "Reading done. [source: doc-a | as-of: 2024-02-28]"
+        assert [e["type"] for e in events] == ["step_start", "tool_call", "tool_result", "step_start",
+                                               "answer_delta", "answer_delta", "answer"]
+        assert "".join(e["text"] for e in events if e["type"] == "answer_delta") == text
+        answer = events[-1]
+        assert answer["text"] == text
+        assert answer["sources"][0]["doc_slug"] == "doc-a" and answer["outlinks"] == []

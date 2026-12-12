@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal
 
-ROLES = ("extract", "resolve", "analyze", "organize", "qa")
+ROLES = ("extract", "resolve", "analyze", "organize", "qa", "vision")
 Role = Literal["extract", "resolve", "analyze", "organize", "qa"]
 
 DEFAULT_ENTITY_TYPES: dict[str, str] = {
@@ -90,8 +90,18 @@ class Config:
     retries: int = 1  # extra attempts for a failed extractor / analyzer
     abort_on_analyzer_failure: bool = False
     resolve_limit: int = 10  # open questions the resolver works per build
+    runs_retention: int = 20  # runs that keep their staging area, corpus snapshot and transcripts
     git_snapshots: bool = True
     language: Literal["zh", "en"] = "zh"
+    # Pictures in source documents (scanned pages, diagrams, screenshots) are sent to models.vision
+    transcribe_images: bool = True
+    max_images_per_doc: int = 50  # pictures per document; the rest are reported as not transcribed
+    # questions
+    qa_stream: bool = True  # send the answer to the page as it is written; endpoints that cannot stream
+    # get plain requests instead, detected on the first question
+    qa_concurrency: int = 4  # questions answered at a time; the others wait in order of arrival
+    qa_history_turns: int = 5  # earlier question/answer pairs sent along with a follow-up question...
+    qa_history_chars: int = 20_000  # ...that together stay within this many characters, oldest dropped first
     # corpus-specific wording and custom prompt/entity settings
     prompts_dir: Path | None = None  # optional override dir; missing files fall back to built-in prompts/
     domain_context: str = ""  # e.g. "，面向研发团队的技术文档（PRD/方案设计/接口文档）与会议纪要"

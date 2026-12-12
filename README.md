@@ -60,12 +60,14 @@ docker compose up --build
 ## Web 工作台预览
 
 前端基于 **React + Vite + Astryx（Butter 主题）** 构建，包含 6 大工作台：
-- **知识库与图谱**：按 `entity_type` 筛选、全文检索、`[[wikilink]]` 跳转、`CONFLICT:` 高亮、右侧 1/2 跳局部关系图谱与全屏图谱视图；
-- **溯源只读问答**：SSE 流式展示 Agent 检索轨迹（`list_dir`/`read_file`/`grep_search`），点击 `[source:]` 滑出原文抽屉或直达飞书原文档；
+- **知识库与图谱**：按 `entity_type` 筛选；检索框边输入边搜（多个关键词都要出现），结果按页面列出命中行，点一下打开该页、高亮并滚到那一行；`[[wikilink]]` 跳转、`CONFLICT:` 高亮；右侧 1/2 跳局部关系图谱，全屏图谱可按别名、描述、slug 搜索节点，只显示它周边至多 60 个节点（1/2/3 跳可切换）。目录只加载一次，构建发布、回滚或切回这个页面后自动核对更新；看过的页面再次打开不用重新请求；还没有构建时显示引导而不是报错；
+- **溯源只读问答**：SSE 流式展示 Agent 检索轨迹（`list_dir`/`read_file`/`grep_search`），回答边生成边显示，支持追问；对话保存在当前浏览器；点击 `[source:]` 滑出原文抽屉，自动定位并高亮与这句 Wiki 原文最接近的段落（找不到时按关键词高亮，可全文搜索），或直达飞书原文档；
 - **冲突与风险中心**：全库自动聚合所有 `CONFLICT:` 口径冲突与 `escalations.md` 优先级风险清单；
-- **飞书同步与构建台**：本地上传、飞书变更预览（Dry Run）、同步并增量构建、实时事件流、Token/耗时统计、`wiki_lint` 体检与失败一键 `Resume`；
+- **飞书同步与构建台**：本地上传、飞书变更预览（Dry Run）、同步并增量构建、实时事件流、Token/耗时统计、`wiki_lint` 体检、运行中取消、失败一键 `Resume`、丢弃残留运行与运行告警；
 - **版本历史与 Diff**：基于 Git 快照的逐行 `markdown diff` 审查与一键回滚；
 - **配置与 Prompt 管理**：脱敏编辑 `config.yaml` 与按文件覆盖自定义 Prompt。
+
+每个 Wiki 页面、每次构建、每个提交都有可以直接分享的网址，例如 `#/wiki/entities/order-service.md`、`#/runs/<run_id>`、`#/history/<提交号>`；浏览器的前进、后退和刷新都回到原处。
 
 ![冲突与风险中心（Astryx Butter 主题）](assets/screenshot-conflicts.png)
 
@@ -82,6 +84,8 @@ cp config.example.yaml config.yaml
 编辑 `config.yaml`，填入你的 OpenAI 兼容推理端点（vLLM / SGLang / Ollama 等）：
 - vLLM / SGLang 启动时务必开启 `--enable-auto-tool-choice` 及匹配的 `--tool-call-parser`，强烈建议开启 **Automatic Prefix Caching（APC）**。
 - Extract / Analyze / QA 建议使用非思考强指令模型；非 Qwen3 模型请注释 `extra_body.chat_template_kwargs`。
+- 文档里的图片（扫描页、架构图、截图、图表）默认交给多模态模型转写：把 `models.vision` 指向多模态模型（默认沿用 `default_model`）；没有多模态模型时设 `transcribe_images: false`。
+- **macOS 开了系统代理时**（Clash 等工具），Python 的 HTTP 客户端会把发往本机模型端点的请求也交给代理，返回 502。启动前执行 `export NO_PROXY=127.0.0.1,localhost`（模型在内网其他机器时把它的地址也加上）。
 
 ### 2. CLI 工作流（也可全部在 Web 控制台完成）
 
@@ -127,7 +131,43 @@ strict_entity_types: true
 
 ### 2. 自定义 Prompt 目录（支持按文件局部覆盖）
 
-在 `config.yaml` 中设置 `prompts_dir: my_prompts`（或环境变量 `KW_PROMPTS_DIR`），只需在目录内放入需要修改的 `.md` 文件，其余未覆盖模板会自动回退到内置 `prompts/`。
+在 `config.yaml` 中设置 `prompts_dir: my_prompts`（或环境变量 `KW_PROMPTS_DIR`），只需在目录内放入需要修改的 `.md` 文件，其余未覆盖模板会自动回退到内置 `prompts/`。追问时附加在问答提示词后的说明来自 `prompts/qa_history.md`，同样可以覆盖。
+
+### 3. 图片转写与运行保留
+
+```yaml
+# 图片转写：扫描页、架构图、截图、图表交给 models.vision 转写成文字，放回原文对应位置。
+# 未能转写的图片会写进文档开头的 [提取说明]，并在语料清单里标记，不会静默丢失。
+transcribe_images: true
+max_images_per_doc: 50
+
+models:
+  vision:
+    model: qwen2.5-vl-7b-instruct   # 多模态模型；不配置则沿用 default_model
+
+# 运行保留：最近 20 次运行保留暂存区、语料快照与执行轨迹，更早的只保留报告等小文件。
+# 已发布版本对应的语料快照永不清理。构建完成后，分批目录与草稿会立即删除。
+runs_retention: 20
+```
+
+一个构建任务如果在工具调用步数上限处被截断（`limits.max_steps`），会按失败处理：重试后仍然如此则中止发布，调高步数或调小 `batch_tokens` 后 `Resume` 只重跑受影响的批次。
+
+### 4. 溯源问答
+
+```yaml
+# 回答边生成边推送到页面。端点不支持流式（或流式工具调用）时自动回退为一次性返回并记住，后续不再尝试。
+# 构建链路始终是非流式的，不受影响。
+qa_stream: true
+# 同时回答的问题数。超出的请求按到达顺序排队，页面显示「排队中，前面还有 N 个问题」。
+qa_concurrency: 4
+# 追问时带上最近几轮问答，让模型理解「它」「第二个」这类指代；总量超过 qa_history_chars 时从最早的一轮开始丢弃。
+# 历史只存在浏览器里，随请求带上，服务端不存储；事实仍以 wiki/ 当前内容为准。
+qa_history_turns: 5
+qa_history_chars: 20000
+```
+
+对话记录只保存在当前浏览器（最近 20 轮），换设备或清除站点数据后会丢失。回答失败时会显示错误并提供「重试」；回答过程中可以随时「停止」。
+点击出处时的段落定位是启发式的（按数字、日期、标识符和中文词片段匹配），Wiki 里的句子是模型的转述，未必每次都能定位到；定位不到时抽屉会明确提示，并按关键词高亮。
 
 ---
 
@@ -145,8 +185,9 @@ knowledge-wiki-se/
 │   ├── tools.py           # 本地沙箱 5 工具、CoW Overlay 与写入即时校验
 │   ├── runner.py          # OpenAI 兼容 Tool-Use 循环与稳定性护栏
 │   ├── merge.py           # 并发 Overlay 确定性“只增不删”归并
-│   ├── query.py           # 只读问答引擎
-│   ├── preprocess.py      # 多格式文档转溯源 .txt 与按 Token 分批
+│   ├── query.py           # 只读问答引擎（流式输出、多轮历史）
+│   ├── preprocess.py      # 多格式文档转溯源 .txt 与按 Token 分批；图片位置留给多模态模型转写
+│   ├── vision.py          # 把文档里的图片交给 OpenAI 兼容多模态模型转写
 │   └── lint.py            # 本地版 wiki_lint / sweep_stubs
 ├── web/                   # React + Vite + Astryx (Butter 主题) 前端工作台
 ├── prompts/               # 默认中文提示词模板（已适配技术文档 + 会议纪要）
@@ -166,6 +207,9 @@ knowledge-wiki-se/
 # 后端离线测试（FakeLLM，无需 GPU）
 python -m pytest -v
 
+# 前端单元测试（网址、SSE 解析、出处定位、图谱与搜索的逻辑，不需要浏览器）
+cd web && pnpm test
+
 # 前端类型检查、打包与 Astryx 合规体检
 cd web && pnpm run build && pnpm exec astryx doctor --built dist
 ```
@@ -177,5 +221,6 @@ cd web && pnpm run build && pnpm exec astryx doctor --built dist
 - 改造方案设计：[knowledge-wiki自部署模型改造方案.md](knowledge-wiki自部署模型改造方案.md)
 - 分阶段改造计划：[docs/改造计划.md](docs/改造计划.md)
 - 前端与飞书在线文档增量更新设计：[docs/前端与飞书在线文档增量更新设计方案.md](docs/前端与飞书在线文档增量更新设计方案.md)
+- 前端与编译优化清单（按部分逐项推进）：[docs/前端与编译优化清单.md](docs/前端与编译优化清单.md)
 - 上游原项目：[anthropics/claude-quickstarts — managed-agents/knowledge-wiki](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki)（MIT License）
 - 开源协议：[MIT License](LICENSE)

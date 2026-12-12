@@ -45,6 +45,7 @@ class TaskRecord:
     usage: Usage
     error: str | None = None
     started_at: float = field(default_factory=time.time)
+    stop_reason: str | None = None  # "budget" or "idle" when a task with status max_steps ended early
 
 
 class Metrics:

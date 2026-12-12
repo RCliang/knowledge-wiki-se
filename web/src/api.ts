@@ -1,9 +1,16 @@
+import { createSSEReader } from './sse';
+
 /** Typed client for kwiki.server FastAPI & SSE endpoints. */
 
 export interface WikiTreePage {
   path: string;
   slug: string;
   entity_type: string | null;
+  /** The page's frontmatter name, which the wiki's rules keep equal to its slug. */
+  name: string;
+  aliases: string[];
+  /** The frontmatter description: in the wiki's own words, what the page is about. */
+  description: string;
 }
 
 export interface WikiTreeGroup {
@@ -15,6 +22,8 @@ export interface WikiTreeGroup {
 export interface WikiTree {
   count: number;
   groups: WikiTreeGroup[];
+  /** What the wiki is at (its commit): it changes whenever what is published does. */
+  revision: string;
 }
 
 export interface SourceRef {
@@ -23,6 +32,15 @@ export interface SourceRef {
   url: string | null;
   revision_id: string | number | null;
   run_id: string | null;
+  /** The sentence of the wiki that cites the document, when one was clicked: the viewer looks for the
+   * passage it was written from. */
+  quote?: string;
+}
+
+/** An earlier question and its answer, sent along with a follow-up question. */
+export interface HistoryTurn {
+  question: string;
+  answer: string;
 }
 
 export interface WikiPageData {
@@ -66,9 +84,20 @@ export interface ConflictsResponse {
   escalations: string;
 }
 
+export interface SearchHit {
+  path: string;
+  /** The line of the page's markdown, counted from 1. */
+  line: number;
+  text: string;
+}
+
 export interface SearchResult {
+  /** Every page with a match, in its path, name or text. */
   pages: string[];
-  matches: string[];
+  /** Matching lines of the page bodies, which are what the page shows. */
+  hits: SearchHit[];
+  /** True when matching lines were left out. */
+  truncated: boolean;
 }
 
 export interface HistoryCommit {
@@ -86,6 +115,8 @@ export interface DocRecord {
   status?: string;
   updated_at?: string | number;
   last_synced_at?: string;
+  /** Set when the conversion involved pictures (scans, diagrams, screenshots). */
+  pictures?: { transcribed: number; skipped: number };
 }
 
 export interface RunSummary {
@@ -96,6 +127,11 @@ export interface RunSummary {
   error?: string | null;
   commit?: string;
   changes?: { added?: string[]; modified?: string[]; deleted?: string[] };
+  /** True once runs_retention dropped the staging area: the run can no longer be resumed. */
+  pruned?: boolean;
+  created_at?: string;
+  started_at?: string;
+  finished_at?: string;
 }
 
 export interface RunDetail extends RunSummary {
@@ -130,6 +166,8 @@ export interface RunDetail extends RunSummary {
     lint_blocking?: Record<string, unknown[]>;
     lint_summary?: string;
     failures?: Array<{ stage: string; task: string; reason: string }>;
+    /** Tasks a guard ended early because the agent was spinning; usually complete, worth a spot check. */
+    stopped_early?: Array<{ stage: string; task: string }>;
     skipped?: boolean;
     metadata_only?: boolean;
   } | null;
@@ -181,35 +219,19 @@ async function consumeSSE(
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  const read = createSSEReader(onEvent);
   while (true) {
     if (signal?.aborted) break;
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf('\n\n')) !== -1) {
-      const raw = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 2);
-      const dataLines: string[] = [];
-      for (const line of raw.split(/\r?\n/)) {
-        if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart());
-        }
-      }
-      if (dataLines.length > 0) {
-        try {
-          onEvent(JSON.parse(dataLines.join('\n')) as StreamEvent);
-        } catch {
-          // ignore malformed frame
-        }
-      }
-    }
+    read(decoder.decode(value, { stream: true }));
   }
 }
 
 export const api = {
   getWikiTree: () => request<WikiTree>('/api/wiki/tree'),
+
+  getWikiRevision: () => request<{ revision: string }>('/api/wiki/revision'),
 
   getConflicts: () => request<ConflictsResponse>('/api/wiki/conflicts'),
 
@@ -232,7 +254,7 @@ export const api = {
   getDiff: (sha: string) => request<{ sha: string; diff: string }>(`/api/wiki/diff/${encodeURIComponent(sha)}`),
 
   rollback: (sha: string) =>
-    request<{ sha: string }>('/api/wiki/rollback', {
+    request<{ sha: string; warning?: string }>('/api/wiki/rollback', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sha }),
@@ -240,13 +262,14 @@ export const api = {
 
   streamQuery: async (
     question: string,
+    history: HistoryTurn[],
     onEvent: (event: StreamEvent) => void,
     signal?: AbortSignal,
   ) => {
     const res = await fetch('/api/query', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({ question, history }),
       signal,
     });
     await consumeSSE(res, onEvent, signal);
@@ -287,6 +310,14 @@ export const api = {
 
   resumeRun: (runId: string) =>
     request<{ run_id: string }>(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST' }),
+
+  /** Stops the active build at its next step; the staging area stays, so the run can be resumed. */
+  cancelRun: (runId: string) =>
+    request<{ run_id: string }>(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
+
+  /** Deletes a run that is neither active nor published, staging area included. */
+  discardRun: (runId: string) =>
+    request<{ run_id: string }>(`/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' }),
 
   streamRunEvents: async (
     runId: string,

@@ -5,8 +5,11 @@ from pathlib import Path
 
 import yaml
 
-from . import lint
+from . import lint, worktree
 from .incremental import CITATION
+
+SEARCH_LINE_LIMIT = 200  # matching lines returned by a search
+SEARCH_PER_PAGE = 5  # of them per page
 
 
 def sources(text, manifest, run_id=None):
@@ -65,10 +68,66 @@ def conflicts(files, manifest, run_id=None):
 def tree(files):
     groups = defaultdict(list)
     for path, body in files.items():
+        meta = lint.frontmatter_of(body)
         groups[path.partition("/")[0] if "/" in path else "root"].append({
-            "path": path, "slug": Path(path).stem, "entity_type": lint.entity_type_of(body) or None})
+            "path": path, "slug": Path(path).stem, "entity_type": lint.entity_type_of(body) or None,
+            "name": meta.get("name") or Path(path).stem, "aliases": lint.alias_list(meta.get("aliases", "")),
+            "description": meta.get("description", "")})
     return {"count": len(files), "groups": [{"name": name, "count": len(items), "pages": items}
                                             for name, items in groups.items()]}
+
+
+def revision(wiki_dir: Path) -> str:
+    """What the published wiki currently holds: its commit, or for a wiki without Git a fingerprint of
+    its files. It changes whenever the wiki does, so a reader can tell whether what it has is current."""
+    wiki_dir = Path(wiki_dir)
+    if (wiki_dir / ".git").exists():
+        try:
+            return "git:" + worktree.git(wiki_dir, "rev-parse", "HEAD")
+        except ValueError:  # a repository that has no commit yet
+            pass
+    stamps = [p.stat().st_mtime_ns for p in wiki_dir.rglob("*.md")
+              if not any(part.startswith(".") for part in p.relative_to(wiki_dir).parts)] if wiki_dir.is_dir() else []
+    return f"files:{len(stamps)}:{max(stamps, default=0)}"
+
+
+def frontmatter_end(body: str) -> int:
+    """The last line of the leading frontmatter block, or 0 when there is none."""
+    lines = body.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return 0
+    for number, line in enumerate(lines[1:], 2):
+        if line.strip() == "---":
+            return number
+    return 0
+
+
+def search(files, query, limit=SEARCH_LINE_LIMIT, per_page=SEARCH_PER_PAGE):
+    """The pages and lines that hold every word of `query`, for the search box. `pages` lists each page
+    with a match anywhere, its path and frontmatter included. `hits` are matching lines of the page
+    body, which is what the page shows, with their line numbers: at most `per_page` per page and
+    `limit` in all, `truncated` saying whether that cut anything."""
+    terms = [word for word in re.split(r"\s+", query.strip().casefold()) if word]
+    pages, hits, truncated = [], [], False
+    if not terms:
+        return {"pages": [], "hits": [], "truncated": False}
+    for path, body in sorted(files.items()):
+        matched = all(term in path.casefold() for term in terms)
+        last_meta, shown = frontmatter_end(body), 0
+        for number, line in enumerate(body.splitlines(), 1):
+            if not all(term in line.casefold() for term in terms):
+                continue
+            matched = True
+            if number <= last_meta or shown >= per_page:
+                continue
+            if len(hits) >= limit:
+                truncated = True
+                break
+            hits.append({"path": path, "line": number, "text": line.strip()[:300]})
+            shown += 1
+        if matched:
+            pages.append(path)
+    return {"pages": pages, "hits": hits, "truncated": truncated}
 
 
 def graph(files, center, hops, entity_type):

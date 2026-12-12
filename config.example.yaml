@@ -68,6 +68,20 @@ qa_concurrency: 4           # 同时回答的问题数；超出的按到达顺�
 qa_history_turns: 5         # 追问时带上最近几轮问答（只用于理解指代与省略，事实仍以 wiki/ 当前内容为准）
 qa_history_chars: 20000     # 带上的历史总字符上限，超出时从最早的一轮开始丢弃
 
+# 飞书问答机器人：在飞书里私聊机器人提问，回答方式和网页里一样。服务用长连接主动连到飞书收消息，
+# 不需要公网地址；用的是上面 sync.feishu 的应用凭据（不用开 sync.enabled）。开通步骤见 README「飞书问答机器人」。
+feishu_bot: false
+# 网页的访问地址，例如 https://kb.example.com。机器人卡片里「提到的页面」的链接要用到；不配就只显示名字。
+# public_url: https://kb.example.com
+
+# 对外提供 MCP 工具：机器人、智能体、AI 助手可以通过 MCP 用这份知识库，地址是服务的 /mcp。
+# 至少配一个令牌才开放，请求带 `Authorization: Bearer <令牌>`；在配置页里保存后马上生效，不用重启。
+#   mcp_token          只能提问、阅读、查看（给 AI 助手配这个）
+#   mcp_operate_token  还能发起构建和同步，和 mcp_token 不能相同
+# 令牌用长随机串（openssl rand -hex 32），不要用口令。接入步骤见 README「用 MCP 接入」。
+# mcp_token: "…"
+# mcp_operate_token: "…"
+
 limits:
   # 单个 Agent 任务的工具调用轮数上限。跑满步数被截断的任务按失败处理（重试后仍如此则中止发布）。
   max_steps: 40

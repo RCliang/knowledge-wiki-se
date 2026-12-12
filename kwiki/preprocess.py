@@ -15,6 +15,7 @@ import io
 import logging
 import re
 import shutil
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -328,10 +329,40 @@ def _eml(path: Path) -> str:
 # --- provenance and batching -----------------------------------------------------------------------
 
 
+NAME_CODE = 8  # hex digits that end the slug of a name the schema's alphabet cannot hold
+
+
 def doc_slug(file_name: str) -> str:
-    """The schema's document slug: file name without .txt, non-alphanumerics -> one hyphen, lowercase."""
+    """The schema's document slug: file name without .txt, non-alphanumerics -> one hyphen, lowercase.
+    The schema holds ASCII letters and digits only, so a name written in another script comes down to
+    little or nothing: a Chinese file name without an English word in it is "doc". Where letters or
+    digits were dropped, the slug ends in a short code of the whole name, so that the same name always
+    gives the same slug and two names do not share one."""
     stem = file_name[:-4] if file_name.lower().endswith(".txt") else file_name
-    return re.sub(r"[^a-z0-9]+", "-", stem.lower()).strip("-") or "doc"
+    stem = unicodedata.normalize("NFC", stem).lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", stem).strip("-") or "doc"
+    if any(letter.isalnum() and not letter.isascii() for letter in stem):
+        slug += "-" + hashlib.sha1(stem.encode("utf-8")).hexdigest()[:NAME_CODE]
+    return slug
+
+
+LOCAL_SOURCE = re.compile(r"^\[SOURCE: (.*) \| type: \w+ \| as-of: ")
+
+
+def local_sources(docs_dir: Path) -> dict[str, str]:
+    """The file each document under docs_dir was converted from, by document slug. It is on the first
+    line that provenance_header writes; a synced document starts differently, so it is left out."""
+    found = {}
+    for path in sorted(Path(docs_dir).glob("*.txt")):
+        try:
+            with path.open(encoding="utf-8") as stream:
+                first = stream.readline()
+        except OSError:
+            continue
+        named = LOCAL_SOURCE.match(first)
+        if named:
+            found[path.stem] = named.group(1)
+    return found
 
 
 def provenance_header(path: Path, document: Document | None = None) -> str:
@@ -378,11 +409,13 @@ def preprocess_dir(raw_dir: Path, docs_dir: Path, vision=None) -> list[Path]:
     the wiki answer as if it said nothing)."""
     raw_dir, docs_dir = Path(raw_dir), Path(docs_dir)
     docs_dir.mkdir(parents=True, exist_ok=True)
+    # A file converted before keeps the name its document was given, whatever the rule for new names is.
+    given = {source: slug for slug, source in local_sources(docs_dir).items()}
     written, seen = [], {}
     for f in sorted(p for p in raw_dir.rglob("*") if p.is_file()):
         if f.suffix.lower() not in SUPPORTED:
             raise ValueError(f"unsupported file {f} - convert it or move it out of {raw_dir}")
-        slug = doc_slug(f.stem + ".txt")
+        slug = given.get(f.name) or doc_slug(f.stem + ".txt")
         if slug in seen:
             raise ValueError(f"{f.name} and {seen[slug].name} map to the same document slug '{slug}'; rename one")
         seen[slug] = f

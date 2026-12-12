@@ -16,6 +16,27 @@ from .runner import AgentResult, AgentRunner, EventHook
 from .tools import Mount, Sandbox
 
 
+def clip_history(history: list[dict], turns: int, chars: int) -> list[dict]:
+    """The most recent turns that fit in `chars` characters, the oldest dropped first. The latest turn
+    stays even when it is too long on its own: it is what a follow-up question refers to most."""
+    kept, used = [], 0
+    for turn in reversed(history[-turns:] if turns > 0 else []):
+        size = len(turn["question"]) + len(turn["answer"])
+        if kept and used + size > chars:
+            break
+        kept.append(turn)
+        used += size
+    return kept[::-1]
+
+
+UNANSWERED = "知识库中未收录"  # how the answering agent is told to begin when the wiki holds no answer
+
+
+def unanswered(answer: str) -> bool:
+    """Whether an answer says the wiki holds nothing on the question."""
+    return UNANSWERED in answer[:len(UNANSWERED) + 10]
+
+
 async def ask(
     question: str,
     cfg: Config,

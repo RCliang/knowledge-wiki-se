@@ -4,6 +4,7 @@ import json
 import logging
 import shutil
 import threading
+import time
 import uuid
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
@@ -48,7 +49,7 @@ def drop_staging(wiki: Path, folder: Path) -> None:
             pass
 
 
-def _recency(folder: Path, job: dict) -> float:
+def recency(folder: Path, job: dict) -> float:
     """When the run last started. Runs recorded before job.json carried timestamps go by file time."""
     for key in ("started_at", "created_at"):
         if job.get(key):
@@ -112,7 +113,8 @@ class Builds:
                     write_json(folder / "job.json", job)
                     if job["status"] == "cancelled":
                         with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
-                            stream.write(json.dumps({"type": "cancelled", "run_id": run_id}) + "\n")
+                            stream.write(json.dumps({"t": time.time(), "type": "cancelled",
+                                                     "run_id": run_id}) + "\n")
                 finally:
                     self.writer.release()
         self.active = asyncio.create_task(worker(), name=run_id)
@@ -181,7 +183,7 @@ class Builds:
             if published:
                 protected.add(published)
         kept = [p for p in cfg.runs_dir.glob("*") if p.is_dir() and _is_heavy(p)]
-        recent = sorted(kept, key=lambda p: _recency(p, read_json(p / "job.json", {})), reverse=True)[:keep]
+        recent = sorted(kept, key=lambda p: recency(p, read_json(p / "job.json", {})), reverse=True)[:keep]
         for folder in kept:
             if folder in recent or folder.name in protected:
                 continue
@@ -194,8 +196,9 @@ class Builds:
 
     async def execute(self, cfg, folder, job):
         def event(payload):
+            # `t` is when it happened, so that a run read back later still tells how long things took.
             with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                stream.write(json.dumps({"t": time.time(), **payload}, ensure_ascii=False) + "\n")
 
         staged = BuildConfig(**{f.name: getattr(cfg, f.name) for f in fields(Config)
                                 if f.name not in ("workspace", "git_snapshots", "abort_on_analyzer_failure")},

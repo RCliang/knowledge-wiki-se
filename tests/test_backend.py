@@ -138,11 +138,11 @@ async def test_service_publication_resume_qa_and_rollback(tmp_path):
         skipped = await run("/api/runs/build", mode="incremental")
         assert skipped["report"]["skipped"]
 
-        raw = (await api.get("/api/config")).json()
-        assert raw["default_model"]["api_key"] == "********"
-        assert (await api.put("/api/config", json=raw)).is_success
+        # The page reads the file as written and sends it back; what it leaves masked is kept.
+        raw = (await api.get("/api/config")).json()["text"]
+        assert "api_key: '********'" in raw and "test-key" not in raw
+        assert (await api.put("/api/config", json={"text": raw})).is_success
         assert yaml.safe_load(settings.read_text(encoding="utf-8"))["default_model"]["api_key"] == "test-key"
-        raw["max_concurrency"] = 0
-        assert (await api.put("/api/config", json=raw)).status_code == 422
+        assert (await api.put("/api/config", json={"text": f"{raw.rstrip()}max_concurrency: 0\n"})).status_code == 422
         assert (await api.put("/api/prompts/steering", json={"content":"test override"})).json()["overridden"]
         assert (await api.post("/api/webhooks/feishu", json={"type":"url_verification"})).status_code == 403

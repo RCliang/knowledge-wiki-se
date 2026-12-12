@@ -444,10 +444,14 @@ async def test_history_reaches_the_model_trimmed_and_a_failure_is_reported_in_th
         bad = await api.post("/api/query", json={"question": "ok", "history": [{"question": "", "answer": "a"}]})
         assert bad.status_code == 422
 
-        raw = (await api.get("/api/config")).json()
-        assert (await api.put("/api/config", json={**raw, "qa_concurrency": 0})).status_code == 422
-        assert (await api.put("/api/config", json={**raw, "qa_history_turns": -1})).status_code == 422
-        assert (await api.put("/api/config", json={**raw, "qa_stream": False, "qa_concurrency": 2})).is_success
+        raw = (await api.get("/api/config")).json()["text"]
+
+        async def put(settings):
+            return await api.put("/api/config", json={"text": f"{raw.rstrip()}\n{settings}\n"})
+
+        assert (await put("qa_concurrency: 0")).status_code == 422
+        assert (await put("qa_history_turns: -1")).status_code == 422
+        assert (await put("qa_stream: false\nqa_concurrency: 2")).is_success
 
 
 class Streaming(ScriptedLLM):

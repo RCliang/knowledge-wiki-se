@@ -87,6 +87,7 @@ export function HistoryPage({
       title: `回滚知识库到 ${commit.sha.slice(0, 7)}？`,
       description: `将把线上 workspace/wiki/ 回滚至“${commit.message}”（${commit.date}）。该操作会创建一条新的回滚提交，可随时恢复。`,
       actionLabel: '确认回滚',
+      cancelLabel: '取消',
       onAction: async () => {
         confirm.hide();
         try {

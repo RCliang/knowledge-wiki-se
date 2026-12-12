@@ -55,19 +55,21 @@ docker compose up --build
 # 浏览器打开 http://127.0.0.1:8080
 ```
 
+在「配置与 Prompt」页改配置时留意挂载方式：默认的 Demo 模式改的是容器里的文件，容器重建后会丢；换成自己的配置后，`docker-compose.yml` 里的配置文件是只读挂载的（`:ro`），页面上的「保存配置」会失败，要用这个功能得去掉 `:ro`。
+
 ---
 
 ## Web 工作台预览
 
 前端基于 **React + Vite + Astryx（Butter 主题）** 构建，包含 6 大工作台：
 - **知识库与图谱**：按 `entity_type` 筛选；检索框边输入边搜（多个关键词都要出现），结果按页面列出命中行，点一下打开该页、高亮并滚到那一行；`[[wikilink]]` 跳转、`CONFLICT:` 高亮；右侧 1/2 跳局部关系图谱，全屏图谱可按别名、描述、slug 搜索节点，只显示它周边至多 60 个节点（1/2/3 跳可切换）。目录只加载一次，构建发布、回滚或切回这个页面后自动核对更新；看过的页面再次打开不用重新请求；还没有构建时显示引导而不是报错；
-- **溯源只读问答**：SSE 流式展示 Agent 检索轨迹（`list_dir`/`read_file`/`grep_search`），回答边生成边显示，支持追问；对话保存在当前浏览器；点击 `[source:]` 滑出原文抽屉，自动定位并高亮与这句 Wiki 原文最接近的段落（找不到时按关键词高亮，可全文搜索），或直达飞书原文档；
+- **溯源只读问答**：SSE 流式展示 Agent 检索轨迹（`list_dir`/`read_file`/`grep_search`），回答边生成边显示，支持追问；对话保存在当前浏览器；点击 `[source:]` 滑出原文抽屉，自动定位并高亮与这句 Wiki 原文最接近的段落（找不到时按关键词高亮，可全文搜索），或直达飞书原文档；配置后也可以在飞书里私聊机器人提问；
 - **冲突与风险中心**：全库自动聚合所有 `CONFLICT:` 口径冲突与 `escalations.md` 优先级风险清单；
-- **飞书同步与构建台**：本地上传、飞书变更预览（Dry Run）、同步并增量构建、实时事件流、Token/耗时统计、`wiki_lint` 体检、运行中取消、失败一键 `Resume`、丢弃残留运行与运行告警；
+- **飞书同步与构建台**：本地文档可以多选或拖拽上传，也可以删除（中文文件名的文档各归各的，清单里显示原文件名）；飞书变更预览（Dry Run）、同步并增量构建。上传或删除后不会自动构建，页面顶部提示「知识库还没有跟着语料更新」，点一下就增量构建。构建历史按时间排列，每次运行都显示五个阶段的进度、每一批的用时和结果、工具调用的明细；运行中取消、失败一键 `Resume`、丢弃残留运行与运行告警；
 - **版本历史与 Diff**：基于 Git 快照的逐行 `markdown diff` 审查与一键回滚；
-- **配置与 Prompt 管理**：脱敏编辑 `config.yaml` 与按文件覆盖自定义 Prompt。
+- **配置与 Prompt 管理**：`config.yaml` 按文件原文编辑，注释和排版都会保留（见「在页面上改配置」），以及按文件覆盖自定义 Prompt。
 
-每个 Wiki 页面、每次构建、每个提交都有可以直接分享的网址，例如 `#/wiki/entities/order-service.md`、`#/runs/<run_id>`、`#/history/<提交号>`；浏览器的前进、后退和刷新都回到原处。
+每个 Wiki 页面、每次构建、每个提交都有可以直接分享的网址，例如 `#/wiki/entities/order-service.md`、`#/runs/<run_id>`、`#/history/<提交号>`；浏览器的前进、后退和刷新都回到原处。团队自己的机器人、智能体或 AI 助手也可以通过 MCP 用这份知识库，见「用 MCP 接入」。
 
 ![冲突与风险中心（Astryx Butter 主题）](assets/screenshot-conflicts.png)
 
@@ -169,6 +171,111 @@ qa_history_chars: 20000
 对话记录只保存在当前浏览器（最近 20 轮），换设备或清除站点数据后会丢失。回答失败时会显示错误并提供「重试」；回答过程中可以随时「停止」。
 点击出处时的段落定位是启发式的（按数字、日期、标识符和中文词片段匹配），Wiki 里的句子是模型的转述，未必每次都能定位到；定位不到时抽屉会明确提示，并按关键词高亮。
 
+### 5. 在页面上改配置
+
+「配置与 Prompt」页编辑的是 `config.yaml` 的原文：注释、排版、顺序都原样保留，保存时只改动改过的行，不用重启。密钥（`api_key`、`app_secret`、`verification_token`、`mcp_token`、`mcp_operate_token`）显示为 `'********'`，不改动它就沿用原来的值；要换密钥，直接在原位置填新的。保存前会校验整份配置，不通过就不写入，并指出问题在第几行；写入之前，上一版会留一份在同目录的 `config.yaml.bak`（只留最近一份，含密钥，不要提交到仓库）。
+`workspace`、`raw_dir`、`prompts_dir` 不能在页面上改，它们决定服务从哪里读数据，改了要重启，请直接改文件。
+
+### 6. 飞书问答机器人
+
+团队成员在飞书里私聊机器人提问，回答的方式和网页里一样：带出处，口径不一的时候两边都摆出来，可以追问。服务用长连接主动连到飞书收消息，不需要公网地址，也不用配回调地址。
+
+**在飞书开放平台上要做的事**（应用要已经是「企业自建应用」）：
+
+1. 「应用能力」里添加「机器人」。
+2. 「权限管理」里开通：`im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息）和 `im:message:send_as_bot`（以应用的身份发消息）。
+3. 「事件与回调」里把订阅方式选成「使用长连接接收事件」，并添加事件「接收消息 v2.0」（`im.message.receive_v1`）。保存时服务要已经连上，所以先做下面第 4 步。
+4. 在 `config.yaml` 里打开，然后（重新）启动服务：
+
+   ```yaml
+   feishu_bot: true
+   sync:
+     feishu:
+       app_id: "${FEISHU_APP_ID}"
+       app_secret: "${FEISHU_APP_SECRET}"
+   # 可选：网页的访问地址。配上之后，机器人卡片里会带上「提到的页面」的链接。
+   public_url: https://kb.example.com
+   ```
+
+5. 发一个新版本，等审核通过。
+
+**怎么用、怎么表现的**：
+
+- 只回答私聊。群聊里的消息这次不回。
+- 收到问题先发一张卡片「正在查…」；要排队时改成「排队中」；答完后同一张卡片变成回答加出处。中途出错会写原因。
+- 每个私聊各带各的上下文，追问规则和网页一样（`qa_history_turns`、`qa_history_chars`）。上下文只记在服务的内存里，服务重启后清空。
+- 飞书文档的出处直接打开原文；回答里提到的 Wiki 页面，在配了 `public_url` 时可以点开。
+- 「语料同步与构建」页的标题旁边显示机器人的状态：已连接、连接中，或者没连上的原因。飞书拒绝时的原因会原样显示（多半是凭据不对，或者没开机器人能力、没订阅事件）。
+- 在配置页改了凭据并保存，会重新连接；飞书拒绝之后再保存一次（哪怕配置没变）也会重连。
+- 同时回答几个问题沿用 `qa_concurrency`，超出的排队，和网页共用同一个队列。
+
+**注意**：按飞书 SDK 当前的做法，长连接是服务直接连到飞书的，不经过 `HTTPS_PROXY` 这类代理设置，所以服务器要能直接访问飞书。机器人功能依赖飞书官方 SDK（`lark-oapi`，已写在 `requirements.txt` 里）。
+
+### 7. 用 MCP 接入
+
+自己的机器人、智能体平台或 AI 助手（Cursor、Claude 这类）可以通过 MCP 直接用这份知识库，不用再各自写一套对接。服务在 `/mcp` 上提供工具：不绑定任何一个 IM，也不向任何一方推送消息，构建好了由调用方自己来查。
+
+**打开**：在 `config.yaml` 里配令牌（也可以用环境变量 `KW_MCP_TOKEN`、`KW_MCP_OPERATE_TOKEN`），至少配一个才会开放；在配置页里保存后马上生效，不用重启。
+
+```yaml
+mcp_token: "…"          # 只能提问、阅读、查看
+mcp_operate_token: "…"  # 还能发起构建和同步，和上面不能相同
+```
+
+令牌用长随机串（`openssl rand -hex 32`），不要用口令。给 AI 助手配 `mcp_token`，免得它一次误调用就跑起重构建；只有确实要让它维护知识库的程序才配 `mcp_operate_token`。
+
+**接入**：在客户端里添加一个 Streamable HTTP 类型的 MCP 服务，地址是 `http://<服务地址>:<端口>/mcp`，请求头带 `Authorization: Bearer <令牌>`。令牌只能放在请求头里；写在地址后面的方式不支持，它会留在访问日志里。接进来的程序要能访问到服务的地址。
+
+| 工具 | 做什么 |
+| :--- | :--- |
+| `ask_question` | 向知识库提一个问题，立刻返回问询号（`question_id`） |
+| `get_answer` | 用问询号取回答；没答完时最多等 50 秒，也可以稍后再取 |
+| `search_wiki` | 按关键词找页面和命中的行 |
+| `read_wiki_page` | 读一页的正文、出处和冲突 |
+| `list_conflicts` | 口径冲突和高优风险清单 |
+| `get_wiki_status` | 有没有构建、当前版本、语料里还没进入知识库的变动、最近一次构建 |
+| `list_runs`、`get_run` | 构建历史，一次构建的进度、失败原因和报告 |
+| `start_build` | 发起构建；全量重建要同时传 `confirm_full=true`（需要操作令牌） |
+| `sync_feishu` | 预览或同步飞书文档，同步后接着增量构建（需要操作令牌） |
+
+**怎么表现的**：
+
+- 回答和网页、飞书机器人用同一个问答核心：带出处，口径不一的时候两边都摆出来。排队也共用 `qa_concurrency`。
+- 一次问答通常要几十秒到几分钟，而 MCP 客户端等一次调用常在 60 秒左右就超时，所以提问分两步：`ask_question` 立刻返回，`get_answer` 最多等 50 秒，没好就返回当前状态（排队中第几个，或者正在查），再取一次。回答在服务的内存里保留一小时，服务重启就没了。
+- 追问时把此前几轮问答放进 `ask_question` 的 `history`，规则和网页一样（`qa_history_turns`、`qa_history_chars`）。
+- `get_answer` 返回里的 `unanswered` 为 `true`，表示回答以「知识库中未收录」开头：知识库里没有这部分内容。
+
+用官方 Python SDK（2.x）写的调用示例，和官方文档里带请求头的写法一致：
+
+```python
+import asyncio
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+
+async def main() -> None:
+    async with httpx2.AsyncClient(
+        headers={"Authorization": "Bearer <令牌>"},
+        timeout=httpx2.Timeout(30.0, read=300.0),
+    ) as http_client:
+        transport = streamable_http_client("http://127.0.0.1:8080/mcp", http_client=http_client)
+        async with Client(transport) as client:
+            asked = (await client.call_tool("ask_question", {"question": "订单服务的超时策略是什么？"})).structured_content
+            taken = (await client.call_tool("get_answer", {"question_id": asked["question_id"]})).structured_content
+            if taken["state"] != "done":  # 还在排队或正在查：稍后再取一次
+                taken = (await client.call_tool("get_answer", {"question_id": asked["question_id"]})).structured_content
+            print(taken.get("answer") or taken)
+
+
+asyncio.run(main())
+```
+
+`timeout` 那一行要留着：不写的话默认只等 5 秒，一次慢一点的调用就会超时。macOS 开着系统代理（Clash 这类）时，再给 `httpx2.AsyncClient` 加上 `trust_env=False`，否则发往本机服务的请求会交给代理。
+
+**注意**：这个功能依赖 MCP 官方 Python SDK（`mcp`，已写在 `requirements.txt` 里）。
+
 ---
 
 ## 项目结构
@@ -186,6 +293,8 @@ knowledge-wiki-se/
 │   ├── runner.py          # OpenAI 兼容 Tool-Use 循环与稳定性护栏
 │   ├── merge.py           # 并发 Overlay 确定性“只增不删”归并
 │   ├── query.py           # 只读问答引擎（流式输出、多轮历史）
+│   ├── bot.py             # 飞书问答机器人：长连接收消息，用卡片回答
+│   ├── mcp.py             # 对外提供 MCP 工具（/mcp）：提问、检索、状态、构建与同步
 │   ├── preprocess.py      # 多格式文档转溯源 .txt 与按 Token 分批；图片位置留给多模态模型转写
 │   ├── vision.py          # 把文档里的图片交给 OpenAI 兼容多模态模型转写
 │   └── lint.py            # 本地版 wiki_lint / sweep_stubs
@@ -207,7 +316,7 @@ knowledge-wiki-se/
 # 后端离线测试（FakeLLM，无需 GPU）
 python -m pytest -v
 
-# 前端单元测试（网址、SSE 解析、出处定位、图谱与搜索的逻辑，不需要浏览器）
+# 前端单元测试（网址、SSE 解析、出处定位、图谱与搜索、构建时间线与进度的逻辑，不需要浏览器）
 cd web && pnpm test
 
 # 前端类型检查、打包与 Astryx 合规体检

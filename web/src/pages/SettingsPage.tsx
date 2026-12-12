@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import yaml from 'js-yaml';
 import { Layout, LayoutHeader, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
 import { VStack, HStack } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -34,8 +33,8 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
     setLoadingConfig(true);
     setError(null);
     try {
-      const cfg = await api.getConfig();
-      setConfigYaml(yaml.dump(cfg, { lineWidth: 120, noRefs: true }));
+      const { text } = await api.getConfig();
+      setConfigYaml(text);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -79,16 +78,14 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
     };
   }, [selectedPrompt]);
 
+  // The file goes back as it is edited, so that comments and layout stay; the service checks it
+  // before writing anything.
   const handleSaveConfig = async () => {
     setSavingConfig(true);
     setError(null);
     try {
-      const parsed = yaml.load(configYaml);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('YAML 根节点必须是对象映射');
-      }
-      const saved = await api.saveConfig(parsed as Record<string, unknown>);
-      setConfigYaml(yaml.dump(saved, { lineWidth: 120, noRefs: true }));
+      const saved = await api.saveConfig(configYaml);
+      setConfigYaml(saved.text);
       showToast({ body: '配置已保存并热更新调度器' });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -195,8 +192,8 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
               <VStack gap={3}>
                 <Banner
                   status="info"
-                  title="密钥自动脱敏保护"
-                  description="api_key、app_secret、verification_token 显示为 ********，保持不变提交时后端会自动保留原密钥；workspace / raw_dir / prompts_dir 请在启动配置文件中修改。"
+                  title="按文件原文编辑，注释和顺序都会保留"
+                  description="api_key、app_secret、verification_token、mcp_token、mcp_operate_token 显示为 '********'，不改动它就会沿用原来的密钥。每次保存前，上一版会在同目录留一份备份（config.yaml.bak，只留最近一份）；workspace / raw_dir / prompts_dir 请在启动配置文件中修改。"
                 />
                 {loadingConfig ? (
                   <HStack hAlign="center" padding={6}>
@@ -204,7 +201,7 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                   </HStack>
                 ) : (
                   <TextArea
-                    label="config.yaml 内容（支持自定义 entity_types、模型路由与飞书同步源）"
+                    label="config.yaml 内容（按原文编辑，支持自定义 entity_types、模型路由与飞书同步源）"
                     value={configYaml}
                     onChange={setConfigYaml}
                     rows={26}

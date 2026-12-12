@@ -106,3 +106,71 @@ async def test_scheduler_debounces_multiple_documents():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+async def until(what, seconds=2):
+    """Waits for `what()` to hold, and fails on its own terms when it does not in time."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    while not what():
+        assert asyncio.get_running_loop().time() < deadline, "not in time"
+        await asyncio.sleep(0.01)
+
+
+def broken_until_mended():
+    """Settings that cannot be read while `broken` is on, which say so each time they are read."""
+    broken, reads, good = [True], [], []
+    def settings():
+        reads.append(1)
+        if broken[0]:
+            raise yaml.YAMLError("batch_tokens: [60")
+        good.append(1)
+        return SyncSettings(enabled=True, debounce_seconds=0.01)
+    return broken, reads, good, settings
+
+
+@pytest.mark.asyncio
+async def test_scheduler_goes_on_when_a_broken_configuration_is_saved(monkeypatch):
+    """A configuration broken by hand pauses what is scheduled instead of ending it, and a save
+    wakes the scheduler at once."""
+    monkeypatch.setattr("kwiki.sync.scheduler.UNREADABLE_RETRY_S", 5)
+    broken, reads, good, settings = broken_until_mended()
+    calls = []
+
+    async def submit(mode):
+        calls.append(mode)
+
+    scheduler = Scheduler(settings, submit)
+    task = asyncio.create_task(scheduler.run())
+    try:
+        await until(lambda: reads)
+        broken[0] = False
+        scheduler.reconfigure()  # what the configuration page does after a save
+        await until(lambda: good, 1)  # long before the five seconds of the retry
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_scheduler_reads_a_configuration_mended_by_hand_on_its_own(monkeypatch):
+    monkeypatch.setattr("kwiki.sync.scheduler.UNREADABLE_RETRY_S", 0.05)
+    broken, reads, good, settings = broken_until_mended()
+    calls = []
+
+    async def submit(mode):
+        calls.append(mode)
+
+    scheduler = Scheduler(settings, submit)
+    task = asyncio.create_task(scheduler.run())
+    try:
+        await until(lambda: reads)
+        broken[0] = False
+        await until(lambda: good, 1)
+        scheduler.edited("one")
+        await until(lambda: calls == ["sync"])
+        assert not task.done()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

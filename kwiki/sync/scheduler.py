@@ -1,11 +1,15 @@
 """Coalesce wakeups on one event loop and retry when another writer is busy."""
 import asyncio
+import contextlib
 import logging
 from datetime import datetime
 
 from croniter import croniter
 
 log = logging.getLogger(__name__)
+
+# How long the loop waits before reading the configuration again when it could not be read.
+UNREADABLE_RETRY_S = 30
 
 
 class Scheduler:
@@ -30,7 +34,17 @@ class Scheduler:
         generation = -1
         clock = asyncio.get_running_loop().time
         while True:
-            settings = self.settings()
+            try:
+                settings = self.settings()
+            except Exception as exc:
+                # The configuration cannot be read, its file broken by hand most likely. What is
+                # scheduled waits for it instead of stopping for good: it is read again in half a
+                # minute, or at once when the configuration is saved.
+                log.error("the configuration cannot be read, so scheduled work waits: %s", exc)
+                self.wake.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.wake.wait(), UNREADABLE_RETRY_S)
+                continue
             if generation != self.generation:
                 generation = self.generation
                 poll = clock() + settings.poll_interval_minutes * 60

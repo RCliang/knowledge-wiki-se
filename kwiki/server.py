@@ -13,16 +13,20 @@ from typing import Literal
 
 import httpx
 import yaml
-from fastapi import Body, FastAPI, HTTPException, Query, UploadFile
+from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from . import browse, lint, preprocess, prompts, query, worktree
-from .builds import Builds
+from .bot import FeishuBot
+from .builds import Builds, recency
 from .config import load_config
+from .incremental import doc_changes
+from .mcp import Base, Endpoint
 from .pipeline import default_client_factory
+from .query import clip_history
 from .storage import read_json, write_text
 from .sync.base import recover, synchronize
 from .sync.feishu import FeishuConnector
@@ -39,19 +43,6 @@ class HistoryTurn(BaseModel):
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=50000)
     history: list[HistoryTurn] = Field(default_factory=list, max_length=100)  # earlier turns, oldest first
-
-
-def clip_history(history: list[dict], turns: int, chars: int) -> list[dict]:
-    """The most recent turns that fit in `chars` characters, the oldest dropped first. The latest turn
-    stays even when it is too long on its own: it is what a follow-up question refers to most."""
-    kept, used = [], 0
-    for turn in reversed(history[-turns:] if turns > 0 else []):
-        size = len(turn["question"]) + len(turn["answer"])
-        if kept and used + size > chars:
-            break
-        kept.append(turn)
-        used += size
-    return kept[::-1]
 
 
 class Gate:
@@ -113,6 +104,11 @@ class Prompt(BaseModel):
     content: str
 
 
+class ConfigFile(BaseModel):
+    """The configuration file as the page shows it: written out as it is, secrets replaced by the mask."""
+    text: str
+
+
 def frame(event, seq=None):
     prefix = f"id: {seq}\n" if seq is not None else ""
     return prefix + f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -126,8 +122,18 @@ def stream(iterator):
 def create_app(config_path=None, client_factory=default_client_factory, connector_factory=FeishuConnector):
     path = Path(config_path or os.environ.get("KW_CONFIG") or "config.yaml")
 
-    def raw_config():
-        return (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
+    def raw_text():
+        """The configuration file as written, line endings included. The page edits exactly this,
+        so that comments and layout survive a save."""
+        if not path.exists():
+            return ""
+        with path.open(encoding="utf-8", newline="") as stream:
+            text = stream.read()
+        try:
+            yaml.compose(text)
+        except yaml.YAMLError as exc:
+            raise HTTPException(409, f"{path.name} on the server is not valid YAML, fix it there: {_yaml_error(exc)}") from exc
+        return text
 
     def config():
         cfg = load_config(path)
@@ -167,6 +173,15 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     scheduler = Scheduler(settings, scheduled)
 
+    def bot_settings():
+        """What the Feishu bot is to do under the configuration as it is."""
+        cfg = config()
+        app_id, secret = credential(settings().feishu.app_id), credential(settings().feishu.app_secret)
+        return {"enabled": cfg.feishu_bot and bool(app_id and secret), "app_id": app_id, "app_secret": secret,
+                "public_url": cfg.public_url, "turns": cfg.qa_history_turns, "chars": cfg.qa_history_chars,
+                "detail": "" if not cfg.feishu_bot else
+                "feishu_bot is on, but the Feishu app is not named: set sync.feishu.app_id and app_secret"}
+
     @contextlib.asynccontextmanager
     async def lifespan(app):
         cfg = config()
@@ -174,11 +189,15 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         with FileLock(str(cfg.workspace / ".kwiki-server.lock"), timeout=0):
             recover(cfg.docs_dir.parent)
             settings()
+            bot.configure(**bot_settings())
             await asyncio.to_thread(builds.prune, cfg)
             task = asyncio.create_task(scheduler.run())
             try:
-                yield
+                async with mcp.open():
+                    yield
             finally:
+                bot.stop()  # no question comes in while the rest is put away
+                await mcp.questions.close()
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
@@ -197,6 +216,14 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     def manifest(cfg):
         return read_json(cfg.docs_dir.parent / "manifest.json", {})
+
+    def references(room):
+        """What a `[source: …]` may name: the synced documents of the manifest, and for a document
+        converted from an uploaded file, the file it came from."""
+        refs = dict(read_json(room / "manifest.json", {}))
+        for slug, source in preprocess.local_sources(room / "docs").items():
+            refs.setdefault(slug, {"doc_slug": slug, "title": source, "provider": "local"})
+        return refs
 
     def published_room(cfg):
         if (cfg.wiki_dir / ".git").exists():
@@ -227,7 +254,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             files = lint.load_wiki(cfg.wiki_dir)
             room = published_room(cfg)
             rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-            return browse.conflicts(files, read_json(room / "manifest.json", {}), rid)
+            return browse.conflicts(files, references(room), rid)
 
     @api.get("/api/wiki/page/{path:path}")
     def page(path: str):
@@ -238,7 +265,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 raise HTTPException(404, "page not found")
             room = published_room(cfg)
             rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-            return browse.page(files, path, read_json(room / "manifest.json", {}), rid)
+            return browse.page(files, path, references(room), rid)
 
     @api.get("/api/wiki/graph")
     def graph(entity_type: str | None = None, center: str | None = None, hops: int = Query(1, ge=0, le=10)):
@@ -279,70 +306,98 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                                      "their source until a full build is started by hand")
             return result
 
-    @api.post("/api/query")
-    async def ask(body: Question):
+    async def answer(question, history):
+        """Answers as the page and the Feishu bot are answered: the question's events one after
+        another on this loop, `queued` first when it has to wait its turn."""
         cfg = config()
         if not cfg.wiki_dir.is_dir():
+            raise LookupError("wiki has not been built")
+        # The reader is told at once when the question has to wait, so it can say so.
+        ticket = questions.enter(cfg.qa_concurrency)
+        holding = ticket is None  # a slot taken at once is held from here on
+        try:
+            if ticket is not None:
+                yield {"type": "queued", "ahead": questions.ahead(ticket)}
+                await questions.wait(ticket)
+                holding = True
+            queue = asyncio.Queue()
+            with tempfile.TemporaryDirectory() as tmp:
+                snapshot = replace(cfg, workspace=Path(tmp))
+                def pin():
+                    with builds.view_lock:
+                        snapshot.wiki_dir.mkdir()
+                        pages = lint.load_wiki(cfg.wiki_dir)
+                        for name, value in pages.items():
+                            write_text(snapshot.wiki_dir / name, value)
+                        room = published_room(cfg)
+                        rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
+                        return references(room), rid, pages
+                refs, rid, pages = await asyncio.to_thread(pin)
+                def pages_of(text):
+                    """The wiki pages an answer names, by path: what a link from outside, the bot's
+                    card, can open where the wiki is read."""
+                    named = {Path(name).stem: name for name in pages}
+                    found = (target if target in pages else named.get(Path(target).stem) for target in browse.links(text))
+                    return list(dict.fromkeys(path for path in found if path))
+                async def run():
+                    def emit(event):
+                        if event["type"] == "answer":
+                            event["sources"] = browse.sources(event["text"], refs, rid)
+                            event["outlinks"] = browse.links(event["text"])
+                            event["pages"] = pages_of(event["text"])
+                        queue.put_nowait(event)
+                    try:
+                        await query.ask(question, snapshot, client_factory=client_factory, on_event=emit,
+                                        history=history, stream=cfg.qa_stream)
+                    except Exception as exc:
+                        emit({"type": "error", "error": str(exc)})
+                    finally:
+                        queue.put_nowait(None)
+                task = asyncio.create_task(run())
+                try:
+                    while (event := await queue.get()) is not None:
+                        yield event
+                finally:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        finally:
+            if holding:
+                questions.release()
+            else:
+                questions.drop(ticket)
+
+    bot = FeishuBot(answer)
+    api.state.bot = bot
+
+    @api.post("/api/query")
+    async def ask(body: Question):
+        if not config().wiki_dir.is_dir():
             raise HTTPException(404, "wiki has not been built")
         history = clip_history([turn.model_dump() for turn in body.history],
-                               cfg.qa_history_turns, cfg.qa_history_chars)
+                               config().qa_history_turns, config().qa_history_chars)
 
         async def events():
-            # The page is told at once when the question has to wait, so it can say so.
-            ticket = questions.enter(cfg.qa_concurrency)
-            holding = ticket is None  # a slot taken at once is held from here on
-            try:
-                if ticket is not None:
-                    yield frame({"type": "queued", "ahead": questions.ahead(ticket)})
-                    await questions.wait(ticket)
-                    holding = True
-                queue = asyncio.Queue()
-                with tempfile.TemporaryDirectory() as tmp:
-                    snapshot = replace(cfg, workspace=Path(tmp))
-                    def pin():
-                        with builds.view_lock:
-                            snapshot.wiki_dir.mkdir()
-                            for name, value in lint.load_wiki(cfg.wiki_dir).items():
-                                write_text(snapshot.wiki_dir / name, value)
-                            room = published_room(cfg)
-                            rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                            return read_json(room / "manifest.json", {}), rid
-                    refs, rid = await asyncio.to_thread(pin)
-                    async def run():
-                        def emit(event):
-                            if event["type"] == "answer":
-                                event["sources"] = browse.sources(event["text"], refs, rid)
-                                event["outlinks"] = browse.links(event["text"])
-                            queue.put_nowait(event)
-                        try:
-                            await query.ask(body.question, snapshot, client_factory=client_factory, on_event=emit,
-                                            history=history, stream=cfg.qa_stream)
-                        except Exception as exc:
-                            emit({"type": "error", "error": str(exc)})
-                        finally:
-                            queue.put_nowait(None)
-                    task = asyncio.create_task(run())
-                    try:
-                        while (event := await queue.get()) is not None:
-                            yield frame(event)
-                    finally:
-                        task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await task
-            finally:
-                if holding:
-                    questions.release()
-                else:
-                    questions.drop(ticket)
+            async for event in answer(body.question, history):
+                yield frame(event)
+
         return stream(events())
+
+    @api.get("/api/bot")
+    def bot_state():
+        """How the Feishu bot is, for the page to show."""
+        return bot.state()
 
     @api.get("/api/docs")
     def docs():
         cfg = config()
         records = {m["doc_slug"]: m for m in manifest(cfg).values()}
+        # A document converted from an uploaded file goes by the file's name in the lists: its slug may
+        # be no more than a code.
+        sources = preprocess.local_sources(cfg.docs_dir)
         for f in cfg.docs_dir.glob("*.txt"):
-            records.setdefault(f.stem, {"doc_slug": f.stem, "provider": "local", "status": "active",
-                                        "updated_at": f.stat().st_mtime})
+            records.setdefault(f.stem, {"doc_slug": f.stem, "title": sources.get(f.stem), "provider": "local",
+                                        "status": "active", "updated_at": f.stat().st_mtime})
         for slug, record in records.items():
             try:
                 with (cfg.docs_dir / f"{slug}.txt").open(encoding="utf-8") as stream:
@@ -352,6 +407,24 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             if counted:
                 record["pictures"] = counted
         return [records[k] for k in sorted(records)]
+
+    @api.get("/api/corpus/changes")
+    def corpus_changes():
+        """How the documents on hand differ from those behind the published wiki: what the next
+        incremental build would take in, change, or clear. Before anything is published every document
+        is one still to be taken in."""
+        cfg = config()
+        with builds.view_lock:
+            room = published_room(cfg)
+            snapshot = room / "docs"
+            previous = snapshot if room != cfg.docs_dir.parent and snapshot.is_dir() else None
+            changes = doc_changes(cfg.docs_dir, previous)
+            # A deleted document is gone from hand, so its file is read off the published snapshot.
+            named = {**(preprocess.local_sources(previous) if previous else {}), **preprocess.local_sources(cfg.docs_dir)}
+            titles = {m["doc_slug"]: m.get("title") for m in manifest(cfg).values()}
+            named = {**named, **{slug: title for slug, title in titles.items() if title}}
+            mentioned = [slug for group in ("added", "modified", "deleted") for slug in changes[group]]
+            return {**changes, "titles": {slug: named.get(slug, slug) for slug in mentioned}}
 
     @api.post("/api/docs/upload")
     async def upload(file: UploadFile):
@@ -363,16 +436,20 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
         async with builds.writer:
-            slug = preprocess.doc_slug(Path(name).stem + ".txt")
-            if any(v["doc_slug"] == slug for v in manifest(cfg).values()):
-                raise HTTPException(409, "slug belongs to a synced document")
             target = cfg.raw / name
+            # A file converted before keeps the name its document was given, whatever the rule for new
+            # names is: uploading it again replaces that document instead of adding one beside it.
+            slug = {source: s for s, source in preprocess.local_sources(cfg.docs_dir).items()}.get(name)
+            if slug is None:
+                slug = preprocess.doc_slug(Path(name).stem + ".txt")
+                if any(v["doc_slug"] == slug for v in manifest(cfg).values()):
+                    raise HTTPException(409, "slug belongs to a synced document")
+                for f in cfg.raw.rglob("*"):
+                    if f.is_file() and f != target and preprocess.doc_slug(f.stem + ".txt") == slug:
+                        raise HTTPException(409, "another source has the same slug")
+                if (cfg.docs_dir / (slug + ".txt")).exists() and not target.exists():
+                    raise HTTPException(409, "slug already exists")
             dest = cfg.docs_dir / (slug + ".txt")
-            for f in cfg.raw.rglob("*"):
-                if f.is_file() and f != target and preprocess.doc_slug(f.stem + ".txt") == slug:
-                    raise HTTPException(409, "another source has the same slug")
-            if dest.exists() and not target.exists():
-                raise HTTPException(409, "slug already exists")
             cfg.raw.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=cfg.workspace) as tmp:
                 source = Path(tmp) / name
@@ -387,6 +464,29 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 shutil.copyfile(source, target)
                 write_text(dest, text + "\n")
             return {"doc_slug": slug}
+
+    @api.delete("/api/docs/{slug}")
+    async def delete_doc(slug: str):
+        cfg = config()
+        if not lint.SLUG_RULE.fullmatch(slug):
+            raise HTTPException(404)
+        if builds.writer.locked():
+            raise HTTPException(409, "another write operation is running")
+        async with builds.writer:
+            if any(m["doc_slug"] == slug for m in manifest(cfg).values()):
+                raise HTTPException(409, "this document is synced: delete it at its source, or take it out of the synced sources")
+            doc = cfg.docs_dir / f"{slug}.txt"
+            if not doc.is_file():
+                raise HTTPException(404, "unknown document")
+            # What it was converted from goes with it, or the next preprocess would bring it back. The
+            # wiki keeps what it drew from the document until the next incremental build clears it.
+            source = preprocess.local_sources(cfg.docs_dir).get(slug)
+            if source:
+                for f in cfg.raw.rglob("*"):
+                    if f.is_file() and f.name == source:
+                        f.unlink()
+            doc.unlink()
+        return {"doc_slug": slug}
 
     @api.get("/api/docs/{slug}")
     def source_doc(slug: str, run_id: str | None = None):
@@ -443,8 +543,11 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return {"run_id": folder.name, "status": "completed" if (folder / "report.json").exists() else "interrupted"}
 
     @api.get("/api/runs")
-    def runs():
-        return [info(p) for p in sorted(config().runs_dir.glob("*"), reverse=True) if p.is_dir()]
+    def runs(limit: int = Query(50, ge=1, le=1000)):
+        """The most recent runs first, by when each was last started."""
+        folders = (p for p in config().runs_dir.glob("*") if p.is_dir())
+        recent = sorted(folders, key=lambda p: recency(p, read_json(p / "job.json", {})), reverse=True)
+        return [info(p) for p in recent[:limit]]
 
     @api.post("/api/runs/build", status_code=202)
     async def build(body: Build):
@@ -551,19 +654,33 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     @api.get("/api/config")
     def get_config():
-        return mask_secrets(raw_config())
+        return {"text": masked(raw_text())}
 
     @api.put("/api/config")
-    async def save_config(body: dict = Body(...)):
+    async def save_config(body: ConfigFile):
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
-        old = raw_config()
-        body = restore_secrets(body, old)
+        previous = raw_text()
+        try:
+            content = with_secrets(body.text, previous)
+            data = yaml.safe_load(content)
+        except yaml.YAMLError as exc:
+            said = f"write the mask as '{MASK}', or type the secret over it" if UNQUOTED_MASK.search(body.text) \
+                else f"invalid YAML: {_yaml_error(exc)}"
+            raise HTTPException(422, said) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if not isinstance(data, dict):
+            raise HTTPException(422, "the configuration must be a mapping, one `name: value` a line")
+        old = yaml.safe_load(previous)
+        old = old if isinstance(old, dict) else {}
         for key in ("workspace", "raw_dir", "prompts_dir"):
-            if body.get(key) != old.get(key):
+            if data.get(key) != old.get(key):
                 raise HTTPException(422, f"set {key} in the startup configuration")
-        SyncSettings.model_validate(body.get("sync", {}))
-        content = yaml.safe_dump(body, allow_unicode=True, sort_keys=False)
+        try:
+            SyncSettings.model_validate(data.get("sync", {}))
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
         with tempfile.TemporaryDirectory() as tmp:
             candidate = Path(tmp) / "config.yaml"
             write_text(candidate, content)
@@ -571,9 +688,34 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 validate_config(load_config(candidate))
             except (TypeError, ValueError, AttributeError) as exc:
                 raise HTTPException(422, str(exc)) from exc
-        write_text(path, content)
+        if content != previous:
+            if path.exists():  # the version being replaced is kept, and only the latest one
+                write_text(path.with_name(path.name + ".bak"), previous)  # as closed as the file, secrets included
+            write_text(path, content)
         scheduler.reconfigure()
-        return mask_secrets(body)
+        bot.configure(**bot_settings())
+        return {"text": masked(content)}
+
+    def mcp_tokens():
+        cfg = config()
+        return cfg.mcp_token, cfg.mcp_operate_token
+
+    async def start_build(mode):
+        return await build(Build(mode=mode))
+
+    # The knowledge base as MCP tools, behind the tokens. The route goes before the ones that take
+    # every path; the tokens are read for each request, so saving them on the configuration page is
+    # enough for them to take effect.
+    mcp = Endpoint(
+        Base(built=lambda: config().wiki_dir.is_dir(),
+             history=lambda turns: clip_history(turns, config().qa_history_turns, config().qa_history_chars),
+             ask=answer, search=search, page=page, conflicts=list_conflicts, revision=wiki_revision,
+             changes=corpus_changes, runs=runs, run=detail,
+             building=lambda: builds.active is not None and not builds.active.done(),
+             start=start_build, sync=sync_feishu),
+        tokens=mcp_tokens)
+    api.state.mcp = mcp
+    api.router.routes.append(mcp.route())
 
     # Serve built frontend (web/dist) when available for single-command deployment.
     web_dist = Path(__file__).resolve().parent.parent / "web" / "dist"
@@ -607,23 +749,93 @@ def validate_config(cfg):
         raise ValueError("qa_history_turns cannot be negative")
     if cfg.runs_retention < 0:
         raise ValueError("runs_retention cannot be negative")
+    if cfg.public_url and not re.match(r"^https?://\S+$", cfg.public_url):
+        raise ValueError("public_url must be the address the web pages are reached at, like https://kb.example.com")
+    for name in ("mcp_token", "mcp_operate_token"):
+        if getattr(cfg, name) and not re.fullmatch(r"[!-~]{8,}", getattr(cfg, name)):
+            raise ValueError(f"{name} must be at least 8 characters of letters, digits or symbols, without spaces")
+    if cfg.mcp_token and cfg.mcp_token == cfg.mcp_operate_token:
+        raise ValueError("mcp_token and mcp_operate_token must differ: the second may do what the first may not")
 
 
-SECRET_FIELDS = {"api_key", "app_secret", "verification_token"}
+SECRET_FIELDS = ("api_key", "app_secret", "verification_token", "mcp_token", "mcp_operate_token")
 MASK = "********"
+# The mask as it may be typed by hand, without the quotes that keep YAML from reading it as an alias.
+UNQUOTED_MASK = re.compile(rf"(?<!['\"]){re.escape(MASK)}(?!['\"])")
 
 
-def mask_secrets(data):
-    if not isinstance(data, dict):
-        return data
-    return {k: MASK if k in SECRET_FIELDS and v else mask_secrets(v) for k, v in data.items()}
+def _yaml_error(exc):
+    """What is wrong with a file that does not parse, in one line: where the parser gave up and,
+    for a construct left open, where that construct starts."""
+    def where(mark):
+        return "" if mark is None else f"line {mark.line + 1}, column {mark.column + 1}"
+
+    said = ": ".join(part for part in (where(getattr(exc, "problem_mark", None)), getattr(exc, "problem", None)) if part)
+    context = getattr(exc, "context", None)
+    if context:
+        started = where(getattr(exc, "context_mark", None))
+        said += f" ({context}{f', started at {started}' if started else ''})"
+    return said or str(exc)
 
 
-def restore_secrets(data, original):
-    if not isinstance(data, dict):
-        return data
-    return {k: original.get(k, "") if k in SECRET_FIELDS and v == MASK else
-            restore_secrets(v, (original or {}).get(k, {})) for k, v in data.items()}
+def _secrets(node, place=()):
+    """Every secret of a parsed YAML document: the keys and list positions that lead to it, and its
+    node. A secret is what a key of SECRET_FIELDS holds, when it holds something."""
+    if isinstance(node, yaml.MappingNode):
+        for key, value in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            if key.value in SECRET_FIELDS:
+                if isinstance(value, yaml.ScalarNode) and value.value and value.tag != "tag:yaml.org,2002:null":
+                    yield (*place, key.value), value
+            else:
+                yield from _secrets(value, (*place, key.value))
+    elif isinstance(node, yaml.SequenceNode):
+        for index, item in enumerate(node.value):
+            yield from _secrets(item, (*place, index))
+
+
+def _rewritten(text, swaps):
+    """`text` with what each (node, replacement) of `swaps` covers replaced. The spans do not overlap,
+    so they are rewritten from the last one back."""
+    lines = text.split("\n")
+    for node, replacement in sorted(swaps, key=lambda swap: (swap[0].start_mark.line, swap[0].start_mark.column),
+                                    reverse=True):
+        first, last = node.start_mark.line, node.end_mark.line
+        lines[first] = f"{lines[first][:node.start_mark.column]}{replacement}{lines[last][node.end_mark.column:]}"
+        del lines[first + 1:last]
+    return "\n".join(lines)
+
+
+def masked(text):
+    """A configuration file as written, each secret replaced by the mask: the form in which the page
+    shows the file and sends it back. Comments and layout stay. The mask is quoted, since on its own
+    an asterisk starts an alias in YAML."""
+    return _rewritten(text, [(node, f"'{MASK}'") for _, node in _secrets(yaml.compose(text))])
+
+
+def _as_written(text, node):
+    """A secret as the file spells it, quotes and all. One written over several lines, which the
+    mask's place cannot hold, is put on one line."""
+    if node.start_mark.line == node.end_mark.line:
+        return text.split("\n")[node.start_mark.line][node.start_mark.column:node.end_mark.column]
+    return json.dumps(node.value, ensure_ascii=False)
+
+
+def with_secrets(text, previous):
+    """`text`, a configuration as the page shows it, with each mask that was left as it is set back
+    to what `previous`, the file as it was, holds at the same place. A mask that nothing there
+    answers for raises ValueError: saved as it is, the mask would become the secret."""
+    kept = {place: _as_written(previous, node) for place, node in _secrets(yaml.compose(previous))}
+    swaps = []
+    for place, node in _secrets(yaml.compose(text)):
+        if node.value != MASK:
+            continue
+        if place not in kept:
+            raise ValueError(f"{'.'.join(map(str, place))} is still {MASK} and has no earlier value to keep:"
+                             " type the secret")
+        swaps.append((node, kept[place]))
+    return _rewritten(text, swaps)
 
 
 app = create_app()

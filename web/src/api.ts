@@ -119,6 +119,15 @@ export interface DocRecord {
   pictures?: { transcribed: number; skipped: number };
 }
 
+/** How the documents on hand differ from those behind the published wiki: what the next incremental
+ * build would take in, change or clear. `titles` names each document mentioned. */
+export interface CorpusChanges {
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  titles: Record<string, string>;
+}
+
 export interface RunSummary {
   run_id: string;
   status: string;
@@ -180,6 +189,22 @@ export interface PromptDetail {
   content: string;
   builtin: string;
   overridden: boolean;
+}
+
+/** How the Feishu bot is: it answers in private chats once its `state` is `connected`. */
+export interface BotState {
+  enabled: boolean;
+  state: 'off' | 'connecting' | 'connected' | 'refused';
+  /** Why there is no connection while the configuration asks for one, or why Feishu refused the app. */
+  detail: string;
+  /** The questions being answered. */
+  answering?: number;
+}
+
+/** The configuration file as the page edits it: as written, comments and layout included, each
+ * secret in its place as `'********'`. */
+export interface ConfigFile {
+  text: string;
 }
 
 export interface StreamEvent {
@@ -283,6 +308,15 @@ export const api = {
     return request<{ doc_slug: string }>('/api/docs/upload', { method: 'POST', body: form });
   },
 
+  /** Removes a document that was uploaded by hand, with the file it came from. The wiki keeps what it
+   * drew from the document until the next incremental build. */
+  deleteDoc: (slug: string) =>
+    request<{ doc_slug: string }>(`/api/docs/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
+
+  getCorpusChanges: () => request<CorpusChanges>('/api/corpus/changes'),
+
+  getBot: () => request<BotState>('/api/bot'),
+
   getSourceDoc: (slug: string, runId?: string | null) => {
     const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
     return request<{ doc_slug: string; text: string }>(`/api/docs/${encodeURIComponent(slug)}${qs}`);
@@ -294,7 +328,8 @@ export const api = {
       { method: 'POST' },
     ),
 
-  getRuns: () => request<RunSummary[]>('/api/runs'),
+  /** The most recent runs first, at most `limit` of them. */
+  getRuns: (limit = 50) => request<RunSummary[]>(`/api/runs?limit=${limit}`),
 
   startBuild: (mode: 'full' | 'incremental') =>
     request<{ run_id: string }>('/api/runs/build', {
@@ -340,12 +375,14 @@ export const api = {
       body: JSON.stringify({ content }),
     }),
 
-  getConfig: () => request<Record<string, unknown>>('/api/config'),
+  getConfig: () => request<ConfigFile>('/api/config'),
 
-  saveConfig: (body: Record<string, unknown>) =>
-    request<Record<string, unknown>>('/api/config', {
+  /** Writes the file as edited, and returns it as the page shows it. A secret left as `'********'`
+   * keeps the value it had; the file is kept as it was before the save, one copy of it. */
+  saveConfig: (text: string) =>
+    request<ConfigFile>('/api/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ text }),
     }),
 };

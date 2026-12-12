@@ -102,6 +102,14 @@ class Config:
     qa_concurrency: int = 4  # questions answered at a time; the others wait in order of arrival
     qa_history_turns: int = 5  # earlier question/answer pairs sent along with a follow-up question...
     qa_history_chars: int = 20_000  # ...that together stay within this many characters, oldest dropped first
+    # Feishu bot: answers what is sent to the app's bot in a private chat, as the page answers, over a
+    # long connection the service opens itself. It connects as the app named under sync.feishu.
+    feishu_bot: bool = False
+    public_url: str = ""  # where the web pages are reached, e.g. https://kb.example.com: for links sent outside
+    # MCP: the knowledge base as tools at /mcp, for a bot or an assistant that speaks the Model Context
+    # Protocol. A request brings one of these as a bearer token. Without either the endpoint stays closed.
+    mcp_token: str = ""  # asks, reads and looks
+    mcp_operate_token: str = ""  # the same, and starts builds and syncs
     # corpus-specific wording and custom prompt/entity settings
     prompts_dir: Path | None = None  # optional override dir; missing files fall back to built-in prompts/
     domain_context: str = ""  # e.g. "，面向研发团队的技术文档（PRD/方案设计/接口文档）与会议纪要"

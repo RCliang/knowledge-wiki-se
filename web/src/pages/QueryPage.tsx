@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import yaml from 'js-yaml';
 import { Layout, LayoutHeader, LayoutContent, LayoutFooter } from '@astryxdesign/core/Layout';
 import { VStack, HStack, StackItem } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -67,8 +68,9 @@ interface QATurn {
   traces: TraceStep[];
 }
 
-function storageKey(config: Record<string, unknown>): string {
+function storageKey(text: string): string {
   // One conversation per knowledge base: the demo and a real workspace on the same address do not mix.
+  const config = (yaml.load(text) ?? {}) as Record<string, unknown>;
   return `kwiki.qa.${String(config.workspace ?? 'default')}`;
 }
 
@@ -136,6 +138,8 @@ export function QueryPage({
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const key = useRef('kwiki.qa.default');
+  // True when the Feishu bot is answering: the same questions can be asked there.
+  const [fromFeishu, setFromFeishu] = useState(false);
   const latest = useRef<QATurn[]>([]);
   const abortRef = useRef<AbortController | null>(null);
   const inFlight = useRef(false);
@@ -150,8 +154,8 @@ export function QueryPage({
     let cancelled = false;
     api
       .getConfig()
-      .then((config) => {
-        if (!cancelled) key.current = storageKey(config);
+      .then((file) => {
+        if (!cancelled) key.current = storageKey(file.text);
       })
       .catch(() => undefined) // without the configuration, the conversation is kept under one name
       .finally(() => {
@@ -159,6 +163,8 @@ export function QueryPage({
         setTurns(loadTurns(key.current));
         setReady(true);
       });
+    // Worth saying when the team can ask from Feishu as well as here.
+    api.getBot().then((bot) => setFromFeishu(bot.state === 'connected')).catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -334,7 +340,7 @@ export function QueryPage({
                 <EmptyState
                   icon={<Icon icon={SparklesIcon} size="lg" />}
                   title="向知识库提问"
-                  description="问答 Agent 仅使用 list_dir / read_file / grep_search 检索本地稳定快照，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。可以追问，对话会保存在本浏览器中。"
+                  description={`问答 Agent 仅使用 list_dir / read_file / grep_search 检索本地稳定快照，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。可以追问，对话会保存在本浏览器中。${fromFeishu ? '也可以在飞书里私聊机器人提问。' : ''}`}
                 />
                 <HStack gap={2} wrap="wrap" hAlign="center">
                   {STARTER_PROMPTS.map((sp) => (

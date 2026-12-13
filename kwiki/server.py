@@ -27,6 +27,7 @@ from .incremental import doc_changes
 from .mcp import Base, Endpoint
 from .pipeline import default_client_factory
 from .query import clip_history
+from .search import Retrieval
 from .storage import read_json, write_text
 from .sync.base import recover, synchronize
 from .sync.feishu import FeishuConnector
@@ -306,6 +307,9 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                                      "their source until a full build is started by hand")
             return result
 
+    retrieval = Retrieval()  # one index of the published wiki for every question this service answers
+    api.state.retrieval = retrieval
+
     async def answer(question, history):
         """Answers as the page and the Feishu bot are answered: the question's events one after
         another on this loop, `queued` first when it has to wait its turn."""
@@ -331,8 +335,12 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                             write_text(snapshot.wiki_dir / name, value)
                         room = published_room(cfg)
                         rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return references(room), rid, pages
-                refs, rid, pages = await asyncio.to_thread(pin)
+                        return references(room), rid, pages, browse.revision(cfg.wiki_dir)
+                refs, rid, pages, version = await asyncio.to_thread(pin)
+                # The question's words are looked up in the wiki before the model is asked, off this
+                # loop. The index is kept from question to question, and built again only when what
+                # is published has changed.
+                leads = await asyncio.to_thread(retrieval.hits, version, pages, question) if cfg.qa_retrieve else None
                 def pages_of(text):
                     """The wiki pages an answer names, by path: what a link from outside, the bot's
                     card, can open where the wiki is read."""
@@ -348,7 +356,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                         queue.put_nowait(event)
                     try:
                         await query.ask(question, snapshot, client_factory=client_factory, on_event=emit,
-                                        history=history, stream=cfg.qa_stream)
+                                        history=history, stream=cfg.qa_stream, leads=leads)
                     except Exception as exc:
                         emit({"type": "error", "error": str(exc)})
                     finally:

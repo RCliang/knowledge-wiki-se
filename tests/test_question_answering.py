@@ -3,6 +3,7 @@ model is busy."""
 import asyncio
 import contextlib
 import json
+import re
 from types import SimpleNamespace
 
 import httpx
@@ -16,7 +17,7 @@ from kwiki.runner import AgentRunner, STREAM_UNSUPPORTED
 from kwiki.server import Gate, clip_history, create_app
 from kwiki.tools import Mount, Sandbox
 
-from test_pipeline_e2e import ScriptedLLM, _resp, _tc
+from test_pipeline_e2e import ScriptedLLM, _resp, _tc, the_question
 
 USAGE = SimpleNamespace(prompt_tokens=20, completion_tokens=10, prompt_tokens_details=None)
 
@@ -330,6 +331,7 @@ async def session(tmp_path, model, **options):
     app = service(tmp_path, model, **options)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        api.app = app  # what only the service itself can tell
         assert (await api.post("/api/docs/upload", files={"file": ("doc-a.md", b"design")})).is_success
         run_id = (await api.post("/api/runs/build", json={"mode": "full"})).json()["run_id"]
         assert "event: done" in (await asyncio.wait_for(api.get(f"/api/runs/{run_id}/events"), 90)).text
@@ -351,7 +353,7 @@ class Held(ScriptedLLM):
 
     async def _create(self, messages, tools=None, **kwargs):
         if "只读问答的技术分析师 Agent" in messages[0]["content"]:
-            question = messages[-1]["content"]
+            question = the_question(messages[-1]["content"])
             self.started.append(question)
             if question.startswith("slow"):
                 self.entered.set()
@@ -454,6 +456,78 @@ async def test_history_reaches_the_model_trimmed_and_a_failure_is_reported_in_th
         assert (await put("qa_stream: false\nqa_concurrency: 2")).is_success
 
 
+class Asked(ScriptedLLM):
+    """ScriptedLLM that keeps, for each question, what the analyst was first asked and the tools it was
+    offered."""
+
+    def __init__(self):
+        super().__init__()
+        self.questions = []
+
+    async def _create(self, messages, tools=None, **kwargs):
+        if "只读问答的技术分析师 Agent" in messages[0]["content"] and not any(m["role"] == "tool" for m in messages):
+            self.questions.append(([dict(m) for m in messages], [tool["function"]["name"] for tool in tools]))
+        return await super()._create(messages, tools, **kwargs)
+
+
+# --- the search before the model -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_wiki_is_searched_first_and_what_it_finds_goes_under_the_question(tmp_path):
+    model = Asked()
+    async with session(tmp_path, model) as api:
+        events = frames((await api.post("/api/query", json={"question": "Acme 的 EBITDA 是多少"})).text)
+        # The search is the first thing the page is told of a question...
+        assert [(e["type"], e.get("tool"), e.get("step")) for e in events[:2]] == [
+            ("tool_call", "wiki_search", 0), ("tool_result", "wiki_search", 0)]
+        assert events[0]["args"] == {"query": "Acme 的 EBITDA 是多少"} and events[1]["ok"] is True
+        assert re.fullmatch(r"\d+ 条候选，最相关的是 wiki/entities/acme\.md:\d+", events[1]["preview"])
+        # ...and what it found goes under the question, for the model to read around.
+        messages, tools = model.questions[0]
+        question, found = messages[-1]["content"].split("\n\n", 1)
+        assert question == "Acme 的 EBITDA 是多少"
+        assert found.startswith("【按这个问题检索到的候选】") and "1. wiki/entities/acme.md:" in found and "EBITDA" in found
+        assert tools == ["list_dir", "read_file", "grep_search"]  # the search is made for the model, not given to it
+
+        # The index is kept from question to question, questions asked together included, and is made
+        # again once what is published has changed.
+        asked = await asyncio.gather(*(api.post("/api/query", json={"question": f"Acme {n}"}) for n in range(3)))
+        assert [frames(response.text)[-1]["status"] for response in asked] == ["ok"] * 3
+        assert api.app.state.retrieval.built == 1
+        assert (await api.post("/api/docs/upload", files={"file": ("doc-b.md", b"analyst report")})).is_success
+        run_id = (await api.post("/api/runs/build", json={"mode": "incremental"})).json()["run_id"]
+        assert "event: done" in (await asyncio.wait_for(api.get(f"/api/runs/{run_id}/events"), 90)).text
+        frames((await api.post("/api/query", json={"question": "Acme 的 EBITDA 是多少"})).text)
+        assert api.app.state.retrieval.built == 2
+
+
+@pytest.mark.asyncio
+async def test_the_search_can_be_switched_off_and_a_follow_up_is_searched_as_it_stands(tmp_path):
+    model = Asked()
+    async with session(tmp_path, model, qa_retrieve=False) as api:
+        events = frames((await api.post("/api/query", json={"question": "Acme 的 EBITDA 是多少"})).text)
+        # Off: the question reaches the model as it stands, and the page is told nothing of a search.
+        assert model.questions[0][0][-1]["content"] == "Acme 的 EBITDA 是多少"
+        assert "wiki_search" not in [event.get("tool") for event in events] and api.app.state.retrieval.built == 0
+
+        async def put(settings):
+            raw = (await api.get("/api/config")).json()["text"]
+            return await api.put("/api/config", json={"text": f"{raw.rstrip()}\n{settings}\n"})
+
+        assert (await put("qa_retrieve: true")).is_success
+        assert (await put("qa_retrieve: maybe")).status_code == 422
+        # On again: a follow-up is searched by its own words. When they are not the wiki's, the search
+        # says so, nothing goes under it, and it is still asked in the light of the turns before it.
+        history = [{"question": "Acme 的 EBITDA 是多少", "answer": "存在口径冲突。"}]
+        events = frames((await api.post("/api/query", json={"question": "那第二个呢", "history": history})).text)
+        assert [(e["type"], e.get("tool")) for e in events[:2]] == [("tool_call", "wiki_search"), ("tool_result", "wiki_search")]
+        assert events[1]["preview"].startswith("没有匹配")
+        assert [(m["role"], m["content"]) for m in model.questions[-1][0][-3:]] == [
+            ("user", "Acme 的 EBITDA 是多少"), ("assistant", "存在口径冲突。"), ("user", "那第二个呢")]
+        assert api.app.state.retrieval.built == 1
+
+
 class Streaming(ScriptedLLM):
     """ScriptedLLM that streams the analyst's final answer as a chat endpoint would."""
 
@@ -481,8 +555,11 @@ async def test_the_page_receives_the_answer_as_it_is_written(tmp_path):
         events = frames((await api.post("/api/query", json={"question": "Acme?"})).text)
         assert model.streamed == [False] * (len(model.streamed) - 2) + [True, True]  # the build plainly, the question streamed
         text = "Reading done. [source: doc-a | as-of: 2024-02-28]"
-        assert [e["type"] for e in events] == ["step_start", "tool_call", "tool_result", "step_start",
-                                               "answer_delta", "answer_delta", "answer"]
+        # The wiki was searched for the question first, and the line found went under it.
+        assert [(e["type"], e.get("tool")) for e in events[:2]] == [("tool_call", "wiki_search"),
+                                                                  ("tool_result", "wiki_search")]
+        assert [e["type"] for e in events[2:]] == ["step_start", "tool_call", "tool_result", "step_start",
+                                                   "answer_delta", "answer_delta", "answer"]
         assert "".join(e["text"] for e in events if e["type"] == "answer_delta") == text
         answer = events[-1]
         assert answer["text"] == text

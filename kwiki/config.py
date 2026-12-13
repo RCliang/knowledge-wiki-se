@@ -102,6 +102,8 @@ class Config:
     qa_concurrency: int = 4  # questions answered at a time; the others wait in order of arrival
     qa_history_turns: int = 5  # earlier question/answer pairs sent along with a follow-up question...
     qa_history_chars: int = 20_000  # ...that together stay within this many characters, oldest dropped first
+    qa_retrieve: bool = True  # look up the question's words in the wiki first and hand the answering agent
+    # the lines found as leads; off, the agent starts from the index of the wiki as before
     # Feishu bot: answers what is sent to the app's bot in a private chat, as the page answers, over a
     # long connection the service opens itself. It connects as the app named under sync.feishu.
     feishu_bot: bool = False

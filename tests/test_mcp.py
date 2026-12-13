@@ -18,7 +18,7 @@ from mcp.client.streamable_http import streamable_http_client
 from kwiki.mcp import Questions
 from kwiki.server import MASK
 
-from test_pipeline_e2e import ScriptedLLM, _resp
+from test_pipeline_e2e import ScriptedLLM, _resp, the_question
 from test_question_answering import Held, Recorder, service
 
 READ, OPERATE = "read-token-0123456789", "operate-token-0123456789"
@@ -92,7 +92,7 @@ class Asked(ScriptedLLM):
     async def _create(self, messages, tools=None, **kwargs):
         if "只读问答的技术分析师 Agent" in messages[0]["content"]:
             self.questions.append([dict(message) for message in messages])
-            return _resp(f"answer to {messages[-1]['content']}")
+            return _resp(f"answer to {the_question(messages[-1]['content'])}")
         return await super()._create(messages, tools, **kwargs)
 
 

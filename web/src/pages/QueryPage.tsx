@@ -340,7 +340,7 @@ export function QueryPage({
                 <EmptyState
                   icon={<Icon icon={SparklesIcon} size="lg" />}
                   title="向知识库提问"
-                  description={`问答 Agent 仅使用 list_dir / read_file / grep_search 检索本地稳定快照，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。可以追问，对话会保存在本浏览器中。${fromFeishu ? '也可以在飞书里私聊机器人提问。' : ''}`}
+                  description={`提问时先按问题的用词在知识库里检索，命中的原句作为候选；问答 Agent 仅使用 list_dir / read_file / grep_search 在本地稳定快照里阅读核实，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。可以追问，对话会保存在本浏览器中。${fromFeishu ? '也可以在飞书里私聊机器人提问。' : ''}`}
                 />
                 <HStack gap={2} wrap="wrap" hAlign="center">
                   {STARTER_PROMPTS.map((sp) => (

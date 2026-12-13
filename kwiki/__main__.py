@@ -9,7 +9,7 @@ import logging
 import sys
 from pathlib import Path
 
-from . import lint, preprocess, prompts, query
+from . import lint, preprocess, prompts, query, search
 from .config import load_config
 from .pipeline import Pipeline, PipelineAborted, default_client_factory
 from .vision import Vision
@@ -75,13 +75,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if report.get("lint_blocking") else 0
 
     if args.cmd == "query":
-        res = asyncio.run(query.ask(args.question, cfg))
+        leads = search.Retrieval().for_dir(cfg.wiki_dir, args.question) if cfg.qa_retrieve and cfg.wiki_dir.is_dir() \
+            else None
+        res = asyncio.run(query.ask(args.question, cfg, leads=leads))
         if args.json:
             print(json.dumps({
                 "status": res.status,
                 "answer": res.text,
                 "steps": res.steps,
                 "error": res.error,
+                "leads": None if leads is None else [
+                    {"path": hit.path, "line": hit.number, "score": round(hit.score, 2)} for hit in leads],
                 "usage": res.usage.__dict__,
             }, ensure_ascii=False, indent=2))
         else:

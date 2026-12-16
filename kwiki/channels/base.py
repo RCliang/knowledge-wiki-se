@@ -61,13 +61,15 @@ class IncomingQuestion:
 class DeliveryHandle:
     """Where an answer goes, as the platform holds it: the handle the adapter's own send returned.
     Bound to one installation, one chat, one message and the connection generation that made it, so
-    a delivery is never retried onto a new connection's message by mistake."""
+    a delivery is never retried onto a new connection's message by mistake. `question` is what the
+    card being rewritten is titled with."""
     channel: str
     tenant_id: str
     installation_id: str
     chat_id: str
     message_id: str
     generation: int
+    question: str = ""
 
     @property
     def scope(self) -> tuple[str, str, str]:

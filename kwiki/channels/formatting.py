@@ -114,7 +114,7 @@ class FormattedAnswer:
     verification_status: str = ""
 
 
-def _conflict_lines(conflicts: list) -> list:
+def conflict_lines(conflicts: list) -> list:
     """A conflict a reader can take in in a line: what it is about, where, and the sides it is
     between. Both sides are named — a conflict is not resolved by leaving one out."""
     lines = []
@@ -125,7 +125,7 @@ def _conflict_lines(conflicts: list) -> list:
     return lines
 
 
-def _decision_lines(decisions: list) -> list:
+def decision_lines(decisions: list) -> list:
     """A settled decision in a line: what it settled, and what was concluded."""
     lines = []
     for carried in decisions:
@@ -164,8 +164,8 @@ def format_answer(question: str, event: dict, public_url: str = "", room: int = 
         sources=sources,
         pages=pages,
         pages_note="查看当前版本" if pages and base else "",
-        conflicts=_conflict_lines(event.get("conflicts") or []),
-        decisions=_decision_lines(event.get("decisions") or []),
+        conflicts=conflict_lines(event.get("conflicts") or []),
+        decisions=decision_lines(event.get("decisions") or []),
         seconds=usage.get("seconds"),
         steps=steps,
         knowledge_revision=event.get("knowledge_revision") or "",

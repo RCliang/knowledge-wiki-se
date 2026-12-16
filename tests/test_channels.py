@@ -669,3 +669,168 @@ async def test_an_adapters_question_is_answered_on_the_services_loop():
     assert [q for q, _ in scripted.asked] == ["读超时是多少？"]
     assert [step[:2] for step in adapter.kept if step[0] in ("send", "answer")] == [
         ("send", "om_e_1"), ("answer", "om_e_1")]
+
+
+# --- the feishu channel -----------------------------------------------------------------------------
+
+from types import SimpleNamespace
+
+import kwiki.bot as bots
+from kwiki.channels import adapter_for
+from kwiki.channels.feishu import BUSY, FeishuAdapter, incoming_of
+
+
+def lark_event(text="读超时是多少？", chat="oc_1", asker="ou_alice", message="om_1", event_id="e_1",
+               tenant="2ca1", app="cli_x"):
+    """A message-receive event as the SDK hands it to the handler."""
+    said = SimpleNamespace(event=SimpleNamespace(
+        message=SimpleNamespace(chat_id=chat, chat_type="p2p", message_type="text", message_id=message,
+                                content=json.dumps({"text": text})),
+        sender=SimpleNamespace(sender_type="user", sender_id=SimpleNamespace(open_id=asker))))
+    if event_id or tenant or app:
+        said.header = SimpleNamespace(event_id=event_id, tenant_key=tenant, app_id=app)
+    return said
+
+
+def test_an_event_becomes_a_question_with_its_own_isolation_keys():
+    question = incoming_of(lark_event(), {"app_id": "cli_x"})
+    assert (question.channel, question.tenant_id, question.installation_id) == ("feishu", "2ca1", "cli_x")
+    assert (question.chat_id, question.chat_type, question.user_id) == ("oc_1", "dm", "ou_alice")
+    assert (question.event_id, question.message_id, question.question) == ("e_1", "om_1", "读超时是多少？")
+    # the older interface: no event id of its own, deduplicated by the message it carried
+    older = incoming_of(lark_event(event_id="", tenant="", app=""), {"app_id": "cli_y"})
+    assert older.event_id == "om_1"  # the message stands in for the event
+    assert (older.tenant_id, older.installation_id) == ("feishu", "cli_y")  # stable stand-ins, never empty
+    assert incoming_of(lark_event(text="  "), {}) is None  # nothing in it to answer
+
+
+class Plugged:
+    """The Feishu connection stood in for: the cards sent and rewritten, keyed as Feishu keys them,
+    and the events it hands over. Built in the shape the bot's own connection has, so the channel
+    reaches it the same way the bot does."""
+
+    made = []
+
+    def __init__(self, app_id, app_secret):
+        self.app_id, self.app_secret = app_id, app_secret
+        self.sent, self.rewrites, self.stopped = [], [], False
+        self.receive = None
+        self.standing = {"state": "connected", "detail": ""}
+        Plugged.made.append(self)
+
+    def start(self, receive):
+        self.receive = receive
+
+    def stop(self):
+        self.stopped = True
+
+    def state(self):
+        return dict(self.standing)
+
+    async def send(self, cards, to, key=""):
+        self.sent.append((cards, to, key))
+        return f"om_{len(self.sent)}"
+
+    async def rewrite(self, message, cards):
+        self.rewrites.append((message, cards))
+
+    def delivers(self, event):
+        self.receive(event)
+
+
+@pytest.fixture
+def plugged(monkeypatch):
+    monkeypatch.setattr(bots, "LongConnection", Plugged)
+    Plugged.made.clear()
+    yield
+    Plugged.made.clear()
+
+
+ANSWERED = {
+    "type": "answer", "status": "ok",
+    "text": "公司口径 2.24 亿美元 [source: doc-a]，详见 [[entities/acme]]。",
+    "sources": [{"doc_slug": "doc-a", "title": "公司口径文档", "url": "https://docs.example.com/a"}],
+    "pages": ["entities/acme.md"],
+    "conflicts": [{"topic": "营收口径", "paths": ["entities/acme.md"], "sources": [
+        {"doc_slug": "doc-a", "title": "公司口径文档"}, {"doc_slug": "doc-b", "title": "分析师纪要"}],
+        "status": "open"}],
+    "decisions": [{"topic": "营收口径", "paths": ["entities/acme.md"], "status": "resolved",
+                   "decision": {"conclusion": "采用公司口径", "reason": "评审记录"}}],
+    "usage": {"seconds": 4.0},
+}
+
+
+@pytest.mark.asyncio
+async def test_the_feishu_channel_answers_through_the_hub_as_the_bot_always_has(plugged):
+    """A question arriving on the connection is answered with one card, rewritten as the answer
+    goes on — and the card now says too what conflicts and what settled decisions the answer
+    stands among, and that its page links open the wiki as it now stands."""
+    scripted = Scripted()
+    scripted.script("读超时是多少？", [ANSWERED])
+    hub = ConversationHub(scripted)
+    manager = ChannelManager(hub, {"feishu": FeishuAdapter()})
+    manager.apply("feishu", {"enabled": True, "app_id": "cli_x", "app_secret": "s",
+                             "public_url": "https://kb.example.com"})
+    connection, = Plugged.made
+    connection.delivers(lark_event())
+
+    async def settle():
+        while not connection.rewrites:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(settle(), 5)
+    (cards, to, key), = connection.sent
+    assert (to, key) == ("ou_alice", "om_1")  # to the asker, keyed by the message it answers
+    assert cards["header"]["template"] == "blue"  # looking
+    message, answer_card = connection.rewrites[-1]
+    assert answer_card["header"]["template"] == "green" and answer_card["header"]["title"]["content"] == "读超时是多少？"
+    said = [part["content"] for part in answer_card["body"]["elements"] if part.get("tag") == "markdown"]
+    assert "**出处**" in said[1] and "[1] [公司口径文档](https://docs.example.com/a)" in said[1]
+    assert "**提到的页面**（查看当前版本）" in said[2] and "acme" in said[2]
+    assert any("未决冲突" in part and "公司口径文档 与 分析师纪要" in part for part in said)
+    assert any("已裁决" in part and "采用公司口径" in part for part in said)
+
+
+@pytest.mark.asyncio
+async def test_a_busy_question_gets_one_card_and_no_answer(plugged):
+    scripted = Scripted()
+    hub = ConversationHub(scripted, queue_limit=0)
+    manager = ChannelManager(hub, {"feishu": FeishuAdapter()})
+    manager.apply("feishu", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
+    connection, = Plugged.made
+    connection.delivers(lark_event())
+    await asyncio.sleep(0.1)
+    (cards, to, key), = connection.sent
+    assert cards["body"]["elements"][0]["content"] == BUSY
+    assert scripted.asked == [] and connection.rewrites == []
+
+
+def test_the_feishu_channel_says_how_the_connection_is(plugged):
+    adapter = FeishuAdapter()
+    off = adapter.status()
+    assert (off.enabled, off.state) == (False, "disabled")
+    adapter.start({"enabled": True, "app_id": "cli_x", "app_secret": "s"}, lambda q: None, 1)
+    assert adapter.status().state == "connected"
+    connection, = Plugged.made
+    connection.standing = {"state": "refused", "detail": "app disabled"}
+    standing = adapter.status()
+    assert (standing.state, standing.detail) == ("error", "app disabled")
+    adapter.stop()
+    assert connection.stopped
+
+
+@pytest.mark.asyncio
+async def test_the_feishu_connection_is_stopped_and_started_as_the_configuration_says(plugged):
+    scripted = Scripted()
+    hub = ConversationHub(scripted)
+    manager = ChannelManager(hub, {"feishu": FeishuAdapter()})
+    manager.apply("feishu", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
+    first, = Plugged.made
+    manager.apply("feishu", {"enabled": False})
+    assert first.stopped and Plugged.made == [first]
+    manager.apply("feishu", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
+    assert len(Plugged.made) == 2  # a new connection, as the old one was put away
+
+
+def test_the_adapter_the_registry_names_is_the_feishu_one():
+    assert adapter_for("feishu") is FeishuAdapter

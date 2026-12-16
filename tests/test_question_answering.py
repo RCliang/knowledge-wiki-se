@@ -591,21 +591,26 @@ DEMO = Path(__file__).resolve().parents[1] / "examples/demo_workspace"
 THE_PAGE = "entities/order-service.md"
 
 
+def demo_library(tmp_path, model):
+    """A service on a copy of the packaged demo library, with its two documented conflicts, and the
+    configuration that goes with it."""
+    for name in ("wiki", "data_room"):
+        shutil.copytree(DEMO / name, tmp_path / "kb" / name)
+    settings = tmp_path / "cfg.yaml"
+    settings.write_text(yaml.safe_dump({"workspace": str(tmp_path / "kb")}), encoding="utf-8", newline="\n")
+    return create_app(settings, client_factory=lambda _: model), Config(workspace=tmp_path / "kb")
+
+
 @pytest.mark.asyncio
 async def test_an_answer_keeps_the_view_it_was_pinned_to_and_names_its_conflicts(tmp_path, monkeypatch):
     """The answer event says which knowledge, which run's corpus, which decisions and what still
     waits to be checked. A decision made while the answer goes on does not slip into it: the next
     answer is the one said from the new view."""
-    for name in ("wiki", "data_room"):
-        shutil.copytree(DEMO / name, tmp_path / "kb" / name)
-    settings = tmp_path / "cfg.yaml"
-    settings.write_text(yaml.safe_dump({"workspace": str(tmp_path / "kb")}), encoding="utf-8", newline="\n")
     monkeypatch.setenv("KW_AUDIT_TOKENS", '{"reviewer":"example-token"}')
     model = Linked(f"见 [[entities/order-service]]")
-    app = create_app(settings, client_factory=lambda _: model)
+    app, cfg = demo_library(tmp_path, model)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
-        cfg = Config(workspace=tmp_path / "kb")
         before = audit.pin_view(cfg, tmp_path / "pinned")
         assert before.verification_status == "pending" and len(before.conflicts) == 2
 
@@ -647,3 +652,48 @@ async def test_an_answer_keeps_the_view_it_was_pinned_to_and_names_its_conflicts
         assert all(d["decision"]["conclusion"] == "采用30分钟" for d in after["decisions"])
         assert after["conflicts"] == []  # nothing of it is left unsettled on that page
         assert after["pages"] == [THE_PAGE]
+
+
+@pytest.mark.asyncio
+async def test_a_page_published_underneath_does_not_reach_the_answer_already_going(tmp_path):
+    """What is published while an answer goes on arrives too late for it: the answer is said from
+    the knowledge it was pinned to, and the next question from the knowledge as it now stands. The
+    rewrite moves the revision at once — and, no Git history holding the evidence's lifetime, it
+    lets the issues be seen afresh, so an earlier decision no longer applies either."""
+    model = Linked("见 [[entities/order-service]]")
+    app, cfg = demo_library(tmp_path, model)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        before = audit.pin_view(cfg, tmp_path / "pinned")
+        slow = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        try:
+            await asyncio.wait_for(model.entered.wait(), 30)
+            page = cfg.wiki_dir / "entities/payment-service.md"  # a page the answer is not said from
+            page.write_text(page.read_text(encoding="utf-8") + "\n", encoding="utf-8", newline="\n")
+        finally:
+            model.release.set()
+
+        answer = frames((await slow).text)[-1]
+        assert answer["knowledge_revision"] == before.knowledge_revision  # the publish came too late
+        now = audit.pin_view(cfg, tmp_path / "pinned2")
+        assert now.knowledge_revision != before.knowledge_revision
+        after = frames((await api.post("/api/query", json={"question": "after"})).text)[-1]
+        assert after["knowledge_revision"] == now.knowledge_revision  # the next one is said from it
+        assert after["pages"] == [THE_PAGE]
+
+
+@pytest.mark.asyncio
+async def test_a_question_given_up_mid_answer_frees_its_place(tmp_path):
+    """A reader who walks away while the model is writing costs nothing: the answering is cancelled
+    and the place it held is the next question's at once."""
+    model = Held()
+    async with session(tmp_path, model, qa_concurrency=1) as api:
+        slow = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        await asyncio.wait_for(model.entered.wait(), 30)
+        slow.cancel()  # the page is closed while the answer is being written
+        with pytest.raises(asyncio.CancelledError):
+            await slow
+        model.release.set()  # the model's own wait ends, if it was left running
+        after = await asyncio.wait_for(api.post("/api/query", json={"question": "after"}), 30)
+        assert "event: queued" not in after.text and frames(after.text)[-1]["text"] == "answer to after"
+        assert model.started == ["slow one", "after"]

@@ -24,6 +24,9 @@ from pydantic import BaseModel, Field, ValidationError
 from . import audit, browse, lint, preprocess, preview, prompts, worktree
 from .answer_service import AnswerService, Gate
 from .bot import FeishuBot
+from .channels import ChannelManager, ConversationHub, adapter_for
+from .channels import settings as channel_settings
+from .channels.base import AdapterStatus
 from .builds import Builds, recency
 from .config import load_config
 from .incremental import doc_changes
@@ -204,12 +207,15 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     scheduler = Scheduler(settings, scheduled)
 
     def bot_settings():
-        """What the Feishu bot is to do under the configuration as it is."""
+        """What the Feishu bot is to do under the configuration as it is. It stands down when the
+        channel serves Feishu — one app, one connection, never two."""
         cfg = config()
+        stands_down = feishu_is_served_by_the_channel()
         app_id, secret = credential(settings().feishu.app_id), credential(settings().feishu.app_secret)
-        return {"enabled": cfg.feishu_bot and bool(app_id and secret), "app_id": app_id, "app_secret": secret,
+        return {"enabled": cfg.feishu_bot and bool(app_id and secret) and not stands_down,
+                "app_id": app_id, "app_secret": secret,
                 "public_url": cfg.public_url, "turns": cfg.qa_history_turns, "chars": cfg.qa_history_chars,
-                "detail": "" if not cfg.feishu_bot else
+                "detail": "" if (not cfg.feishu_bot or stands_down) else
                 "feishu_bot is on, but the Feishu app is not named: set sync.feishu.app_id and app_secret"}
 
     @contextlib.asynccontextmanager
@@ -220,13 +226,15 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             recover(cfg.docs_dir.parent)
             settings()
             bot.configure(**bot_settings())
+            apply_channels()
             await asyncio.to_thread(builds.prune, cfg)
             task = asyncio.create_task(scheduler.run())
             try:
                 async with mcp.open():
                     yield
             finally:
-                bot.stop()  # no question comes in while the rest is put away
+                channels.stop()  # no question comes in while the rest is put away
+                bot.stop()
                 await mcp.questions.close()
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -432,6 +440,29 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     bot = FeishuBot(answer)
     api.state.bot = bot
 
+    # The chat channels: every adapter plugged into one hub, which hands its questions to the same
+    # answer service the page and the MCP tools use. Feishu is the channel's to serve when a switch
+    # of its own is named — the environment's, or a channels.feishu section, however small; until
+    # then the old `feishu_bot` switch feeds the compatibility bot, as it always has.
+    hub = ConversationHub(answer, authorize=lambda question: question.chat_type == "dm",
+                          limits=lambda: (config().qa_history_turns, config().qa_history_chars))
+    channels = ChannelManager(hub, {name: adapter_for(name)() for name in ("feishu",)})
+    api.state.hub, api.state.channels = hub, channels
+
+    def feishu_is_served_by_the_channel() -> bool:
+        cfg = config()
+        return (os.environ.get("KW_FEISHU_BOT") is not None
+                or bool((cfg.channels or {}).get("feishu")))
+
+    def channel_settings_of(name: str) -> dict:
+        if name == "feishu" and not feishu_is_served_by_the_channel():
+            return {"enabled": False}  # the compatibility bot holds Feishu while no switch names the channel
+        return channel_settings.of(name, config())
+
+    def apply_channels() -> None:
+        for name in channels.channels():
+            channels.apply(name, channel_settings_of(name))
+
     @api.post("/api/query")
     async def ask(body: Question, request: Request):
         if not config().wiki_dir.is_dir():
@@ -447,8 +478,73 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     @api.get("/api/bot")
     def bot_state():
-        """How the Feishu bot is, for the page to show."""
+        """How the Feishu bot is, for the page to show. When the channel serves Feishu, this is the
+        channel's own standing, in the fields the page has always read."""
+        if feishu_is_served_by_the_channel():
+            standing = channels.status_of("feishu")
+            state = {"disabled": "off", "connecting": "connecting", "connected": "connected",
+                     "error": "refused", "missing_dependency": "off"}[standing.state]
+            return {"enabled": standing.enabled, "state": state, "detail": standing.detail,
+                    "answering": hub.in_flight("feishu")}
         return bot.state()
+
+    @api.get("/api/integrations/summary")
+    def integrations_summary():
+        """Which entrances there are, and whether they stand: for anyone who may ask a question —
+        the page says which chats a question can come by, nothing more."""
+        return [{"name": standing.name, "state": standing.state} for standing in channels.status()]
+
+    @api.get("/api/integrations")
+    def integrations(actor=Depends(maintainer)):
+        """How every channel stands and what it runs on, for whoever keeps the service: the
+        settings as they take effect — secrets masked — and what the channel did, as numbers."""
+        effective = {name: channel_settings_of(name) for name in channels.channels()}
+        shown = []
+        for standing in channels.status():
+            name = standing.name
+            wanted = effective[name]
+            shown.append({"name": name, "enabled": standing.enabled, "installed": standing.installed,
+                          "state": standing.state, "detail": standing.detail,
+                          "sdk": standing.installed,
+                          "settings": _shown_settings(name, wanted),
+                          "metrics": hub.tally(name).report() | {"answering": hub.in_flight(name)}})
+        return {"channels": shown, "mcp": _mcp_standing()}
+
+    def _shown_settings(name: str, wanted: dict) -> dict:
+        """A channel's settings as a maintainer may read them: no secret, ever — a mask in its
+        place, and what the channel is to do in plain fields."""
+        masked = {key: value for key, value in wanted.items()
+                  if key not in ("app_secret", "bot_token", "app_token")}
+        for key in ("app_secret", "bot_token", "app_token"):
+            if wanted.get(key):
+                masked[key] = MASK
+        return masked
+
+    def _mcp_standing() -> dict:
+        """How the MCP tools stand: which of their tokens is named, and where the tools are."""
+        cfg = config()
+        return {"read": bool(cfg.mcp_token), "operate": bool(cfg.mcp_operate_token),
+                "public_url": cfg.public_url, "endpoint": "/mcp"}
+
+    @api.post("/api/integrations/channels/{name}/test")
+    async def test_channel(name: str, actor=Depends(maintainer)):
+        """Checks the channel's configuration against its platform, as the configuration stands:
+        nothing is started, nothing is sent, nothing is changed."""
+        if name not in channels.channels():
+            raise HTTPException(404, f"no channel named {name}")
+        wanted = channel_settings_of(name)
+        return vars(await asyncio.to_thread(channels.test, name, wanted))
+
+    @api.post("/api/integrations/channels/{name}/reconnect")
+    def reconnect_channel(name: str, actor=Depends(maintainer)):
+        """Asks for the channel to be connected again as it is configured. Asked for twice before
+        it is done, the two are one; a channel that is not running has nothing to reconnect."""
+        if name not in channels.channels():
+            raise HTTPException(404, f"no channel named {name}")
+        outcome = channels.reconnect(name)
+        if outcome == "disabled":
+            raise HTTPException(409, "该渠道未启用，无从重连")
+        return {"reconnected": outcome}
 
     @api.get("/api/docs")
     def docs():
@@ -760,6 +856,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             write_text(path, content)
         scheduler.reconfigure()
         bot.configure(**bot_settings())
+        apply_channels()
         admin_log(cfg, actor, "save", "config", "saved")
         return {"text": masked(content)}
 

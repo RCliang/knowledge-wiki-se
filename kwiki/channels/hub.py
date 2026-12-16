@@ -15,6 +15,7 @@ import contextlib
 import logging
 import time
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .base import Adapter, DeliveryError, IncomingQuestion, PendingMessage
@@ -25,6 +26,41 @@ log = logging.getLogger(__name__)
 KEPT_EVENTS = 500  # events remembered as dealt with, per installation, since a platform resends
 IDLE = 12 * 3600  # seconds without a question before a conversation's earlier turns are let go of
 BUSY = "现在的问题太多了，请稍后再问一次。"
+
+
+@dataclass
+class Tally:
+    """What one channel did, as numbers: how many questions were allowed and answered, how long the
+    answers took, what failed to be delivered. In memory — a restart begins the count again, and
+    says when it began. Nothing of a question, an answer, a credential or a source is kept."""
+
+    started_at: float = 0.0          # when this count began, as a wall-clock stamp
+    taken: int = 0                   # questions allowed in and answered or failed — not duplicates
+    answered: int = 0                # the ones that got an answer
+    failed: int = 0                  # the ones that did not
+    refused: int = 0                 # arrived and were not ours to answer
+    busy: int = 0                    # arrived to a full waiting room and were not taken
+    delivery_failures: int = 0       # answers that could not be delivered
+    last_received: float | None = None
+    last_delivered: float | None = None
+    seconds: list = field(default_factory=list)  # how long the answers took, as plain numbers
+    recent_error: str = ""
+
+    def report(self) -> dict:
+        """The numbers as the integrations page shows them: rates and spans, not raw moments."""
+        seconds = sorted(self.seconds)
+        done = self.answered + self.failed
+
+        def span(part: float) -> float | None:
+            return seconds[min(len(seconds) - 1, int(part * len(seconds)))] if seconds else None
+
+        return {"started_at": self.started_at, "taken": self.taken, "answered": self.answered,
+                "failed": self.failed, "refused": self.refused, "busy": self.busy,
+                "delivery_failures": self.delivery_failures,
+                "success_rate": round(self.answered / done, 4) if done else None,
+                "seconds_median": span(0.5), "seconds_p95": span(0.95),
+                "last_received_at": self.last_received, "last_delivered_at": self.last_delivered,
+                "recent_error": self.recent_error}
 
 
 class Unanswered(Exception):
@@ -95,20 +131,31 @@ class ConversationHub:
                  queue_limit: int = 16, per_conversation_limit: int = 3,
                  kept_events: int = KEPT_EVENTS, retries: int = 3, backoff: float = 1.0,
                  queued_interval: float = 1.0, idle: float = IDLE,
-                 clock=time.monotonic, sleep=asyncio.sleep):
+                 clock=time.monotonic, sleep=asyncio.sleep, when=time.time):
         self._answer = answer  # (question, history) -> the events of its answering, as the page sees them
         self._authorize = authorize or (lambda question: question.chat_type == "dm")
         self._limits = limits or (lambda: (5, 20_000))
         self.conversations = Conversations(idle, clock)
         self.queue_limit, self.per_conversation_limit = queue_limit, per_conversation_limit
         self.kept_events, self._retries, self._backoff = kept_events, retries, backoff
-        self._queued_interval, self._clock, self._sleep = queued_interval, clock, sleep
+        self._queued_interval, self._clock, self._sleep, self._when = queued_interval, clock, sleep, when
         self._dealt: dict[tuple, OrderedDict] = {}        # an installation's dealt-with events
         self._inflight: dict[tuple, set] = {}             # its events being answered right now
         self._chains: dict[tuple, asyncio.Future] = {}    # a conversation's turn, one after another
         self._waiting: set[asyncio.Task] = set()          # taken, not yet answering
         self._backlog: dict[tuple, int] = {}              # taken per conversation, not yet finished
         self._tasks: dict[tuple, set] = {}                # the answering tasks of one installation
+        self.metrics: dict[str, Tally] = {}               # what each channel did, as numbers
+
+    def tally(self, channel: str) -> Tally:
+        """The numbers of one channel, begun when it is first asked about."""
+        if channel not in self.metrics:
+            self.metrics[channel] = Tally(started_at=self._when())
+        return self.metrics[channel]
+
+    def in_flight(self, channel: str) -> int:
+        """How many of one channel's questions are being answered right now."""
+        return sum(1 for scope, tasks in self._tasks.items() if scope[0] == channel for task in tasks)
 
     async def take(self, adapter: Adapter, question: IncomingQuestion) -> None:
         """One event an adapter has handed over: taken in, and answered with one card. Returns when
@@ -116,7 +163,10 @@ class ConversationHub:
         scope, key = question.scope, question.event_id
         if key in self._dealt.get(scope, ()) or key in self._inflight.get(scope, ()):
             return  # already being answered, or already ended: a platform's resend costs nothing
+        tally = self.tally(question.channel)
+        tally.last_received = self._when()
         if not self._authorize(question):
+            tally.refused += 1
             log.info("a question from %s on %s was not for this service to answer",
                      question.user_id, question.channel)
             return  # nothing is said, and nothing is answered
@@ -127,8 +177,10 @@ class ConversationHub:
         try:
             if (len(self._waiting) >= self.queue_limit
                     or self._backlog.get(question.conversation, 0) >= self.per_conversation_limit):
+                tally.busy += 1
                 await self._say_busy(adapter, question)
                 return
+            tally.taken += 1
             self._waiting.add(task)
             try:
                 await self._in_turn(adapter, question)
@@ -185,22 +237,32 @@ class ConversationHub:
             if not mine.done():
                 mine.set_result(None)
 
+    def _told(self, question: IncomingQuestion, reason: str) -> None:
+        """A question that ended without an answer, and why, as the integrations page shows it."""
+        tally = self.tally(question.channel)
+        tally.failed += 1
+        tally.recent_error = reason
+
     async def _deal(self, adapter: Adapter, question: IncomingQuestion) -> None:
         handle = await self._send(adapter, question)
         if handle is None:  # no card was placed: the model is not started, and the failure is recorded
+            self._told(question, "卡片未能发出，问题未被回答")
             return
         try:
             await self._fill(adapter, question, handle)
         except Unanswered as exc:
+            self._told(question, str(exc))
             await self._finish(adapter, question, handle,
                                lambda: adapter.update_error(handle, str(exc)))
         except LookupError:
+            self._told(question, "知识库还没有构建")
             await self._finish(adapter, question, handle,
                                lambda: adapter.update_error(handle, "知识库还没有构建，现在回答不了。"))
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("the hub could not answer a question from %s", question.channel)
+            self._told(question, "没有答上来")
             await self._finish(adapter, question, handle,
                                lambda: adapter.update_error(handle, "没有答上来：可以稍后再问一次。"))
 
@@ -224,6 +286,7 @@ class ConversationHub:
 
     async def _fill(self, adapter: Adapter, question: IncomingQuestion, handle) -> None:
         """Answers the question and keeps its card up to date with how it goes."""
+        began = self._when()
         history = self.conversations.history(question.conversation, *self._limits())
         answer, steps, last_ahead, last_at = None, 0, None, None
         async for event in self._answer(question.question, history):
@@ -244,6 +307,9 @@ class ConversationHub:
                 answer = event
         if answer is None:
             raise Unanswered("这次没有得到回答")
+        tally = self.tally(question.channel)
+        tally.answered += 1
+        tally.seconds.append(self._when() - began)
         # The answer is written into the conversation once, before any delivery retry can re-run it.
         self.conversations.remember(question.conversation, question.scope, question.question,
                                     answer.get("text") or "", self._limits()[0])
@@ -259,10 +325,14 @@ class ConversationHub:
         for attempt in range(self._retries + 1):
             try:
                 await deliver()
+                self.tally(question.channel).last_delivered = self._when()
                 return
             except DeliveryError as exc:
                 still_ours = self._authorize(question)  # a retry goes only to a question still ours
                 if exc.permanent or attempt >= self._retries or not still_ours:
+                    tally = self.tally(question.channel)
+                    tally.delivery_failures += 1
+                    tally.recent_error = exc.reason
                     log.error("an answer on %s could not be delivered: %s", question.channel, exc.reason)
                     if still_ours:  # a failure the reader may still be told of
                         await self._at_best(lambda: adapter.update_error(handle, "回答有了，但没能发出来。"))

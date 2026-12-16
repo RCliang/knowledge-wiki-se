@@ -9,12 +9,13 @@ import shutil
 import secrets
 import tempfile
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 import httpx
 import yaml
-from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
@@ -90,6 +91,44 @@ def audit_actor(request):
         if request.url.hostname in ("127.0.0.1", "localhost", "::1") and not request.headers.get("x-forwarded-for"):
             return "本机维护者"
     raise HTTPException(403, "需要维护者令牌，远程部署请配置 KW_AUDIT_TOKENS")
+
+
+def maintainer(request: Request):
+    """Who may manage the service: the one holding the deployment's `KW_ADMIN_TOKEN`, or the one
+    at the machine itself when no token is named. The token comes from the deployment environment
+    alone — the configuration page neither names it nor changes it. A reviewer's token is an
+    identity for decisions, but decisions are all it opens: it names no maintainer here.
+    Unauthenticated asks are refused outright; an identity without the right is told so."""
+    supplied = request.headers.get("authorization", "")
+    admin = os.environ.get("KW_ADMIN_TOKEN")
+    if admin and hmac.compare_digest(supplied.encode(), f"Bearer {admin}".encode()):
+        return "维护者"
+    if not admin and request.client and request.client.host in ("127.0.0.1", "::1"):
+        if request.url.hostname in ("127.0.0.1", "localhost", "::1") and not request.headers.get("x-forwarded-for"):
+            return "本机维护者"  # the machine itself, reached as itself, through no proxy
+    tokens = os.environ.get("KW_AUDIT_TOKENS")
+    if tokens and supplied.startswith("Bearer "):
+        try:
+            credentials = json.loads(tokens)
+        except ValueError:
+            credentials = None
+        if isinstance(credentials, dict) and any(
+                isinstance(token, str) and token and
+                hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode())
+                for token in credentials.values()):
+            raise HTTPException(403, "该令牌用于裁决，不用于管理")
+    raise HTTPException(401, "需要维护者令牌：在部署环境设置 KW_ADMIN_TOKEN，或在本机访问")
+
+
+def admin_log(cfg, actor, action, target, outcome):
+    """What a maintainer did, for whoever runs the service: who, when, to what, and how it went.
+    Names and outcomes alone — never a credential, never what was written."""
+    folder = cfg.workspace / "audit"
+    folder.mkdir(parents=True, exist_ok=True)
+    entry = {"at": datetime.now(timezone.utc).isoformat(), "actor": actor, "action": action,
+             "target": target, "result": outcome}
+    with (folder / "admin.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 class Prompt(BaseModel):
@@ -664,7 +703,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 "overridden": (directory / (name+".md")).exists()}
 
     @api.put("/api/prompts/{name}")
-    async def save_prompt(name: str, body: Prompt):
+    async def save_prompt(name: str, body: Prompt, actor=Depends(maintainer)):
         if name not in prompt_names():
             raise HTTPException(404)
         if builds.writer.locked():
@@ -673,14 +712,18 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if directory.resolve() == prompts.PROMPTS_DIR.resolve():
             raise HTTPException(409, "configure a separate prompts_dir for overrides")
         write_text(directory / (name+".md"), body.content)
+        admin_log(config(), actor, "save", f"prompt:{name}", "saved")
         return get_prompt(name)
 
     @api.get("/api/config")
-    def get_config():
+    def get_config(actor=Depends(maintainer)):
         return {"text": masked(raw_text())}
 
     @api.put("/api/config")
-    async def save_config(body: ConfigFile):
+    async def save_config(body: ConfigFile, request: Request, actor=Depends(maintainer)):
+        cfg = config()
+        if demo(cfg):
+            raise HTTPException(403, "演示工作区不可修改配置：请在部署侧复制一份自己的工作区")
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
         previous = raw_text()
@@ -717,6 +760,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             write_text(path, content)
         scheduler.reconfigure()
         bot.configure(**bot_settings())
+        admin_log(cfg, actor, "save", "config", "saved")
         return {"text": masked(content)}
 
     def mcp_tokens():

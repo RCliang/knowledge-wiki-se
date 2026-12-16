@@ -98,7 +98,7 @@ async def test_service_publication_resume_qa_and_rollback(tmp_path):
     app = create_app(settings, client_factory=lambda _: model)
 
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
         async def run(path, **data):
             res = await api.post(path, json=data)
             assert res.status_code == 202, res.text

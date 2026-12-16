@@ -151,7 +151,7 @@ async def serving(tmp_path, model, built=True, **options):
     """A running service, with a wiki built from one uploaded document unless `built` says not to."""
     app = service(tmp_path, model, **options)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
         if built:
             assert (await api.post("/api/docs/upload", files={"file": ("doc-a.md", b"design")})).is_success
             run_id = (await api.post("/api/runs/build", json={"mode": "full"})).json()["run_id"]

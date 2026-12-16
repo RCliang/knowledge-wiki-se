@@ -2,10 +2,13 @@
 are shown masked and kept while the mask is left alone, and the version a save replaces is kept as
 one backup."""
 import contextlib
+import json
 import re
+from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 from kwiki.config import load_config
 from kwiki.server import MASK, create_app, masked, with_secrets
@@ -47,7 +50,7 @@ def written(tmp_path, text=FILE, newline="\n"):
 @contextlib.asynccontextmanager
 async def running(app):
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
         yield api
 
 
@@ -197,3 +200,56 @@ async def test_the_line_endings_of_the_file_are_kept(tmp_path):
         assert (await api.put("/api/config", json={"text": shown.replace("batch_tokens: 60", "batch_tokens: 90")})).is_success
     text = settings.read_bytes().decode("utf-8")
     assert "batch_tokens: 90" in text and "\n" not in text.replace("\r\n", "")
+
+
+@pytest.mark.asyncio
+async def test_management_stays_at_the_machine_until_a_token_is_named(tmp_path):
+    """Without an admin token the configuration is managed from the machine itself alone; a request
+    from away is asked to authenticate, and answers nothing until it does."""
+    app, settings = written(tmp_path)
+    async with running(app) as api:
+        assert (await api.get("/api/config")).status_code == 200  # the machine itself, reached as itself
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://remote") as away:
+            assert (await away.get("/api/config")).status_code == 401
+            assert (await away.put("/api/config", json={"text": "workspace: elsewhere"})).status_code == 401
+    assert settings.read_text(encoding="utf-8").startswith("# 服务的配置")  # nothing was written
+
+
+@pytest.mark.asyncio
+async def test_a_named_admin_token_opens_management_and_a_reviewers_does_not(tmp_path, monkeypatch):
+    """A token named in the deployment opens management from anywhere — and from the machine itself
+    too, which is no longer enough on its own. A reviewer's token is an identity for decisions
+    alone: it is told it may not manage. What the maintainer does is kept in the admin log, with no
+    secret in it."""
+    app, settings = written(tmp_path)
+    monkeypatch.setenv("KW_ADMIN_TOKEN", "admin-token-0123456789")
+    monkeypatch.setenv("KW_AUDIT_TOKENS", '{"reviewer": "reviewer-token-0123456789"}')
+    async with running(app) as api:
+        assert (await api.get("/api/config")).status_code == 401  # the token is named: the machine is not enough
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://remote") as away:
+            away.headers["Authorization"] = "Bearer reviewer-token-0123456789"
+            assert (await away.get("/api/config")).status_code == 403  # a valid identity, without the right
+            away.headers["Authorization"] = "Bearer admin-token-0123456789"
+            shown = (await away.get("/api/config")).json()["text"]
+            edited = shown.replace("batch_tokens: 60", "batch_tokens: 90")
+            assert (await away.put("/api/config", json={"text": edited})).is_success
+        assert load_config(settings).batch_tokens == 90
+        log = (tmp_path / "ws" / "audit" / "admin.jsonl").read_text(encoding="utf-8")
+        entry = json.loads(log.splitlines()[-1])
+        assert (entry["actor"], entry["action"], entry["target"], entry["result"]) == ("维护者", "save", "config", "saved")
+        assert entry["at"] and "admin-token-0123456789" not in log  # who and when, never the token itself
+
+
+@pytest.mark.asyncio
+async def test_the_packaged_demo_cannot_be_reconfigured(tmp_path):
+    """The packaged example serves as an example: its configuration is not to be changed through the
+    page, by a maintainer any more than by anyone else."""
+    demo = Path(__file__).resolve().parents[1] / "examples" / "demo_workspace"
+    settings = tmp_path / "config.yaml"
+    settings.write_text(yaml.safe_dump({"workspace": str(demo)}), encoding="utf-8", newline="\n")
+    app = create_app(settings, client_factory=lambda _: ScriptedLLM())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        text = (await api.get("/api/config")).json()["text"]
+        refused = await api.put("/api/config", json={"text": text + "batch_tokens: 90\n"})
+        assert refused.status_code == 403 and "演示" in refused.json()["detail"]
+    assert settings.read_text(encoding="utf-8") == yaml.safe_dump({"workspace": str(demo)})  # untouched

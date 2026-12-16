@@ -332,7 +332,7 @@ async def session(tmp_path, model, **options):
     """A running service whose workspace holds a wiki built from one uploaded document."""
     app = service(tmp_path, model, **options)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
         api.app = app  # what only the service itself can tell
         assert (await api.post("/api/docs/upload", files={"file": ("doc-a.md", b"design")})).is_success
         run_id = (await api.post("/api/runs/build", json={"mode": "full"})).json()["run_id"]
@@ -604,7 +604,7 @@ async def test_an_answer_keeps_the_view_it_was_pinned_to_and_names_its_conflicts
     model = Linked(f"见 [[entities/order-service]]")
     app = create_app(settings, client_factory=lambda _: model)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
         cfg = Config(workspace=tmp_path / "kb")
         before = audit.pin_view(cfg, tmp_path / "pinned")
         assert before.verification_status == "pending" and len(before.conflicts) == 2

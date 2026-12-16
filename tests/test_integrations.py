@@ -349,3 +349,65 @@ async def test_a_read_only_mount_refuses_the_save_and_leaves_the_running_state_a
         assert refused.status_code == 422 and "cannot be written" in refused.json()["detail"]
         assert Plugged.made == []  # the running state is unchanged
         assert "channels" not in settings.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_without_the_sdk_the_service_starts_and_the_channel_says_so(tmp_path, plugged, monkeypatch):
+    """A service without the platform's SDK installed still starts, still serves its pages, and
+    the channel says what is missing instead of failing anything."""
+    import sys as system
+    monkeypatch.setitem(system.modules, "lark_oapi", None)  # as though it were not installed
+    app = running(tmp_path, ScriptedLLM(), channels={"feishu": {"enabled": True, "app_id": "cli_x",
+                                                                "app_secret": "s"}})
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        assert (await api.get("/api/integrations/summary")).status_code == 200  # the service is up
+        channel = (await api.get("/api/integrations")).json()["channels"][0]
+        assert (channel["installed"], channel["state"]) == (False, "missing_dependency")
+        assert Plugged.made == []  # no connection was started without the SDK
+        assert (await api.get("/api/bot")).json()["state"] == "off"
+
+
+@pytest.mark.asyncio
+async def test_a_save_beside_a_running_write_is_refused(tmp_path, plugged):
+    """A form saved while a build or another write holds the writer is refused with 409, and
+    nothing of it reaches the file."""
+    app = running(tmp_path, ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        await app.state.builds.writer.acquire()  # as a running build holds it
+        version = (await api.get("/api/integrations")).json()["version"]
+        beside = await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "enabled": True, "app_id": "cli_x", "app_secret": "s"})
+        assert beside.status_code == 409
+        app.state.builds.writer.release()
+        assert "channels" not in (tmp_path / "config.yaml").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_saved_configuration_that_cannot_be_applied_is_rolled_back(tmp_path, plugged, monkeypatch):
+    """The file is saved, and applying it to the running service fails: the file goes back to what
+    it was, the service with it, and the maintainer is told — the save never stands half-applied."""
+    app = running(tmp_path, ScriptedLLM(), channels={"feishu": {"enabled": True, "app_id": "cli_x",
+                                                                "app_secret": "s"}})
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        was = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+        connection, = Plugged.made
+
+        import kwiki.channels.manager as managed
+        real = managed.ChannelManager.apply
+
+        def refusing(self, name, config, force=False):
+            if config.get("app_secret") == "s2":
+                raise RuntimeError("the platform would not take the new credentials")
+            return real(self, name, config, force=force)
+
+        monkeypatch.setattr(managed.ChannelManager, "apply", refusing)
+        version = (await api.get("/api/integrations")).json()["version"]
+        failed = await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "app_secret": "s2"})
+        assert failed.status_code == 503 and "回滚" in failed.json()["detail"]
+        assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == was  # the file as it was
+        assert connection.app_secret == "s"  # and the connection still on the old credentials
+        assert (await api.get("/api/integrations/summary")).json()[0]["state"] == "connected"

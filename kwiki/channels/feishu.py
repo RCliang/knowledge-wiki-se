@@ -47,6 +47,7 @@ class FeishuAdapter:
     apart on how a connection is made."""
 
     name = "feishu"
+    install_hint = "lark-oapi>=1.9,<2"
 
     def __init__(self):
         self._connection = None

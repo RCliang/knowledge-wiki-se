@@ -78,6 +78,7 @@ class FakeAdapter:
     the update goes through. `send_refusals` lists plain exceptions raised on send, one per call."""
 
     name = "fake"
+    install_hint = "none-needed"
 
     def __init__(self, answering=None, update_failures=None):
         self.kept = []

@@ -104,9 +104,10 @@ class Adapter(Protocol):
     handles and statuses."""
 
     name: str
+    install_hint: str  # what to pip install for the platform's SDK, when it is not there
 
     def is_available(self) -> bool:
-        """Whether the platform's SDK can be imported, with an installation hint when it cannot."""
+        """Whether the platform's SDK can be imported."""
         ...
 
     def start(self, config: dict, on_question: Callable[[IncomingQuestion], Awaitable[None]],

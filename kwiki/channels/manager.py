@@ -51,6 +51,12 @@ class ChannelManager:
                 self._generations.pop(name, None)
                 adapter.stop()
                 return self.status_of(name)
+            if not adapter.is_available():
+                # an enabled channel without its SDK says what to install and starts nothing
+                self._applied.pop(name, None)
+                self._generations.pop(name, None)
+                adapter.stop()
+                return self.status_of(name)
             previous = self._applied.get(name)
             if previous is not None and previous == config and not force:
                 return self.status_of(name)  # the same again: the connection is left as it is
@@ -104,7 +110,7 @@ class ChannelManager:
             installed = adapter.is_available()
             return AdapterStatus(name, enabled=False, installed=installed,
                                  state="disabled" if installed else "missing_dependency",
-                                 detail="" if installed else f"pip install {name}-sdk")
+                                 detail="" if installed else f"pip install {getattr(adapter, 'install_hint', name)}")
         standing = adapter.status()
         return AdapterStatus(name, enabled=True, installed=adapter.is_available(),
                              state=standing.state, detail=standing.detail)

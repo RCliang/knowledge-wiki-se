@@ -448,6 +448,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                           limits=lambda: (config().qa_history_turns, config().qa_history_chars))
     channels = ChannelManager(hub, {name: adapter_for(name)() for name in ("feishu",)})
     api.state.hub, api.state.channels = hub, channels
+    api.state.builds = builds  # what a write must wait for, or refuse beside
 
     def feishu_is_served_by_the_channel() -> bool:
         cfg = config()

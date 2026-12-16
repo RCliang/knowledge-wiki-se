@@ -372,6 +372,39 @@ async def test_a_question_waiting_its_turn_says_so_on_its_card(tmp_path, no_feis
 
 
 @pytest.mark.asyncio
+async def test_the_page_the_tools_and_the_bot_wait_in_one_queue(tmp_path, no_feishu):
+    """One answer at a time for every entrance: a question asked on the page holds the only place,
+    and one asked over the MCP tools and one sent to the bot are told they wait, behind it."""
+    from test_mcp import READ, Caller
+
+    model = Held()
+    async with serving(tmp_path, model, mcp_token=READ, qa_concurrency=1) as (app, api):
+        await switched_on(api)
+        caller, bot = Caller(api, READ), app.state.bot
+        connection = bot.transport
+        page = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        await asyncio.wait_for(model.entered.wait(), 30)
+        _, asked = await caller.tool("ask_question", question="second")
+        connection.handler._do_without_validation(
+            json.dumps(wire(message=said("third", message="om_2"))).encode("utf-8"))
+        try:
+            await until(lambda: len(connection.feishu.patched) == 1)  # the bot has said where its question stands
+            _, waiting = await caller.tool("get_answer", question_id=asked["question_id"], wait_seconds=0)
+            assert (waiting["state"], waiting["ahead"]) == ("queued", 0)
+            said_on_card = connection.feishu.cards[1]["body"]["elements"][0]["content"]
+            assert said_on_card == "排队中，前面还有 1 个问题。"
+            assert model.started == ["slow one"]  # the only question the model has begun
+        finally:
+            model.release.set()
+        assert "answer to slow one" in (await page).text
+        _, taken = await caller.tool("get_answer", question_id=asked["question_id"])
+        assert (taken["state"], taken["answer"]) == ("done", "answer to second")
+        await until(lambda: bot.dealt == 1)
+        assert "answer to third" in connection.feishu.cards[-1]["body"]["elements"][0]["content"]
+        assert model.started == ["slow one", "second", "third"]
+
+
+@pytest.mark.asyncio
 async def test_when_feishu_will_not_take_a_card_it_is_not_held_against_the_question(tmp_path, no_feishu):
     async with serving(tmp_path, Recording()) as (app, api):
         await switched_on(api)

@@ -20,7 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
 from pydantic import BaseModel, Field, ValidationError
 
-from . import audit, browse, lint, preprocess, preview, prompts, query, worktree
+from . import audit, browse, lint, preprocess, preview, prompts, worktree
+from .answer_service import AnswerService, Gate
 from .bot import FeishuBot
 from .builds import Builds, recency
 from .config import load_config
@@ -28,7 +29,6 @@ from .incremental import doc_changes
 from .mcp import Base, Endpoint
 from .pipeline import default_client_factory
 from .query import clip_history
-from .search import Retrieval
 from .storage import read_json, write_text
 from .sync.base import recover, synchronize
 from .sync.feishu import FeishuConnector
@@ -45,53 +45,6 @@ class HistoryTurn(BaseModel):
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=50000)
     history: list[HistoryTurn] = Field(default_factory=list, max_length=100)  # earlier turns, oldest first
-
-
-class Gate:
-    """Lets a limited number of questions run at once and keeps the others waiting, in order of
-    arrival. Each caller names the limit, so a changed setting applies without a restart."""
-
-    def __init__(self):
-        self.limit, self.active = 1, 0
-        self.waiters: list[asyncio.Future] = []
-
-    def enter(self, limit: int) -> asyncio.Future | None:
-        """Take a slot, or get a ticket to wait for one."""
-        self.limit = max(1, limit)
-        if not self.waiters and self.active < self.limit:
-            self.active += 1
-            return None
-        ticket = asyncio.get_running_loop().create_future()
-        self.waiters.append(ticket)
-        return ticket
-
-    def ahead(self, ticket: asyncio.Future) -> int:
-        return self.waiters.index(ticket)
-
-    async def wait(self, ticket: asyncio.Future) -> None:
-        """Return holding a slot, or raise without holding one."""
-        try:
-            await ticket
-        except asyncio.CancelledError:
-            # Cancelling the waiter cancels the ticket it waits on, unless the slot had already come to it.
-            if ticket.done() and not ticket.cancelled():
-                self.release()  # the slot came as the question was given up: pass it on
-            else:
-                self.drop(ticket)
-            raise
-
-    def release(self) -> None:
-        self.active -= 1
-        while self.waiters and self.active < self.limit:
-            ticket = self.waiters.pop(0)
-            if not ticket.done():  # one that was given up while waiting needs no slot
-                self.active += 1
-                ticket.set_result(None)
-
-    def drop(self, ticket: asyncio.Future | None) -> None:
-        """A ticket that will not be waited for after all."""
-        if ticket is not None and ticket in self.waiters:
-            self.waiters.remove(ticket)
 
 
 class Build(BaseModel):
@@ -182,7 +135,6 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return SyncSettings.model_validate(config().sync)
 
     builds = Builds(client_factory)
-    questions = Gate()
 
     async def sync(dry_run=False):
         if builds.writer.locked():
@@ -363,14 +315,14 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         state, rows, skipped = await asyncio.to_thread(collect)
         mode = "replay" if body.replay else "retrieval"
         if not body.replay and not body.retrieve_only:
-            ticket = questions.enter(cfg.qa_concurrency)
+            ticket = answers.gate.enter(cfg.qa_concurrency)
             if ticket is not None:
-                questions.drop(ticket)
+                answers.gate.drop(ticket)
                 raise HTTPException(429, "模型繁忙，请稍后重试或先仅检索证据")
             try:
                 mode = await preview.classify(rows, cfg, client_factory)
             finally:
-                questions.release()
+                answers.gate.release()
         for row in rows:
             row.pop("context", None)
         checked = sum(r["kind"] != "unknown" for r in rows)
@@ -433,70 +385,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                                      "their source until a full build is started by hand")
             return result
 
-    retrieval = Retrieval()  # one index of the published wiki for every question this service answers
-    api.state.retrieval = retrieval
-
-    async def answer(question, history, request=None):
-        """Answers as the page and the Feishu bot are answered: the question's events one after
-        another on this loop, `queued` first when it has to wait its turn."""
-        cfg = config()
-        if not cfg.wiki_dir.is_dir():
-            raise LookupError("wiki has not been built")
-        # The reader is told at once when the question has to wait, so it can say so.
-        ticket = questions.enter(cfg.qa_concurrency)
-        holding = ticket is None  # a slot taken at once is held from here on
-        try:
-            if ticket is not None:
-                yield {"type": "queued", "ahead": questions.ahead(ticket)}
-                await questions.wait(ticket)
-                holding = True
-            queue = asyncio.Queue()
-            with tempfile.TemporaryDirectory() as tmp:
-                snapshot = replace(cfg, workspace=Path(tmp))
-                def pin():
-                    with builds.view_lock:
-                        pages, version = audit.pin(cfg, snapshot.wiki_dir, decisions(cfg, request))
-                        room = published_room(cfg)
-                        rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return references(room), rid, pages, version
-                refs, rid, pages, version = await asyncio.to_thread(pin)
-                # The question's words are looked up in the wiki before the model is asked, off this
-                # loop. The index is kept from question to question, and built again only when what
-                # is published has changed.
-                leads = await asyncio.to_thread(retrieval.hits, version, pages, question) if cfg.qa_retrieve else None
-                def pages_of(text):
-                    """The wiki pages an answer names, by path: what a link from outside, the bot's
-                    card, can open where the wiki is read."""
-                    named = {Path(name).stem: name for name in pages}
-                    found = (target if target in pages else named.get(Path(target).stem) for target in browse.links(text))
-                    return list(dict.fromkeys(path for path in found if path))
-                async def run():
-                    def emit(event):
-                        if event["type"] == "answer":
-                            event["sources"] = browse.sources(event["text"], refs, rid)
-                            event["outlinks"] = browse.links(event["text"])
-                            event["pages"] = pages_of(event["text"])
-                        queue.put_nowait(event)
-                    try:
-                        await query.ask(question, snapshot, client_factory=client_factory, on_event=emit,
-                                        history=history, stream=cfg.qa_stream, leads=leads)
-                    except Exception as exc:
-                        emit({"type": "error", "error": str(exc)})
-                    finally:
-                        queue.put_nowait(None)
-                task = asyncio.create_task(run())
-                try:
-                    while (event := await queue.get()) is not None:
-                        yield event
-                finally:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-        finally:
-            if holding:
-                questions.release()
-            else:
-                questions.drop(ticket)
+    answers = AnswerService(config=config, client_factory=client_factory, builds=builds,
+                             decisions=decisions, published_room=published_room, references=references)
+    answer = answers.ask  # what the page, the MCP tools and the Feishu bot hand questions to
+    api.state.retrieval = answers.retrieval
 
     bot = FeishuBot(answer)
     api.state.bot = bot

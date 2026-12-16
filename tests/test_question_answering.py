@@ -4,13 +4,15 @@ import asyncio
 import contextlib
 import json
 import re
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import yaml
 
-from kwiki import query
+from kwiki import audit, query
 from kwiki.config import Config, ModelConfig, RunnerLimits
 from kwiki.query import ask
 from kwiki.runner import AgentRunner, STREAM_UNSUPPORTED
@@ -564,3 +566,84 @@ async def test_the_page_receives_the_answer_as_it_is_written(tmp_path):
         answer = events[-1]
         assert answer["text"] == text
         assert answer["sources"][0]["doc_slug"] == "doc-a" and answer["outlinks"] == []
+
+
+class Linked(Held):
+    """Held whose answer names the page the demo corpus keeps its conflicts on."""
+
+    def __init__(self, says):
+        super().__init__()
+        self.says = says
+
+    async def _create(self, messages, tools=None, **kwargs):
+        if "只读问答的技术分析师 Agent" in messages[0]["content"]:
+            question = the_question(messages[-1]["content"])
+            self.started.append(question)
+            if question.startswith("slow"):
+                self.entered.set()
+                while not self.release.is_set():
+                    await asyncio.sleep(0.02)
+            return _resp(self.says)
+        return await super()._create(messages, tools, **kwargs)
+
+
+DEMO = Path(__file__).resolve().parents[1] / "examples/demo_workspace"
+THE_PAGE = "entities/order-service.md"
+
+
+@pytest.mark.asyncio
+async def test_an_answer_keeps_the_view_it_was_pinned_to_and_names_its_conflicts(tmp_path, monkeypatch):
+    """The answer event says which knowledge, which run's corpus, which decisions and what still
+    waits to be checked. A decision made while the answer goes on does not slip into it: the next
+    answer is the one said from the new view."""
+    for name in ("wiki", "data_room"):
+        shutil.copytree(DEMO / name, tmp_path / "kb" / name)
+    settings = tmp_path / "cfg.yaml"
+    settings.write_text(yaml.safe_dump({"workspace": str(tmp_path / "kb")}), encoding="utf-8", newline="\n")
+    monkeypatch.setenv("KW_AUDIT_TOKENS", '{"reviewer":"example-token"}')
+    model = Linked(f"见 [[entities/order-service]]")
+    app = create_app(settings, client_factory=lambda _: model)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        cfg = Config(workspace=tmp_path / "kb")
+        before = audit.pin_view(cfg, tmp_path / "pinned")
+        assert before.verification_status == "pending" and len(before.conflicts) == 2
+
+        slow = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        try:
+            await asyncio.wait_for(model.entered.wait(), 30)
+            # A conflict is settled while the answer is being written.
+            info = (await api.get("/api/wiki/conflicts")).json()
+            issue = info["issues"][0]
+            fields = dict(revision=info["revision"], seq=0, evidence_hash=issue["evidence_hash"],
+                          status="resolved", reason="评审", conclusion="采用30分钟")
+            url = "/api/wiki/conflicts/" + issue["issue_id"] + "/events"
+            assert (await api.post(url, json=fields)).status_code == 403  # the answer needs no token
+            api.headers["Authorization"] = "Bearer example-token"
+            assert (await api.post(url, json=fields)).status_code == 200
+            api.headers.pop("Authorization")
+        finally:
+            model.release.set()
+
+        # The answer that was already going on is said from the view it was pinned to.
+        answer = frames((await slow).text)[-1]
+        assert answer["knowledge_revision"] == before.knowledge_revision
+        assert answer["decision_version"] == before.decision_version
+        assert answer["verification_status"] == "pending"
+        assert answer["pages"] == [THE_PAGE]
+        carried = answer["conflicts"]
+        assert len(carried) == 1 and carried[0]["status"] != "resolved"  # the one on the named page alone
+        assert carried[0]["paths"] == [THE_PAGE, "escalations.md"]
+        assert carried[0]["sources"] and "quote" in carried[0]["sources"][0]
+        assert answer["decisions"] == []
+
+        # The next answer is said from the new view: the decision has settled, the digest moved.
+        settled = audit.pin_view(cfg, tmp_path / "pinned2")
+        assert settled.decision_version != before.decision_version and len(settled.decisions) == 1
+        after = frames((await api.post("/api/query", json={"question": "after"})).text)[-1]
+        assert after["decision_version"] == settled.decision_version
+        assert after["knowledge_revision"] == settled.knowledge_revision
+        assert {d["issue_id"] for d in after["decisions"]} == {d["issue_id"] for d in settled.decisions}
+        assert all(d["decision"]["conclusion"] == "采用30分钟" for d in after["decisions"])
+        assert after["conflicts"] == []  # nothing of it is left unsettled on that page
+        assert after["pages"] == [THE_PAGE]

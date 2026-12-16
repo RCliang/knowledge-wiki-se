@@ -6,6 +6,7 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -339,7 +340,51 @@ def annotate(pages, state):
     return pages
 
 
-def pin(cfg, destination, history=None):
+@dataclass(frozen=True)
+class Pinned:
+    """What one answer is said from: the pages as it will see them, and the versions of what they
+    hold. The knowledge revision and the decision digest together are the `version` the retrieval
+    index is keyed by."""
+
+    pages: dict                 # the wiki pages, the settled decisions applied into them
+    knowledge_revision: str     # the published snapshot the pages were pinned from, e.g. "git:<commit>"
+    decision_version: str       # a stable digest of the decisions in force as the pages were pinned
+    verification_status: str    # "standard" nothing waits to be checked, "pending" something does,
+                                # "unknown" records from before the flag was kept
+    conflicts: list             # the issues not settled, for whoever shows the answer
+    decisions: list             # the issues settled, as they were applied
+
+    @property
+    def version(self) -> str:
+        """The key the retrieval index keeps: the knowledge and its decisions in one string."""
+        return f"{self.knowledge_revision}:{self.decision_version}"
+
+
+def _verification(issues) -> str:
+    """Whether anything in the pinned view still waits to be checked: its evidence was not read in
+    the structured form the audit works from."""
+    if any("verified" not in issue for issue in issues):
+        return "unknown"
+    return "pending" if any(not issue["verified"] for issue in issues) else "standard"
+
+
+def _carried(issue) -> dict:
+    """An issue as an answer event can carry it: where it is and what it says, without the record of
+    how it came to be decided."""
+    carried = {key: issue[key] for key in ("issue_id", "topic", "text", "status", "stale")}
+    carried["paths"] = sorted({place["path"] for place in issue["occurrences"]})
+    carried["sources"] = [{key: source.get(key) for key in ("doc_slug", "title", "url", "quote", "source_line")}
+                          for source in issue["sources"]]
+    if issue["history"]:
+        last = issue["history"][-1]
+        carried["decision"] = {key: last.get(key) for key in
+                               ("status", "conclusion", "reason", "scope", "actor", "at")}
+    return carried
+
+
+def pin_view(cfg, destination, history=None) -> Pinned:
+    """Pins the wiki as one answer will see it: the pages written out with the settled decisions
+    applied, and the versions and issues that went with them."""
     if not cfg.wiki_dir.is_dir():
         raise FileNotFoundError(f"wiki directory does not exist: {cfg.wiki_dir}")
     pages = lint.load_wiki(cfg.wiki_dir)
@@ -349,5 +394,16 @@ def pin(cfg, destination, history=None):
     destination.mkdir(parents=True, exist_ok=True)
     for name, value in pages.items():
         write_text(destination / name, value)
-    return pages, snap["revision"] + ":" + digest([(i["issue_id"], i["history"]) for i in state["issues"]
-                                                  if i["status"] == "resolved"])
+    settled = [issue for issue in state["issues"] if issue["status"] == "resolved"]
+    return Pinned(pages, snap["revision"],
+                  digest([(issue["issue_id"], issue["history"]) for issue in settled]),
+                  _verification(state["issues"]),
+                  [_carried(issue) for issue in state["issues"] if issue["status"] != "resolved"],
+                  [_carried(issue) for issue in settled])
+
+
+def pin(cfg, destination, history=None):
+    """The pages an answer is said from, and the version of what they hold: the pair the wiki is
+    pinned under. The same pinning in full is `pin_view`."""
+    pinned = pin_view(cfg, destination, history)
+    return pinned.pages, pinned.version

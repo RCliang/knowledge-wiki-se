@@ -112,22 +112,22 @@ class AnswerService:
 
                 def pin():
                     with self._builds.view_lock:
-                        pages, version = audit.pin(cfg, snapshot.wiki_dir, self._decisions(cfg, request))
+                        pinned = audit.pin_view(cfg, snapshot.wiki_dir, self._decisions(cfg, request))
                         room = self._published_room(cfg)
                         rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return self._references(room), rid, pages, version
-                refs, rid, pages, version = await asyncio.to_thread(pin)
+                        return self._references(room), rid, pinned
+                refs, rid, pinned = await asyncio.to_thread(pin)
                 # The question's words are looked up in the wiki before the model is asked, off this
                 # loop. The index is kept from question to question, and built again only when what
                 # is published has changed.
-                leads = await asyncio.to_thread(self.retrieval.hits, version, pages, question) \
+                leads = await asyncio.to_thread(self.retrieval.hits, pinned.version, pinned.pages, question) \
                     if cfg.qa_retrieve else None
 
                 def pages_of(text):
                     """The wiki pages an answer names, by path: what a link from outside, the bot's
                     card, can open where the wiki is read."""
-                    named = {Path(name).stem: name for name in pages}
-                    found = (target if target in pages else named.get(Path(target).stem)
+                    named = {Path(name).stem: name for name in pinned.pages}
+                    found = (target if target in pinned.pages else named.get(Path(target).stem)
                              for target in browse.links(text))
                     return list(dict.fromkeys(path for path in found if path))
 
@@ -136,7 +136,19 @@ class AnswerService:
                         if event["type"] == "answer":
                             event["sources"] = browse.sources(event["text"], refs, rid)
                             event["outlinks"] = browse.links(event["text"])
-                            event["pages"] = pages_of(event["text"])
+                            event["pages"] = pages = pages_of(event["text"])
+                            # What this answer was said from, so a reader can tell knowledge of one
+                            # version from knowledge of another: the knowledge as it stood, which run
+                            # its corpus came from, the decisions in force, and what still waits to
+                            # be checked. The conflicts and decisions named are the ones on the pages
+                            # the answer itself names.
+                            event["knowledge_revision"] = pinned.knowledge_revision
+                            event["build_run_id"] = rid
+                            event["decision_version"] = pinned.decision_version
+                            event["verification_status"] = pinned.verification_status
+                            on = set(pages)
+                            event["conflicts"] = [c for c in pinned.conflicts if on.intersection(c["paths"])]
+                            event["decisions"] = [d for d in pinned.decisions if on.intersection(d["paths"])]
                         queue.put_nowait(event)
                     try:
                         await query.ask(question, snapshot, client_factory=self._client_factory, on_event=emit,

@@ -144,3 +144,90 @@ def test_a_failure_is_told_only_when_the_run_never_published(cfg, monkeypatch):
     assert failure_is_real(cfg, {"status": "cancelled", "run_id": "run-9"}) is False
     assert failure_is_real(cfg, {"status": "interrupted", "run_id": "run-9"}) is False
     assert failure_is_real(cfg, {"status": "completed", "run_id": "run-9"}) is False
+
+
+# --- one telling, per target ------------------------------------------------------------------------
+
+from kwiki.notify import Message, failure_summaries, publish_summaries
+from kwiki.notify.settings import Target
+
+
+def target_of(identity, events, detail="summary", enabled=True):
+    return Target(identity, "feishu" if identity != "hook" else "webhook", tuple(events), detail,
+                  enabled, recipient="ou_" + identity)
+
+
+FULL = ("conflict.added", "decision.stale", "build.failed")
+
+
+def test_a_publication_is_told_once_per_target_as_each_takes_it():
+    facts = Facts(revision="git:r2", run_id="run-2", added=({"issue_id": "i1", "topic": "订单关单"},
+                                                            {"issue_id": "i2", "topic": "支付重试"}),
+                  stale=({"issue_id": "i3", "topic": "营收口径", "seq": 5},),
+                  returned=1, removed=1, missing=1, changed_documents=12)
+    both = [target_of("owner", FULL), target_of("watcher", ("decision.stale",)),
+            target_of("quiet", ("build.failed",))]
+    messages = publish_summaries(facts, both, kb="kb", at="2026-12-16T09:30:00Z")
+    # one telling each for the two that take what happened; the failures-only target gets nothing
+    assert [message.target_id for message in messages] == ["owner", "watcher"]
+    owner, watcher = messages
+    assert owner.events == ({"type": "conflict.added", "count": 2}, {"type": "decision.stale", "count": 1})
+    assert (owner.returned, owner.removed, owner.missing, owner.changed_documents) == (1, 1, 1, 12)
+    assert watcher.events == ({"type": "decision.stale", "count": 1},)  # its own subscription alone
+    # the id is what the message is about: the same telling keeps it, another target has its own
+    assert owner.event_id != watcher.event_id
+    assert publish_summaries(facts, both, kb="kb") == publish_summaries(facts, both, kb="kb")
+
+
+def test_nothing_taken_happened_no_empty_summary_is_sent():
+    facts = Facts(revision="git:r3", run_id="run-3", returned=2)  # supplementary alone
+    assert publish_summaries(facts, [target_of("owner", FULL)]) == []
+    baseline = Facts(revision="git:first", run_id="run-1", added=({"issue_id": "x", "topic": "t"},),
+                     baseline=True)
+    assert publish_summaries(baseline, [target_of("owner", FULL)]) == []  # first baseline: nothing
+
+
+def test_a_card_in_detail_has_room_for_three_the_decisions_first():
+    stale = tuple({"issue_id": f"s{n}", "topic": f"裁决{n}", "seq": n} for n in range(3))
+    added = tuple({"issue_id": f"a{n}", "topic": f"新增{n}"} for n in range(4))
+    facts = Facts(revision="git:r4", added=added, stale=stale)
+    told, = publish_summaries(facts, [target_of("owner", FULL, detail="detailed")])
+    # the three decisions to look at again fill the room: the new conflicts stay in the report
+    assert [issue["issue_id"] for issue in told.stale] == ["s0", "s1", "s2"] and told.added == ()
+    fewer = Facts(revision="git:r4", added=added, stale=stale[:1])
+    told, = publish_summaries(fewer, [target_of("owner", FULL, detail="detailed")])
+    assert [issue["issue_id"] for issue in told.stale] == ["s0"]
+    assert [issue["issue_id"] for issue in told.added] == ["a0", "a1"]  # the room left over
+    # a summary target sees the counts only
+    summary, = publish_summaries(fewer, [target_of("boss", FULL)])
+    assert summary.stale == () and summary.added == ()
+    assert {event["type"]: event["count"] for event in summary.events} == {
+        "conflict.added": 4, "decision.stale": 1}
+
+
+def test_a_rollback_is_named_as_one_and_adds_nothing_as_new():
+    facts = Facts(revision="git:r5", rollback=True, stale=({"issue_id": "i3", "topic": "营收",
+                                                            "seq": 5},), returned=2)
+    told, = publish_summaries(facts, [target_of("owner", FULL)])
+    assert told.rollback is True and told.events == ({"type": "decision.stale", "count": 1},)
+    assert told.event_id != publish_summaries(Facts(revision="git:r6", rollback=True,
+                                                    stale=facts.stale),
+                                              [target_of("owner", FULL)])[0].event_id
+
+
+def test_a_failure_is_told_per_attempt_to_whoever_takes_them():
+    facts = Facts(error="lint blocked the publication")
+    messages = failure_summaries(facts, [target_of("owner", FULL), target_of("ops", ("build.failed",)),
+                                         target_of("watcher", ("decision.stale",))],
+                                 kb="kb", run_id="run-9", attempt=2, at="2026-12-16T09:31:00Z")
+    assert [message.target_id for message in messages] == ["owner", "ops"]
+    owner = messages[0]
+    assert owner.kind == "failure" and owner.events == ({"type": "build.failed", "count": 1},)
+    assert owner.run_id == "run-9" and owner.attempt == 2 and owner.error == "lint blocked the publication"
+    assert owner.revision == ""  # a failure stands on no version
+    # another attempt of the same run is another telling, with an id of its own
+    again = failure_summaries(facts, [target_of("owner", FULL)], kb="kb", run_id="run-9", attempt=3)
+    assert again[0].event_id != owner.event_id
+    # a disabled target is told nothing
+    assert failure_summaries(facts, [target_of("off", FULL, enabled=False)], kb="kb",
+                             run_id="run-9", attempt=2) == []

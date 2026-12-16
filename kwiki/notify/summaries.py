@@ -1,0 +1,98 @@
+"""One telling, per target, of what changed: the subscription filtered first, the counts merged
+after — and nothing at all when nothing the target takes happened.
+
+A publication becomes at most one message per target: its own events, its own detail, and the
+supplementary counts that say what else moved. A failure is told per attempt, to whoever takes
+failures. The identifiers are derived from what the message is about — the knowledge, the
+revision or the run and its attempt, the target — so the same telling keeps the same id across
+retries and restarts, and two tellings never share one.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..audit import digest
+from .events import Facts
+from .settings import Target, serving
+
+DETAIL_ROOM = 3  # issues a card in detail has room for, the decisions to look at again first
+
+
+@dataclass(frozen=True)
+class Message:
+    """What one target is told about one publication or failure: the counts of the events it
+    subscribed to, the issues a card in detail may show, and where the rest of it is. Platform
+    words are the senders' business; this is the telling itself."""
+    event_id: str                 # stable across retries and restarts: what it is about, digested
+    kind: str                     # publish / failure
+    target_id: str
+    revision: str = ""            # the knowledge that stands; "" for a failure
+    run_id: str = ""              # the run that published or failed; "" for a rollback
+    attempt: int = 0              # which attempt of the run failed
+    rollback: bool = False        # a rollback, named as one
+    at: str = ""                  # when it happened, ISO — set by the caller
+    events: tuple = ()            # ({"type": ..., "count": n},) — only what this target takes
+    stale: tuple = ()             # the decisions to look at again, up to the room a card has
+    added: tuple = ()             # the new conflicts the room had left for
+    returned: int = 0             # supplementary: re-appeared
+    removed: int = 0              # supplementary: confirmed gone (已确认消除)
+    missing: int = 0              # supplementary: evidence thin on the ground
+    changed_documents: int = 0    # supplementary: documents the run took in
+    error: str = ""               # a failure's reason, as the run said it
+
+
+def _publish_id(kb: str, revision: str, target_id: str) -> str:
+    return "pub:" + digest([kb, revision, target_id])
+
+
+def _failure_id(kb: str, run_id: str, attempt: int, target_id: str) -> str:
+    return "fail:" + digest([kb, run_id, attempt, target_id])
+
+
+def publish_summaries(facts: Facts, targets: list[Target], *, kb: str = "kb",
+                      at: str = "") -> list[Message]:
+    """One message per target for one publication: filtered by what the target takes, counted
+    after, at most one each. The first establishment of a library tells nobody anything. A
+    rollback is named as one: its decisions gone stale are told, its conflicts are not counted
+    as newly found. A target in detail sees at most `DETAIL_ROOM` issues, the decisions to look
+    at again first; the rest of them are in the report."""
+    if facts.baseline:
+        return []
+    messages = []
+    for target in serving(targets):
+        events = []
+        if "conflict.added" in target.events and facts.added:
+            events.append({"type": "conflict.added", "count": len(facts.added)})
+        if "decision.stale" in target.events and facts.stale:
+            events.append({"type": "decision.stale", "count": len(facts.stale)})
+        if not events:
+            continue  # nothing this target takes happened: no empty summary is sent
+        room = DETAIL_ROOM if target.detail == "detailed" else 0
+        stale = tuple(facts.stale[:room])
+        added = tuple(facts.added[:room - len(stale)]) if room else ()
+        messages.append(Message(
+            event_id=_publish_id(kb, facts.revision, target.id), kind="publish",
+            target_id=target.id, revision=facts.revision, run_id=facts.run_id,
+            rollback=facts.rollback, at=at, events=tuple(events), stale=stale, added=added,
+            returned=facts.returned, removed=facts.removed, missing=facts.missing,
+            changed_documents=facts.changed_documents))
+    return messages
+
+
+def failure_summaries(facts: Facts, targets: list[Target], *, kb: str = "kb", at: str = "",
+                      run_id: str = "", attempt: int = 0) -> list[Message]:
+    """One message per target for one failed attempt: only the targets that take failures, told
+    per attempt, with the reason the run gave. A run that published is not a failure to tell —
+    the caller checks that before the facts come here."""
+    messages = []
+    for target in serving(targets):
+        if "build.failed" not in target.events:
+            continue
+        messages.append(Message(
+            event_id=_failure_id(kb, run_id, attempt, target.id), kind="failure",
+            target_id=target.id, run_id=run_id, attempt=attempt, at=at,
+            events=({"type": "build.failed", "count": 1},), error=facts.error))
+    return messages
+
+
+__all__ = ["DETAIL_ROOM", "Message", "failure_summaries", "publish_summaries"]

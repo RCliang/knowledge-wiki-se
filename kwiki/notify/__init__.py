@@ -3,6 +3,7 @@ them. The answering stays where it is — nothing here asks a model anything; a 
 built from records that already exist, by template."""
 from .events import Facts, failure_is_real, publication_facts
 from .settings import EVENTS, Target, config_version_of, serving, targets
+from .summaries import Message, failure_summaries, publish_summaries
 
-__all__ = ["EVENTS", "Facts", "Target", "config_version_of", "failure_is_real",
-           "publication_facts", "serving", "targets"]
+__all__ = ["EVENTS", "Facts", "Message", "Target", "config_version_of", "failure_is_real",
+           "failure_summaries", "publication_facts", "publish_summaries", "serving", "targets"]

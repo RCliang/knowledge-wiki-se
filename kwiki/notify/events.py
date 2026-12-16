@@ -21,11 +21,12 @@ class Facts:
     revision: str = ""           # the knowledge revision that stands now; "" for a failure
     run_id: str = ""             # the run that published; "" for a rollback
     rollback: bool = False       # a rollback, named as one, not counted as ordinary additions
-    added: tuple = ()            # issue_ids newly on record (conflict.added)
+    added: tuple = ()            # {issue_id, topic} newly on record (conflict.added)
     stale: tuple = ()            # {issue_id, topic, seq} of decisions gone stale (decision.stale)
     returned: int = 0            # re-appeared conflicts — told as supplementary, not as new
     removed: int = 0             # confirmed gone — told as 已确认消除
     missing: int = 0             # evidence thin on the ground — told as supplementary
+    changed_documents: int = 0   # documents the run took in, changed or cleared — from its record
     baseline: bool = False       # the first establishment of a library: nothing came before it
     error: str = ""              # a failure's reason, as the run said it
 
@@ -55,9 +56,15 @@ def publication_facts(snap: dict, before: dict | None, history: list, *,
                 and issue["stale"] and issue.get("seq") and issue.get("seq") == earlier.get("seq")):
             stale.append({"issue_id": issue["issue_id"], "topic": issue["topic"], "seq": issue["seq"]})
     delta = snap.get("delta") or {}
+    issues = snap.get("issues") or {}
+    # a rollback resets the terms of the evidence: what it brings back is not counted as newly
+    # found, only the decisions it moved under themselves are told
+    added = () if rollback else tuple(
+        {"issue_id": key, "topic": (issues.get(key) or {}).get("topic", "")}
+        for key in (delta.get("added") or []))
     return Facts(
         revision=revision, run_id=run_id, rollback=rollback,
-        added=tuple(delta.get("added") or []),
+        added=added,
         stale=tuple(stale),
         returned=len(delta.get("returned") or []),
         removed=len(delta.get("removed") or []),

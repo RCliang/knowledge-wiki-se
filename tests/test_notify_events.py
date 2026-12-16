@@ -606,3 +606,153 @@ def test_what_feishu_would_not_take_is_told_as_a_delivery_error():
         assert taken.value.permanent is False  # a rate limit is worth waiting out
     finally:
         monkey.undo()
+
+
+# --- the signed POST ----------------------------------------------------------------------------------
+
+import hashlib
+import hmac
+import json as jsoned
+
+import httpx
+
+from kwiki.notify import WebhookSender, body_of, checked, reason_code, signature_of
+from kwiki.notify.settings import Target
+
+
+def hook_of(identity="ops", secret="signing-secret", url="https://ops.example.com/hook", events=("build.failed",)):
+    return Target(identity, "webhook", tuple(events), "summary", True, "", url, secret)
+
+
+def test_the_body_is_the_summary_alone_with_the_links_of_what_it_took():
+    message = Message(event_id="evt_9e41c2", kind="publish", target_id="ops",
+                      revision="git:a83f27c", run_id="run-101", at="2026-12-16T09:30:00Z",
+                      events=({"type": "conflict.added", "count": 2},
+                              {"type": "decision.stale", "count": 1}))
+    body = jsoned.loads(body_of(message, "https://kb.example.com"))
+    assert body["schema_version"] == 1 and body["event_id"] == "evt_9e41c2"
+    assert body["occurred_at"] == "2026-12-16T09:30:00Z"
+    assert body["knowledge_revision"] == "git:a83f27c" and body["run_id"] == "run-101"
+    assert body["events"] == [{"type": "conflict.added", "count": 2},
+                              {"type": "decision.stale", "count": 1}]
+    assert body["links"] == {"added": "https://kb.example.com/#/conflicts/added/git:a83f27c",
+                             "review": "https://kb.example.com/#/conflicts/all/live"}
+    # nothing of a document, a note, a prompt, a stack or a token rides along
+    said = body_of(message, "")
+    assert b"conclusion" not in said and b"prompt" not in said
+    assert "links" not in jsoned.loads(said)  # no address named: none offered
+
+
+def test_a_failure_carries_its_attempt_and_a_short_reason_a_rollback_its_lack_of_a_run():
+    failed = Message(event_id="fail:1", kind="failure", target_id="ops", run_id="run-9", attempt=3,
+                     at="2026-12-16T09:31:00Z", events=({"type": "build.failed", "count": 1},),
+                     error="publication blocked; see report.json\nTraceback (most recent call last): …")
+    body = jsoned.loads(body_of(failed, "https://kb.example.com"))
+    assert body["knowledge_revision"] == "" and body["events"] == [{"type": "build.failed", "count": 1}]
+    assert body["attempt"] == 3
+    assert body["reason"] == "publication blocked; see report.json"  # one line, no stack
+    assert body["links"] == {"report": "https://kb.example.com/#/runs/run-9"}
+    rolled = Message(event_id="pub:1", kind="publish", target_id="ops", revision="git:rb",
+                     rollback=True, events=({"type": "decision.stale", "count": 1},))
+    body = jsoned.loads(body_of(rolled, "https://kb.example.com"))
+    assert body["run_id"] == "" and "report" not in body.get("links", {})
+    assert reason_code("a\nb\nc") == "a"  # the first line alone
+
+
+def test_the_signature_is_hmac_over_the_timestamp_and_the_body_as_sent():
+    body = body_of(a_telling(), "https://kb.example.com")
+    stamp = "1766244600"
+    signed = signature_of("signing-secret", stamp, body)
+    digest = hmac.new(b"signing-secret", stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    assert signed == f"sha256={digest}"  # what a receiver computes, ours matches
+
+
+def test_the_address_is_looked_at_before_it_is_sent_to():
+    for url, said in [("http://ops.example.com/hook", "HTTPS"), ("ftp://ops.example.com", "HTTPS"),
+                      ("https://user:pass@ops.example.com", "凭据"),
+                      ("https://127.0.0.1/hook", "本机"), ("https://10.0.0.5/hook", "内网"),
+                      ("https://192.168.1.9/hook", "内网"), ("https://[::1]/hook", "本机")]:
+        with pytest.raises(DeliveryError, match=said):
+            checked(url)
+    assert checked("https://ops.example.com/hook") == "https://ops.example.com/hook"
+    assert checked("https://8.8.8.8/hook") == "https://8.8.8.8/hook"  # a public address is fine
+
+
+class Replies:
+    """A client that answers as the test needs, keeping what was asked of it."""
+    def __init__(self, *answers):
+        self.answers, self.posts = list(answers), []
+
+    async def post(self, url, content=None, headers=None):
+        self.posts.append((url, content, dict(headers)))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def aclose(self):
+        pass
+
+
+def a_reply(status, headers=None):
+    return httpx.Response(status, headers=headers or {}, request=httpx.Request("POST", "https://x"))
+
+
+@pytest.mark.asyncio
+async def test_a_2xx_is_a_success_and_each_sending_signs_anew():
+    told = a_telling()
+    hook = hook_of(events=FULL)
+    stamps = iter(["1766244600", "1766244900"])
+
+    class Timed:
+        def __call__(self):
+            return int(next(stamps))
+
+    client = Replies(a_reply(200), a_reply(200))
+    sender = WebhookSender(client=client, when=Timed())
+    for _ in range(2):
+        await sender.send(hook, told, "https://kb.example.com")
+    (url, body, headers), again = client.posts
+    assert url == "https://ops.example.com/hook"
+    assert headers["Content-Type"].startswith("application/json")
+    assert headers["X-Kwiki-Timestamp"] == "1766244600"
+    assert headers["X-Kwiki-Signature"] == signature_of(hook.secret, "1766244600", body)
+    # the second sending: the same telling — the same body — signed anew
+    (url2, body2, headers2) = again
+    assert body2 == body and headers2["X-Kwiki-Timestamp"] == "1766244900"
+    assert headers2["X-Kwiki-Signature"] != headers["X-Kwiki-Signature"]
+
+
+@pytest.mark.asyncio
+async def test_what_the_receiver_answers_decides_what_is_worth_waiting_out():
+    told = a_telling()
+    hook = hook_of(events=FULL)
+
+    waited = Replies(a_reply(429, {"retry-after": "900"}), a_reply(429, {"retry-after": "900"}))
+    with pytest.raises(DeliveryError) as taken:
+        await WebhookSender(client=waited, when=lambda: 1000).send(hook, told)
+    assert taken.value.permanent is False and taken.value.retry_after == 900.0  # the wait it named
+    (url, body, headers), = waited.posts
+    with pytest.raises(DeliveryError) as taken:
+        await WebhookSender(client=waited, when=lambda: 1000).send(hook, told)
+    assert taken.value.permanent is False and taken.value.retry_after == 900.0
+
+    for status in (500, 503):
+        with pytest.raises(DeliveryError) as taken:
+            await WebhookSender(client=Replies(a_reply(status)), when=lambda: 1000).send(hook, told)
+        assert taken.value.permanent is False and taken.value.retry_after is None
+
+    for status in (301, 404, 410):
+        with pytest.raises(DeliveryError) as taken:
+            await WebhookSender(client=Replies(a_reply(status)), when=lambda: 1000).send(hook, told)
+        assert taken.value.permanent is True  # not followed, not waited out
+
+    with pytest.raises(DeliveryError) as taken:
+        await WebhookSender(client=Replies(httpx.ConnectError("no road")),
+                            when=lambda: 1000).send(hook, told)
+    assert taken.value.permanent is False  # the road, not the receiver
+
+    with pytest.raises(DeliveryError) as taken:
+        await WebhookSender(client=Replies(a_reply(200)),
+                            when=lambda: 1000).send(hook_of(url="http://ops.example.com"), told)
+    assert "HTTPS" in taken.value.reason  # the address was looked at before the sending

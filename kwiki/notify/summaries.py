@@ -95,4 +95,24 @@ def failure_summaries(facts: Facts, targets: list[Target], *, kb: str = "kb", at
     return messages
 
 
-__all__ = ["DETAIL_ROOM", "Message", "failure_summaries", "publish_summaries"]
+def stale_pruned(message: Message, still: set) -> Message | None:
+    """A message whose decisions to review are checked as they stand now: one that was settled
+    while the message waited is dropped, and the counts say so; a message with nothing left to
+    say says nothing. A message whose issues all stand is given back as it was."""
+    kept = tuple(issue for issue in message.stale if issue["issue_id"] in still)
+    if kept == message.stale:
+        return message
+    events = []
+    for event in message.events:
+        if event["type"] == "decision.stale":
+            if kept:
+                events.append({**event, "count": len(kept)})
+        else:
+            events.append(event)
+    if not events:
+        return None
+    from dataclasses import replace
+    return replace(message, stale=kept, events=tuple(events))
+
+
+__all__ = ["DETAIL_ROOM", "Message", "failure_summaries", "publish_summaries", "stale_pruned"]

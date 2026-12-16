@@ -61,8 +61,10 @@ def recency(folder: Path, job: dict) -> float:
 
 
 class Builds:
-    def __init__(self, client_factory=default_client_factory):
+    def __init__(self, client_factory=default_client_factory, *, on_published=None, on_failed=None):
         self.client_factory = client_factory
+        self._on_published = on_published  # (cfg, job, before, snap, history, commit) after the switch
+        self._on_failed = on_failed        # (cfg, job) when a run ends failed and unpublished
         self.view_lock = threading.RLock()
         self.writer = asyncio.Lock()
         self.active = None
@@ -90,7 +92,10 @@ class Builds:
                 folder.mkdir(parents=True)
                 job = {"run_id": run_id, "mode": mode, "label": label or "build", "status": "queued",
                        "created_at": _now()}
-            job.update(status="running", error=None, started_at=_now())
+            # a resumed run keeps its run id; each attempt of it takes the next number, kept
+            # with the run — a failure is told per attempt, and never twice for one
+            job.update(status="running", error=None, started_at=_now(),
+                       attempt=(job.get("attempt") or 0) + 1)
             write_json(folder / "job.json", job)
         except BaseException:
             self.writer.release()
@@ -104,6 +109,13 @@ class Builds:
                 job.update(status="cancelled" if self._cancel_requested else "interrupted")
             except Exception as exc:
                 job.update(status="failed", error=str(exc))
+                if self._on_failed is not None:
+                    try:  # a telling that would not be made never changes what the build was
+                        self._on_failed(cfg, job)
+                    except Exception as telling:
+                        with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
+                            stream.write(json.dumps({"t": time.time(), "type": "notify_failed",
+                                                     "error": str(telling)}) + "\n")
             else:
                 job.update(status="completed")
                 await asyncio.to_thread(self._tidy, cfg, folder)
@@ -290,9 +302,19 @@ class Builds:
         snap = audit.prepare(cfg, before, "git:" + commit, staged.wiki_dir, staged.docs_dir.parent, run_id)
         with self.view_lock:
             worktree.publish(wiki, head, commit)
+            # the decision history as it stands at the switch: fixed here, read after, so the
+            # telling of what changed is made against what the switch itself saw
+            history = audit.events(cfg) if self._on_published is not None else None
         job["commit"] = commit
         write_json(folder / "report.json", {**report, **audit.report_for(snap)})
         event({"type": "published", "commit": commit})
+        if self._on_published is not None:
+            try:  # a telling that would not be made never breaks a publication
+                self._on_published(cfg, job, before, snap, history, commit)
+            except Exception as telling:
+                with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"t": time.time(), "type": "notify_failed",
+                                             "error": str(telling)}) + "\n")
         worktree.git(wiki, "worktree", "remove", str(staged.wiki_dir.resolve()))
 
 

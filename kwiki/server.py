@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 from . import audit, browse, lint, preprocess, preview, prompts, worktree
 from .answer_service import AnswerService, Gate
 from .bot import FeishuBot
+from . import notify
 from .channels import ChannelManager, ConversationHub, adapter_for
 from .channels import settings as channel_settings
 from .channels.base import AdapterStatus
@@ -177,7 +178,18 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     def settings():
         return SyncSettings.model_validate(config().sync)
 
-    builds = Builds(client_factory)
+    def notify_standing() -> tuple:
+        """The notification targets as they stand, and the version of their configuration — one
+        call, one truth, for the making of tellings and the checking of them alike. The packaged
+        demo tells no one: it has nothing real to tell and nowhere to tell it."""
+        cfg = config()
+        if demo(cfg):
+            return ([], "demo")
+        return (notify.targets(cfg), notify.config_version_of(cfg))
+
+    notify_queue = notify.Queue(config().workspace)
+    notifier = notify.Notifier(notify_queue, notify_standing)
+    builds = Builds(client_factory, on_published=notifier.published, on_failed=notifier.failed)
 
     async def sync(dry_run=False):
         if builds.writer.locked():
@@ -230,11 +242,42 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             apply_channels()
             await asyncio.to_thread(builds.prune, cfg)
             task = asyncio.create_task(scheduler.run())
+
+            def feishu_app() -> tuple:
+                pair = settings().feishu
+                return credential(pair.app_id), credential(pair.app_secret)
+
+            async def send_a_telling(target, message):
+                base = cleaned(config().public_url)
+                if target.type == "feishu":
+                    await notify.FeishuSender(feishu_app).send(target, message, base)
+                else:
+                    await notify.WebhookSender().send(target, message, base)
+
+            def refreshed(message):
+                """A message's decisions to review, checked as they stand now: one settled while
+                the message waited is dropped from it — the rest of the telling stands as made."""
+                if not message.stale:
+                    return message
+                try:
+                    cfg = config()
+                    standing = audit.view(audit.current(cfg), audit.events(cfg))
+                except Exception:  # cannot say what stands: the telling stands as it was made
+                    return message
+                still = {issue["issue_id"] for issue in standing["issues"] if issue["stale"]}
+                return notify.stale_pruned(message, still)
+
+            telling = notify.Worker(notify_queue, send=send_a_telling, standings=notify_standing,
+                                    refresh=refreshed)
+            telling_task = asyncio.create_task(telling.run())
             try:
                 async with mcp.open():
                     yield
             finally:
                 channels.stop()  # no question comes in while the rest is put away
+                telling.stop()  # and nothing is told while the service goes down
+                with contextlib.suppress(asyncio.CancelledError):
+                    await telling_task
                 bot.stop()
                 await mcp.questions.close()
                 task.cancel()
@@ -426,8 +469,14 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             before = audit.current(cfg)
             result = {"sha": worktree.rollback(cfg.wiki_dir, body.sha)}
             previous = worktree.corpus_id(cfg.wiki_dir, target)
-            audit.prepare(cfg, before, "git:" + result["sha"], cfg.wiki_dir,
-                          audit.room_for(cfg, previous), previous, rollback=True)
+            snap = audit.prepare(cfg, before, "git:" + result["sha"], cfg.wiki_dir,
+                                 audit.room_for(cfg, previous), previous, rollback=True)
+            history = audit.events(cfg)  # fixed at the switch, read after
+            went_back_to = read_json(audit.index_path(cfg, "git:" + target)) or before
+        # outside the lock, by the rules a publication is told by: what the rollback moved —
+        # against the terms of the evidence as they stood at the version it went back to
+        with contextlib.suppress(Exception):
+            notifier.rolled_back(cfg, went_back_to, audit.current(cfg), history, result["sha"])
             if previous and not (cfg.runs_dir / previous / "stage/data_room/docs").is_dir():
                 result["warning"] = ("the corpus snapshot of this version was cleaned up: citations cannot open "
                                      "their source until a full build is started by hand")
@@ -463,6 +512,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     channels = ChannelManager(hub, {name: adapter_for(name)() for name in ("feishu", "slack")})
     api.state.hub, api.state.channels = hub, channels
     api.state.builds = builds  # what a write must wait for, or refuse beside
+    api.state.notify_queue, api.state.notifier = notify_queue, notifier  # what is told, and how
 
     def feishu_is_served_by_the_channel() -> bool:
         cfg = config()

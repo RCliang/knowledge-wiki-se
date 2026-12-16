@@ -32,7 +32,8 @@ class Facts:
 
 
 def publication_facts(snap: dict, before: dict | None, history: list, *,
-                      revision: str = "", run_id: str = "", rollback: bool = False) -> Facts:
+                      revision: str = "", run_id: str = "", rollback: bool = False,
+                      changed_documents: int = 0) -> Facts:
     """The facts of one publication, read between the snapshot it stands on and the one it
     replaced, under the decision history fixed at the moment the knowledge switched. New
     conflicts are counted from the record's own delta; a decision counts as gone stale only when
@@ -66,6 +67,7 @@ def publication_facts(snap: dict, before: dict | None, history: list, *,
         revision=revision, run_id=run_id, rollback=rollback,
         added=added,
         stale=tuple(stale),
+        changed_documents=changed_documents,
         returned=len(delta.get("returned") or []),
         removed=len(delta.get("removed") or []),
         missing=len(delta.get("missing") or ()))

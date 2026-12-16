@@ -110,6 +110,9 @@ async def test_service_publication_resume_qa_and_rollback(tmp_path):
         assert (await api.post("/api/docs/upload", files={"file": ("doc-a.md", b"design")})).is_success
         first = await run("/api/runs/build", mode="full")
         assert first["status"] == "completed", first
+        assert first["report"]["base_revision"] is None
+        assert first["report"]["revision"] == "git:" + first["commit"]
+        assert not any(first["report"]["conflict_delta"].values())
         page = (await api.get("/api/wiki/page/entities/acme.md")).json()
         assert page["frontmatter"]["metadata"]["type"] == "service"
         assert "_index.md" in page["backlinks"]
@@ -128,9 +131,14 @@ async def test_service_publication_resume_qa_and_rollback(tmp_path):
         model.fail_extract_once = False
         resumed = await run("/api/runs/" + failed["run_id"] + "/resume")
         assert resumed["status"] == "completed", resumed
+        assert resumed["report"]["base_revision"] == first["report"]["revision"]
         assert (await api.get("/api/wiki/diff/" + resumed["commit"])).is_success
         rolled = await api.post("/api/wiki/rollback", json={"sha": first["commit"]})
         assert rolled.is_success and rolled.json()["sha"] != first["commit"]
+        audit = (await api.get("/api/wiki/conflicts")).json()
+        assert audit["rollback"] and audit["base_revision"] == resumed["report"]["revision"]
+        historic = (await api.get("/api/wiki/conflicts", params={"revision": first["report"]["revision"]})).json()
+        assert historic["historical"] and historic["base_revision"] is None
 
         # The rollback commit identifies the matching corpus, so doc-b is pending again.
         inc = await run("/api/runs/build", mode="incremental")

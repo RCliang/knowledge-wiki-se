@@ -8,3 +8,8 @@
    - `wiki/_index.md` 顶部写 `## 阅读指引`（≤40 行），按业务域/技术栈列出最先打开的 1~3 个核心节点及各自能回答的问题；
    - 任何超过约 8,000 字符的长页面，在 frontmatter 之后紧跟 `## 当前概览`（≤30 条短句，约 3,000 字以内）：先列现行已拍板方案与核心接口/指标（带出处），再逐条列出本页所有 `CONFLICT:` 与方案演进记录，最后一行列出其余 `##` 小节名；
    - `wiki/escalations.md` 顶部先给出一份精简摘要目录（序号、标题、涉及模块/负责人），再展开详细条目。
+
+## 冲突证据
+- 每条 CONFLICT: 保留各自的 [source: slug | as-of: 日期]。仅在两侧都有可核实的原文时，在同一行末尾附加单行 JSON 注释。概览及风险清单重复此议题时复制相同注释。整理时保留注释。无法核实则不要编造引文。
+- entity 使用实体 slug，field 优先配置键或接口字段，scope 标明生效条件及环境。value 保留比较符和单位，period 为生效区间，quote 要逐字摘录同一行的关键原文。例：
+- CONFLICT: A 要求 30 分钟，B 配置 900 秒。[source: doc-a] [source: doc-b] <!-- audit: {"entity":"order-service","field":"order.close_timeout_sec","scope":"未支付订单","claims":[{"source":"doc-a","value":"30分钟","period":"","quote":"30 分钟内未完成支付"},{"source":"doc-b","value":"900秒","period":"","quote":"order.close_timeout_sec=900"}]} -->

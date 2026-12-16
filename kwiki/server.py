@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import secrets
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -13,13 +14,13 @@ from typing import Literal
 
 import httpx
 import yaml
-from fastapi import FastAPI, HTTPException, Query, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
 from pydantic import BaseModel, Field, ValidationError
 
-from . import browse, lint, preprocess, prompts, query, worktree
+from . import audit, browse, lint, preprocess, preview, prompts, query, worktree
 from .bot import FeishuBot
 from .builds import Builds, recency
 from .config import load_config
@@ -99,6 +100,43 @@ class Build(BaseModel):
 
 class Revision(BaseModel):
     sha: str
+
+
+class Decision(BaseModel):
+    revision: str
+    evidence_hash: str
+    seq: int = Field(ge=0)
+    status: Literal["open", "acknowledged", "resolved"]
+    conclusion: str = Field("", max_length=800)
+    reason: str = Field("", max_length=1200)
+    scope: str = Field("", max_length=300)
+    related_issue: str | None = Field(None, max_length=24)
+
+
+class Draft(BaseModel):
+    text: str = Field(min_length=1, max_length=30000)
+    replay: bool = False
+    retrieve_only: bool = False
+
+
+def audit_actor(request):
+    # Separate from configuration editable through the web UI. Never trust a submitted actor.
+    tokens = os.environ.get("KW_AUDIT_TOKENS")
+    if tokens:
+        supplied = request.headers.get("authorization", "")
+        try:
+            credentials = json.loads(tokens)
+            if not isinstance(credentials, dict):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(503, "维护者令牌配置无效") from None
+        for name, token in credentials.items():
+            if name and isinstance(token, str) and token and hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
+                return name
+    elif request.client and request.client.host in ("127.0.0.1", "::1"):
+        if request.url.hostname in ("127.0.0.1", "localhost", "::1") and not request.headers.get("x-forwarded-for"):
+            return "本机维护者"
+    raise HTTPException(403, "需要维护者令牌，远程部署请配置 KW_AUDIT_TOKENS")
 
 
 class Prompt(BaseModel):
@@ -218,13 +256,16 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     def manifest(cfg):
         return read_json(cfg.docs_dir.parent / "manifest.json", {})
 
-    def references(room):
-        """What a `[source: …]` may name: the synced documents of the manifest, and for a document
-        converted from an uploaded file, the file it came from."""
-        refs = dict(read_json(room / "manifest.json", {}))
-        for slug, source in preprocess.local_sources(room / "docs").items():
-            refs.setdefault(slug, {"doc_slug": slug, "title": source, "provider": "local"})
-        return refs
+    references = audit.references
+    sessions = {}
+
+    def demo(cfg):
+        return cfg.workspace.resolve() == Path(__file__).resolve().parent.parent / "examples/demo_workspace"
+
+    def decisions(cfg, request=None):
+        if demo(cfg):
+            return sessions.get(request.cookies.get("kwiki_demo"), []) if request else []
+        return audit.events(cfg)
 
     def published_room(cfg):
         if (cfg.wiki_dir / ".git").exists():
@@ -248,17 +289,96 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         with builds.view_lock:
             return {"revision": browse.revision(config().wiki_dir)}
 
-    @api.get("/api/wiki/conflicts")
-    def list_conflicts():
+    def list_conflicts(request=None, revision=None):
         cfg = config()
         with builds.view_lock:
             files = lint.load_wiki(cfg.wiki_dir)
             room = published_room(cfg)
             rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-            return browse.conflicts(files, references(room), rid)
+            snap = audit.current(cfg, files, room)
+            historical = bool(revision and revision != snap["revision"])
+            if historical:
+                if not revision.startswith("git:"):
+                    raise HTTPException(404, "该历史版本不可用")
+                commit = worktree.revision(cfg.wiki_dir, revision[4:])
+                snap = read_json(audit.index_path(cfg, "git:" + commit))
+                if not snap:
+                    raise HTTPException(404, "该历史版本没有审计索引")
+            raw = ({"count": 0, "items": [], "escalations": ""} if historical
+                   else browse.conflicts(files, references(room), rid))
+            return {**raw, **audit.view(snap, [] if historical else decisions(cfg, request)),
+                    "historical": historical, "demo": demo(cfg), "sample": preview.SAMPLE if demo(cfg) else "",
+                    "token_required": bool(os.environ.get("KW_AUDIT_TOKENS")) and not demo(cfg)}
+
+    @api.get("/api/wiki/conflicts")
+    def conflicts_api(request: Request, revision: str | None = None):
+        return list_conflicts(request, revision)
+
+    @api.post("/api/wiki/conflicts/{key}/events")
+    def decide(key: str, body: Decision, request: Request, response: Response):
+        cfg = config()
+        actor = "演示用户" if demo(cfg) else audit_actor(request)
+        with builds.view_lock:
+            try:
+                event = audit.decision(audit.current(cfg), key, body, actor)
+                if demo(cfg):
+                    sid = request.cookies.get("kwiki_demo")
+                    if sid not in sessions:
+                        sid = secrets.token_urlsafe()
+                        if len(sessions) >= 128:
+                            sessions.pop(next(iter(sessions)))
+                        sessions[sid] = []
+                        response.set_cookie("kwiki_demo", sid, httponly=True, samesite="strict")
+                    log = sessions[sid]
+                    if len(log) >= 200:
+                        raise HTTPException(429, "本次演示会话已达到记录上限")
+                    if next((e["seq"] for e in reversed(log) if e["issue_id"] == key), 0) != body.seq:
+                        raise audit.StaleDecision("演示记录已更新，请刷新")
+                    log.append(dict(event, seq=len(log) + 1))
+                else:
+                    audit.save(cfg, event, body.seq)
+            except audit.StaleDecision as exc:
+                raise HTTPException(409, str(exc)) from exc
+        return {"saved": True}
+
+    @api.post("/api/audits/preview")
+    async def check_draft(body: Draft, request: Request):
+        cfg = config()
+
+        def collect():
+            with builds.view_lock:
+                room = published_room(cfg)
+                rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
+                pages = lint.load_wiki(cfg.wiki_dir)
+                state = audit.view(audit.current(cfg, pages, room), decisions(cfg, request))
+                refs = references(room)
+                if body.replay:
+                    if not demo(cfg) or body.text != preview.SAMPLE or rid or state["decision_version"]:
+                        raise ValueError("回放仅适用于未修改的内置示例和初始裁决状态")
+                    rows, skipped = preview.replay(room, refs, rid), 0
+                else:
+                    rows, skipped = preview.candidates(body.text, audit.annotate(pages, state), room, refs, rid)
+                return state, rows, skipped
+
+        state, rows, skipped = await asyncio.to_thread(collect)
+        mode = "replay" if body.replay else "retrieval"
+        if not body.replay and not body.retrieve_only:
+            ticket = questions.enter(cfg.qa_concurrency)
+            if ticket is not None:
+                questions.drop(ticket)
+                raise HTTPException(429, "模型繁忙，请稍后重试或先仅检索证据")
+            try:
+                mode = await preview.classify(rows, cfg, client_factory)
+            finally:
+                questions.release()
+        for row in rows:
+            row.pop("context", None)
+        checked = sum(r["kind"] != "unknown" for r in rows)
+        return dict(revision=state["revision"], decision_version=state["decision_version"], mode=mode,
+                    rows=rows, checked=checked, unchecked=len(rows) - checked + skipped, skipped=skipped)
 
     @api.get("/api/wiki/page/{path:path}")
-    def page(path: str):
+    def page(path: str, request: Request = None):
         cfg = config()
         with builds.view_lock:
             files = lint.load_wiki(cfg.wiki_dir)
@@ -266,7 +386,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 raise HTTPException(404, "page not found")
             room = published_room(cfg)
             rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-            return browse.page(files, path, references(room), rid)
+            state = audit.view(audit.current(cfg, files, room), decisions(cfg, request))
+            issues = [i for i in state["issues"] if i["change"] not in ("removed", "missing")
+                      and any(p["path"] == path for p in i["occurrences"])]
+            return {**browse.page(files, path, references(room), rid), "issues": issues}
 
     @api.get("/api/wiki/graph")
     def graph(entity_type: str | None = None, center: str | None = None, hops: int = Query(1, ge=0, le=10)):
@@ -300,8 +423,11 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         with builds.view_lock:
             cfg = config()
             target = worktree.revision(cfg.wiki_dir, body.sha)
+            before = audit.current(cfg)
             result = {"sha": worktree.rollback(cfg.wiki_dir, body.sha)}
             previous = worktree.corpus_id(cfg.wiki_dir, target)
+            audit.prepare(cfg, before, "git:" + result["sha"], cfg.wiki_dir,
+                          audit.room_for(cfg, previous), previous, rollback=True)
             if previous and not (cfg.runs_dir / previous / "stage/data_room/docs").is_dir():
                 result["warning"] = ("the corpus snapshot of this version was cleaned up: citations cannot open "
                                      "their source until a full build is started by hand")
@@ -310,7 +436,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     retrieval = Retrieval()  # one index of the published wiki for every question this service answers
     api.state.retrieval = retrieval
 
-    async def answer(question, history):
+    async def answer(question, history, request=None):
         """Answers as the page and the Feishu bot are answered: the question's events one after
         another on this loop, `queued` first when it has to wait its turn."""
         cfg = config()
@@ -329,13 +455,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 snapshot = replace(cfg, workspace=Path(tmp))
                 def pin():
                     with builds.view_lock:
-                        snapshot.wiki_dir.mkdir()
-                        pages = lint.load_wiki(cfg.wiki_dir)
-                        for name, value in pages.items():
-                            write_text(snapshot.wiki_dir / name, value)
+                        pages, version = audit.pin(cfg, snapshot.wiki_dir, decisions(cfg, request))
                         room = published_room(cfg)
                         rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return references(room), rid, pages, browse.revision(cfg.wiki_dir)
+                        return references(room), rid, pages, version
                 refs, rid, pages, version = await asyncio.to_thread(pin)
                 # The question's words are looked up in the wiki before the model is asked, off this
                 # loop. The index is kept from question to question, and built again only when what
@@ -379,14 +502,14 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     api.state.bot = bot
 
     @api.post("/api/query")
-    async def ask(body: Question):
+    async def ask(body: Question, request: Request):
         if not config().wiki_dir.is_dir():
             raise HTTPException(404, "wiki has not been built")
         history = clip_history([turn.model_dump() for turn in body.history],
                                config().qa_history_turns, config().qa_history_chars)
 
         async def events():
-            async for event in answer(body.question, history):
+            async for event in answer(body.question, history, request):
                 yield frame(event)
 
         return stream(events())

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { changeNames, type Change } from '../api';
 import { Layout, LayoutHeader, LayoutContent } from '@astryxdesign/core/Layout';
 import { VStack, HStack, StackItem } from '@astryxdesign/core/Stack';
 import { Grid } from '@astryxdesign/core/Grid';
@@ -797,6 +798,18 @@ export function RunsPage({
                     </VStack>
                   )}
 
+                  {detail.status === 'completed' && detail.report?.conflict_delta && (
+                    <VStack gap={2}>
+                      <Text weight="semibold">冲突审计 · {detail.report.issue_count} 个议题</Text>
+                      {!detail.report.base_revision ? <Text color="secondary">首次发布，已建立基线</Text> :
+                        <HStack gap={2} wrap="wrap">
+                          {(Object.keys(changeNames) as Change[]).map(key =>
+                            <Button key={key} size="sm" variant="secondary"
+                              label={changeNames[key] + ' ' + detail.report!.conflict_delta![key].length}
+                              href={'#/conflicts/' + key + '/' + encodeURIComponent(detail.report!.revision!)} />)}
+                        </HStack>}
+                    </VStack>
+                  )}
                   {detail.report?.lint_summary && (
                     <VStack gap={2}>
                       <Text type="label" weight="semibold" size="sm">

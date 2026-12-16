@@ -34,6 +34,8 @@ describe('the route kept in the address', () => {
       { tab: 'history', param: '1b2c3d' },
       { tab: 'query' },
       { tab: 'conflicts' },
+      { tab: 'conflicts', param: 'added/git:abcd1234/issue' },
+      { tab: 'conflicts', param: 'preview' },
       { tab: 'settings' },
     ];
     for (const route of routes) expect(parseRoute(formatRoute(route))).toEqual(route);

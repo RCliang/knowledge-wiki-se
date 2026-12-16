@@ -6,10 +6,14 @@ import argparse
 import asyncio
 import json
 import logging
+import tempfile
+from dataclasses import replace
+from uuid import uuid4
 import sys
 from pathlib import Path
 
-from . import lint, preprocess, prompts, query, search
+from . import audit, browse, lint, preprocess, prompts, query, search
+from .storage import read_json, write_json
 from .config import load_config
 from .pipeline import Pipeline, PipelineAborted, default_client_factory
 from .vision import Vision
@@ -64,20 +68,33 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "build":
+        before = (read_json(cfg.runs_dir / args.resume / "audit-base.json") if args.resume
+                  else audit.current(cfg) if any(cfg.wiki_dir.rglob("*.md")) else None)
+        engine = Pipeline(cfg)
+        run_id = args.resume
+        if not run_id:
+            run_id = uuid4().hex
+            write_json(cfg.runs_dir / run_id / "audit-base.json", before)
         try:
             report = asyncio.run(
-                Pipeline(cfg).run(resume_run_id=args.resume, prepare_batches=not args.skip_batching)
+                engine.run(resume_run_id=args.resume, prepare_batches=not args.skip_batching, run_id=run_id)
             )
         except PipelineAborted as exc:
             print(f"ABORTED: {exc}", file=sys.stderr)
             return 2
+        if report.get("organized") and not report.get("lint_blocking"):
+            snap = audit.prepare(cfg, before, browse.revision(cfg.wiki_dir), cfg.wiki_dir, cfg.docs_dir.parent)
+            report.update(audit.report_for(snap))
+            write_json(cfg.runs_dir / run_id / "report.json", report)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if report.get("lint_blocking") else 0
 
     if args.cmd == "query":
-        leads = search.Retrieval().for_dir(cfg.wiki_dir, args.question) if cfg.qa_retrieve and cfg.wiki_dir.is_dir() \
-            else None
-        res = asyncio.run(query.ask(args.question, cfg, leads=leads))
+        with tempfile.TemporaryDirectory() as tmp:
+            pinned = replace(cfg, workspace=Path(tmp))
+            pages, version = audit.pin(cfg, pinned.wiki_dir)
+            leads = search.Retrieval().hits(version, pages, args.question) if cfg.qa_retrieve else None
+            res = asyncio.run(query.ask(args.question, pinned, leads=leads))
         if args.json:
             print(json.dumps({
                 "status": res.status,

@@ -35,6 +35,9 @@ export interface SourceRef {
   /** The sentence of the wiki that cites the document, when one was clicked: the viewer looks for the
    * passage it was written from. */
   quote?: string;
+  source_line?: number;
+  approximate?: boolean;
+  value?: string;
 }
 
 /** An earlier question and its answer, sent along with a follow-up question. */
@@ -78,7 +81,53 @@ export interface ConflictItem {
   sources: SourceRef[];
 }
 
+export const changeNames = { added: '+ 本次新增', changed: '证据变化', returned: '再次出现', removed: '− 已消除', missing: '本版未检出' };
+export const statusNames = { open: '待处理', acknowledged: '已确认', resolved: '已裁决' };
+export type Change = keyof typeof changeNames;
+export type Status = keyof typeof statusNames;
+export interface Decision {
+  status: Status;
+  related_issue?: string | null;
+  related_evidence?: string | null;
+  reason: string;
+  conclusion: string;
+  scope: string;
+}
+export interface Issue extends ConflictItem {
+  issue_id: string;
+  evidence_hash: string;
+  topic: string[];
+  status: Status;
+  change: Change | null;
+  occurrences: {path: string; line: number}[];
+  publications: {change: Change | 'baseline'; revision: string; at: string; evidence: string; rollback: boolean}[];
+  stale: boolean;
+  verified: boolean;
+  ambiguous: boolean;
+  seq: number;
+  history: (Decision & {seq: number; actor: string; at: string; revision: string; evidence: string})[];
+}
+export interface AuditReport {
+  revision: string;
+  decision_version: number;
+  mode: 'replay' | 'model' | 'retrieval';
+  checked: number;
+  unchecked: number;
+  skipped: number;
+  rows: {kind: 'new' | 'existing' | 'consistent' | 'change' | 'unknown'; title: string; claim: string; reason: string; sources: SourceRef[]}[];
+}
 export interface ConflictsResponse {
+  revision: string;
+  base_revision: string | null;
+  demo: boolean;
+  sample: string;
+  token_required: boolean;
+  rollback: boolean;
+  historical: boolean;
+  decision_version: number;
+  issues: Issue[];
+  summary: Record<Change, number>;
+  issue_count: number;
   count: number;
   items: ConflictItem[];
   escalations: string;
@@ -165,6 +214,10 @@ export interface RunDetail extends RunSummary {
     }>;
   } | null;
   report?: {
+    conflict_delta?: Record<Change, string[]>;
+    revision?: string;
+    base_revision?: string | null;
+    issue_count?: number;
     run_id?: string;
     batches_expected?: number;
     batches_extracted?: number;
@@ -258,7 +311,18 @@ export const api = {
 
   getWikiRevision: () => request<{ revision: string }>('/api/wiki/revision'),
 
-  getConflicts: () => request<ConflictsResponse>('/api/wiki/conflicts'),
+  getConflicts: (revision?: string) => request<ConflictsResponse>('/api/wiki/conflicts' +
+    (revision ? '?revision=' + encodeURIComponent(revision) : '')),
+
+  decide: (issue: Issue, revision: string, decision: Decision, token: string) =>
+    request('/api/wiki/conflicts/' + issue.issue_id + '/events', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? {Authorization: 'Bearer ' + token} : {}) },
+      body: JSON.stringify({...decision, revision, evidence_hash: issue.evidence_hash, seq: issue.seq}),
+    }),
+
+  preview: (text: string, replay: boolean, retrieve_only: boolean, signal: AbortSignal) =>
+    request<AuditReport>('/api/audits/preview', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text, replay, retrieve_only}), signal}),
 
   getWikiPage: (path: string) =>
     request<WikiPageData>(`/api/wiki/page/${path.split('/').map(encodeURIComponent).join('/')}`),

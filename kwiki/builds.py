@@ -10,7 +10,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import worktree
+from . import audit, worktree
 from .config import Config
 from .incremental import IncrementalPipeline, doc_changes
 from .pipeline import Pipeline, default_client_factory
@@ -206,10 +206,13 @@ class Builds:
                              git_snapshots=False, abort_on_analyzer_failure=True)
         wiki, run_id = cfg.wiki_dir, job["run_id"]
         with self.view_lock:
-            head = worktree.initialize(wiki)
+            head = audit.initialize(cfg)
         # A crash between the fast-forward and the terminal status write is recoverable.
         if worktree.corpus_id(wiki) == run_id:
             job["commit"] = head
+            snap = audit.current(cfg)
+            report = read_json(folder / "report.json", {})
+            write_json(folder / "report.json", {**report, **audit.report_for(snap)})
             if (staged.wiki_dir / ".git").exists():
                 worktree.git(wiki, "worktree", "remove", str(staged.wiki_dir.resolve()))
             return
@@ -282,9 +285,13 @@ class Builds:
         worktree.git(staged.wiki_dir, "commit", "--allow-empty", "-m", f"{job['label']}: {job['mode']} ({counts})",
                      "-m", f"Kwiki-Run: {run_id}")
         commit = worktree.git(staged.wiki_dir, "rev-parse", "HEAD")
+        # Index the candidate by immutable commit before publishing. Readers follow HEAD only.
+        before = audit.current(cfg) if previous_id or any(wiki.rglob("*.md")) else None
+        snap = audit.prepare(cfg, before, "git:" + commit, staged.wiki_dir, staged.docs_dir.parent, run_id)
         with self.view_lock:
             worktree.publish(wiki, head, commit)
         job["commit"] = commit
+        write_json(folder / "report.json", {**report, **audit.report_for(snap)})
         event({"type": "published", "commit": commit})
         worktree.git(wiki, "worktree", "remove", str(staged.wiki_dir.resolve()))
 

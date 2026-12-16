@@ -286,7 +286,8 @@ def tool_server(base: Base, questions: Questions) -> MCPServer:
     def read_wiki_page(path: Name) -> dict[str, Any]:
         return _took(base.page, path.strip())
 
-    @server.tool(description="列出知识库里口径不一的地方（带双方的出处）和高优风险清单。")
+    @server.tool(description="列出知识库冲突和风险。issues 为去重议题，含出处、处理状态和裁决历史，"
+                             "conflict_delta 是发布变化，count/items 为原始引用行。仅采纳仍有效的已裁决结论。")
     def list_conflicts() -> dict[str, Any]:
         return _took(base.conflicts)
 

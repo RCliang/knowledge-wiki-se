@@ -231,3 +231,93 @@ def test_a_failure_is_told_per_attempt_to_whoever_takes_them():
     # a disabled target is told nothing
     assert failure_summaries(facts, [target_of("off", FULL, enabled=False)], kb="kb",
                              run_id="run-9", attempt=2) == []
+
+
+# --- the queue of pending tellings -------------------------------------------------------------------
+
+from kwiki.notify import Message
+from kwiki.notify.delivery import CANCELLED, FAILED, PENDING, SENT, Queue, message_of
+
+
+def a_telling(event_id="pub:x", target="owner", kind="publish", **fields):
+    return Message(event_id=event_id, kind=kind, target_id=target,
+                   events=({"type": "conflict.added", "count": 2},), **fields)
+
+
+class Ticking:
+    def __init__(self, start=1000.0):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+
+import shutil
+import tempfile
+
+
+def test_a_telling_is_taken_once_and_stays_itself_across_a_restart():
+    clock = Ticking()
+    room = Path(tempfile.mkdtemp())
+    try:
+        queue = Queue(room, clock=clock)
+        taken = queue.put([a_telling()], "v1")
+        assert taken == ["pub:x"]
+        # the same telling again — a resend, a restart's second look — costs nothing
+        assert queue.put([a_telling()], "v1") == []
+        record, = queue.due()
+        assert (record.status, record.attempts, record.config_version) == (PENDING, 0, "v1")
+        assert record.message["events"] == [{"type": "conflict.added", "count": 2}]
+
+        # a restart is only the queue opened again: the telling stands as it was
+        queue.settled("pub:x")
+        again = Queue(room, clock=clock)
+        assert again.due() == []  # sent stays sent
+        (standing,) = again.recent()
+        assert standing.status == SENT and standing.event_id == "pub:x"
+        # and the message comes back as it went in
+        told = message_of(standing)
+        assert told.events == ({"type": "conflict.added", "count": 2},) and told.target_id == "owner"
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+def test_the_due_come_oldest_first_and_retries_wait_their_turn():
+    room = Path(tempfile.mkdtemp())
+    try:
+        clock = Ticking()
+        queue = Queue(room, clock=clock)
+        queue.put([a_telling("pub:a", "owner"), a_telling("pub:b", "ops")], "v1")
+        queue.retry("pub:a", "the platform was busy", 1030.0)  # 30 seconds later, the first backoff
+        queue.put([a_telling("pub:c", "ops")], "v1")
+        clock.now = 1010.0
+        due = [record.event_id for record in queue.due()]
+        assert due == ["pub:b", "pub:c"]  # the retried one waits for its turn; the rest, oldest first
+        (standing,) = [record for record in queue.due() if record.event_id == "pub:b"]
+        assert standing.attempts == 0  # the retry touched only the one it named
+        queue.settled("pub:b")
+        queue.settled("pub:c")  # the worker sent them
+        clock.now = 1030.0
+        assert [record.event_id for record in queue.due()] == ["pub:a"]
+        (a,) = queue.due()
+        assert a.last_error == "the platform was busy"
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+def test_giving_up_and_cancelling_end_the_trying_without_erasing_the_record():
+    room = Path(tempfile.mkdtemp())
+    try:
+        clock = Ticking()
+        queue = Queue(room, clock=clock)
+        queue.put([a_telling("fail:1", "ops", "failure"), a_telling("fail:2", "ops", "failure"),
+                   a_telling("pub:z", "owner")], "v1")
+        queue.given_up("fail:1", "永久错误：令牌被吊销")
+        counted = queue.cancel_for("ops")
+        assert counted == 1  # the given-up one is no longer pending; the other is taken out
+        standings = {record.event_id: record.status for record in queue.recent()}
+        assert standings == {"fail:1": FAILED, "fail:2": CANCELLED, "pub:z": PENDING}
+        (lost,) = [record for record in queue.recent() if record.event_id == "fail:1"]
+        assert "令牌被吊销" in lost.last_error  # the reason stays for the page to say
+    finally:
+        shutil.rmtree(room, ignore_errors=True)

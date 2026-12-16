@@ -412,3 +412,46 @@ async def test_a_saved_configuration_that_cannot_be_applied_is_rolled_back(tmp_p
         assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == was  # the file as it was
         assert connection.app_secret == "s"  # and the connection still on the old credentials
         assert (await api.get("/api/integrations/summary")).json()[0]["state"] == "connected"
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_standing_is_shown_field_by_field_with_its_sources(tmp_path):
+    """Each field says where its value comes from — the environment above the file above the
+    default — and whether the page may write it; the examples carry the token as a stand-in."""
+    app = running(tmp_path, ScriptedLLM(), public_url="https://kb.example.com",
+                  mcp_token="read-token-0123456789")
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        standing = (await api.get("/api/integrations/mcp")).json()
+        assert standing["endpoint"] == "/mcp" and standing["version"]
+        assert standing["read"] == {"configured": True, "source": "file", "editable": True}
+        assert standing["operate"] == {"configured": False, "source": "default", "editable": True}
+        assert standing["public_url"] == {"value": "https://kb.example.com", "source": "file",
+                                          "editable": True}
+        assert "Bearer <TOKEN>" in standing["examples"]["claude"]  # a stand-in, never a real one
+        assert standing["examples"]["cursor"].startswith("{")
+        assert "https://kb.example.com/mcp" in standing["examples"]["python"]
+
+
+@pytest.mark.asyncio
+async def test_a_field_the_environment_holds_is_read_only_on_the_page(tmp_path, monkeypatch):
+    """The environment overrides the file, so the page cannot write the field — it is shown as
+    held by the environment, and a form that names it is refused with 422."""
+    monkeypatch.setenv("KW_MCP_TOKEN", "from-the-environment")
+    monkeypatch.setenv("KW_PUBLIC_URL", "https://env.example.com")
+    app = running(tmp_path, ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        standing = (await api.get("/api/integrations/mcp")).json()
+        assert standing["read"] == {"configured": True, "source": "env", "editable": False}
+        assert standing["public_url"]["source"] == "env" and not standing["public_url"]["editable"]
+        version = (await api.get("/api/config")).json()  # hmm — the version is not shown here
+        refused = await api.put("/api/integrations/mcp", json={"role": "read",
+                                                               "value": "typed-over-012345678"})
+        assert refused.status_code == 422 and "环境变量" in refused.json()["detail"]
+        address = await api.put("/api/integrations/mcp", json={"public_url": "https://typed.example.com"})
+        assert address.status_code == 422 and "KW_PUBLIC_URL" in address.json()["detail"]
+        # an untouched field still writes as before: the operate token is the file's to hold
+        made = await api.put("/api/integrations/mcp", json={"version": standing["version"],
+                                                            "role": "operate", "generate": True})
+        assert made.status_code == 200

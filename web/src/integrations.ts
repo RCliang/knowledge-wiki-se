@@ -25,6 +25,11 @@ export function stateVariant(state: ChannelStanding['state']): string {
   }[state];
 }
 
+/** How a field's source reads, in the words of the page. */
+export function sourceShown(source: 'env' | 'file' | 'default'): string {
+  return { env: '环境变量 · 只读', file: '配置文件', default: '未设置' }[source];
+}
+
 /** The MCP tools' standing, in the four ways it can be: closed, read alone, operate alone, or both
  * tokens named. */
 export function mcpStanding(read: boolean, operate: boolean): { label: string; variant: string } {

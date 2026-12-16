@@ -27,6 +27,7 @@ from .bot import FeishuBot
 from .channels import ChannelManager, ConversationHub, adapter_for
 from .channels import settings as channel_settings
 from .channels.base import AdapterStatus
+from .channels.formatting import cleaned
 from .builds import Builds, recency
 from .config import load_config
 from .incremental import doc_changes
@@ -594,6 +595,45 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         generate: bool = False
         clear: bool = False
 
+    def _field_source(name: str, env_name: str) -> dict:
+        """How one named field takes its value — the environment above the file above the default —
+        and whether the page may write it: a field the environment holds is read-only here, for a
+        page's writing it could never take effect."""
+        if os.environ.get(env_name) is not None:
+            return {"source": "env", "editable": False}
+        written = yaml.safe_load(raw_text())
+        written = written if isinstance(written, dict) else {}
+        return {"source": "file" if name in written else "default", "editable": True}
+
+    def _mcp_examples(base: str) -> dict:
+        """The copy-and-paste examples for a caller, with the token a stand-in: the page fills the
+        real one only when it has just been made."""
+        url = f"{base}/mcp" if base else "/mcp"
+        return {
+            "cursor": json.dumps({"mcpServers": {"kwiki": {
+                "url": url, "headers": {"Authorization": "Bearer <TOKEN>"}}}}, ensure_ascii=False, indent=2),
+            "claude": f'claude mcp add --transport http kwiki {url} --header "Authorization: Bearer <TOKEN>"',
+            "python": ('import requests\n\nreply = requests.post(' + json.dumps(url) + ',\n'
+                       '    headers={"Authorization": "Bearer <TOKEN>"},\n'
+                       '    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})'),
+        }
+
+    @api.get("/api/integrations/mcp")
+    def get_mcp(actor=Depends(maintainer)):
+        """How the MCP tools stand, field by field: which value each takes, from where, and whether
+        the page may write it. A field the environment holds is shown as read-only; the examples
+        carry the token as a stand-in, never a real one."""
+        cfg = config()
+        return {
+            "version": version_of(raw_text()),
+            "endpoint": "/mcp",
+            "public_url": {"value": cfg.public_url, **_field_source("public_url", "KW_PUBLIC_URL")},
+            "read": {"configured": bool(cfg.mcp_token), **_field_source("mcp_token", "KW_MCP_TOKEN")},
+            "operate": {"configured": bool(cfg.mcp_operate_token),
+                        **_field_source("mcp_operate_token", "KW_MCP_OPERATE_TOKEN")},
+            "examples": _mcp_examples(cleaned(cfg.public_url)),
+        }
+
     @api.put("/api/integrations/mcp")
     async def save_mcp(body: McpForm, response: Response, actor=Depends(maintainer)):
         """Sets, makes, turns or takes out an MCP token, and names where the tools are reached. A
@@ -619,6 +659,11 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             changes = {}
         if body.public_url is not None:
             changes["public_url"] = body.public_url
+        held = {"mcp_token": "KW_MCP_TOKEN", "mcp_operate_token": "KW_MCP_OPERATE_TOKEN",
+                "public_url": "KW_PUBLIC_URL"}
+        for field, env_name in held.items():
+            if field in changes and os.environ.get(env_name) is not None:
+                raise HTTPException(422, f"{field} 由环境变量 {env_name} 提供，页面不可修改；请在部署侧调整")
         content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
                               "save", "mcp")
         if made is not None:

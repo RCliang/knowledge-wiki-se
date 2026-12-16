@@ -316,6 +316,25 @@ export interface ChannelForm {
   allowed_channels?: string[] | null;
 }
 
+/** How one MCP field stands: which value it takes, from where — the environment above the file
+ * above the default — and whether the page may write it at all. */
+export interface McpField {
+  configured?: boolean;
+  value?: string;
+  source: 'env' | 'file' | 'default';
+  editable: boolean;
+}
+
+/** The MCP tools' standing, field by field, with the copy-and-paste examples. */
+export interface McpStanding {
+  version: string;
+  endpoint: string;
+  public_url: McpField & { value: string };
+  read: McpField;
+  operate: McpField;
+  examples: { cursor: string; claude: string; python: string };
+}
+
 /** What the MCP form sends: a token set by hand, made anew, or taken out — by its role — and the
  * address the tools are reached at. */
 export interface McpForm {
@@ -523,6 +542,9 @@ export const api = {
 
   /** How every channel stands and what it runs on, for whoever keeps the service. */
   getIntegrations: () => request<IntegrationsDetail>('/api/integrations'),
+
+  /** How the MCP tools stand, field by field: sources, editability, examples with a stand-in token. */
+  getMcp: () => request<McpStanding>('/api/integrations/mcp'),
 
   /** Saves a channel's declared fields as the form says them. */
   saveChannel: (name: string, form: ChannelForm) =>

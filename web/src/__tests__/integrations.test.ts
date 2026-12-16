@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChannelMetrics, ChannelStanding } from '../api';
-import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, shownState, slackManifest, stateVariant } from '../integrations';
+import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, shownState, slackManifest, sourceShown, stateVariant } from '../integrations';
 
 const quiet: ChannelMetrics = {
   started_at: 0, taken: 0, answered: 0, failed: 0, refused: 0, busy: 0, delivery_failures: 0,
@@ -103,5 +103,13 @@ describe('what a channel form sends', () => {
     const manifest = JSON.parse(slackManifest(['T1'], ['C01']));
     expect(manifest.settings.socket_mode_enabled).toBe(true);
     expect(manifest.oauth_config.scopes).toContain('chat:write');
+  });
+});
+
+describe('how a field\'s source reads', () => {
+  it('says the three places a value can come from, in the words of the page', () => {
+    expect(sourceShown('env')).toBe('环境变量 · 只读');
+    expect(sourceShown('file')).toBe('配置文件');
+    expect(sourceShown('default')).toBe('未设置');
   });
 });

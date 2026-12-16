@@ -9,21 +9,37 @@ import { Spinner } from '@astryxdesign/core/Spinner';
 import { useToast } from '@astryxdesign/core/Toast';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
-import { api, type ChannelStanding, type IntegrationsDetail } from '../api';
-import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, slackManifest, shownState, stateVariant } from '../integrations';
+import { api, type ChannelStanding, type IntegrationsDetail, type McpStanding } from '../api';
+import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, slackManifest, shownState, sourceShown, stateVariant } from '../integrations';
 
 /** The MCP card: the tools' standing, its tokens and public address, and the examples a caller
- * copies to reach them. A token made here is shown once — this answer alone. */
-function McpCard({ detail, onSaved }: { detail: IntegrationsDetail; onSaved: () => void }) {
+ * copies to reach them. A token made here is shown once — this answer alone. Each field says
+ * where it takes its value from, and one the environment holds is read-only here. */
+function McpCard({ onSaved }: { onSaved: () => void }) {
   const showToast = useToast();
-  const [publicUrl, setPublicUrl] = useState(detail.mcp.public_url);
+  const [detail, setDetail] = useState<McpStanding | null>(null);
+  const [publicUrl, setPublicUrl] = useState('');
   const [role, setRole] = useState<'read' | 'operate' | ''>('');
   const [handSet, setHandSet] = useState('');
   const [working, setWorking] = useState(false);
   const [made, setMade] = useState<string | null>(null);
 
-  const endpoint = mcpEndpoint(detail.mcp.public_url, typeof window === 'undefined' ? '' : window.location.origin);
-  const standing = mcpStanding(detail.mcp.read, detail.mcp.operate);
+  const load = useCallback(async () => {
+    try {
+      const standing = await api.getMcp();
+      setDetail(standing);
+      setPublicUrl(standing.public_url.value);
+    } catch (err) {
+      showToast({ type: 'error', body: err instanceof Error ? err.message : String(err) });
+    }
+  }, [showToast]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  if (!detail) return null;
+  const endpoint = mcpEndpoint(detail.public_url.value, typeof window === 'undefined' ? '' : window.location.origin);
+  const standing = mcpStanding(Boolean(detail.read.configured), Boolean(detail.operate.configured));
   const examples = mcpExamples(endpoint.url, made ?? undefined);
 
   const run = async (form: Parameters<typeof api.saveMcp>[0], said: string) => {
@@ -32,6 +48,7 @@ function McpCard({ detail, onSaved }: { detail: IntegrationsDetail; onSaved: () 
       const reply = await api.saveMcp(form);
       setMade(reply.token ?? null);
       showToast({ body: said });
+      await load();
       onSaved();
     } catch (err) {
       showToast({ type: 'error', body: err instanceof Error ? err.message : String(err) });
@@ -47,9 +64,14 @@ function McpCard({ detail, onSaved }: { detail: IntegrationsDetail; onSaved: () 
         <Badge label={standing.label} variant={standing.variant as 'neutral'} />
       </HStack>
       <Text size="sm" color="secondary">
-        知识库作为 MCP 工具（{detail.mcp.endpoint}）供机器人、智能体与工作流调用。只读令牌可提问与阅读；运维令牌还可构建与同步。
+        知识库作为 MCP 工具（{detail.endpoint}）供机器人、智能体与工作流调用。只读令牌可提问与阅读；运维令牌还可构建与同步。
         两者均不授予渠道管理权。
       </Text>
+      <HStack gap={2} vAlign="center" wrap="wrap">
+        <Badge label={`只读令牌：${sourceShown(detail.read.source)}`} variant="neutral" />
+        <Badge label={`运维令牌：${sourceShown(detail.operate.source)}`} variant="neutral" />
+        <Badge label={`public_url：${sourceShown(detail.public_url.source)}`} variant="neutral" />
+      </HStack>
 
       <HStack gap={2} vAlign="center" wrap="wrap">
         <select
@@ -71,9 +93,13 @@ function McpCard({ detail, onSaved }: { detail: IntegrationsDetail; onSaved: () 
       </HStack>
       <TextArea label="手工输入令牌值（至少 8 位，无空格）" value={handSet} onChange={setHandSet} rows={1}
                 isLabelHidden hasSpellCheck={false} />
-      <TextArea label="public_url（站外链接的基地址）" value={publicUrl} onChange={setPublicUrl} rows={1} hasSpellCheck={false} />
-      <Button label="保存 public_url" size="sm" isDisabled={publicUrl === detail.mcp.public_url || working}
-              onClick={() => run({ version: detail.version, public_url: publicUrl }, 'public_url 已保存')} />
+      <TextArea label={`public_url（站外链接的基地址）${detail.public_url.editable ? '' : ' · 环境变量提供，只读'}`}
+                value={publicUrl} onChange={setPublicUrl} rows={1} hasSpellCheck={false}
+                isDisabled={!detail.public_url.editable} />
+      {detail.public_url.editable && (
+        <Button label="保存 public_url" size="sm" isDisabled={publicUrl === detail.public_url.value || working}
+                onClick={() => run({ version: detail.version, public_url: publicUrl }, 'public_url 已保存')} />
+      )}
 
       {made && (
         <Banner status="info" title="新令牌（只显示这一次，关闭后无法再查看）" description={made} />
@@ -252,7 +278,7 @@ export function IntegrationsPanel({ isMaintainer = true }: { isMaintainer?: bool
 
   return (
     <VStack gap={5} maxWidth={860}>
-      <McpCard detail={detail} onSaved={load} />
+      <McpCard onSaved={load} />
       {detail.channels.map((standing) => (
         <ChannelCard key={standing.name} standing={standing} version={detail.version} onSaved={load} />
       ))}

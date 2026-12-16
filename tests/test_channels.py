@@ -1,10 +1,13 @@
 """The channels a question can arrive by: the shared protocol an adapter keeps, the hub that keeps
 questions in order and answers going out once, the manager that starts and stops connections, and
 the adapters themselves. Platforms are stood in for; the protocol is what is under test here."""
+import asyncio
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from kwiki.channels import (ADAPTERS, Adapter, AdapterStatus, DeliveryError, DeliveryHandle,
                             IncomingQuestion, PendingMessage, is_available)
@@ -68,12 +71,19 @@ def test_a_pending_message_names_what_the_reader_waits_through():
 
 class FakeAdapter:
     """An adapter in full, of no platform at all: what it is asked is kept, and what it answers is
-    named in advance. It stands for Feishu, Slack or a community adapter equally well."""
+    named in advance. It stands for Feishu, Slack or a community adapter equally well.
+
+    `answering` maps a message state to a `DeliveryError` to raise on its send; `update_failures`
+    maps "queued" / "answer" / "error" to a list of exceptions, each raised once, in order, before
+    the update goes through. `send_refusals` lists plain exceptions raised on send, one per call."""
 
     name = "fake"
 
-    def __init__(self, answering=None):
-        self.kept, self.answering = [], answering or {}
+    def __init__(self, answering=None, update_failures=None):
+        self.kept = []
+        self.refusals = {state: list(errors) for state, errors in (answering or {}).items()}
+        self.update_failures = {kind: list(errors) for kind, errors in (update_failures or {}).items()}
+        self.kept_answers, self.calls = [], []
 
     def is_available(self):
         return True
@@ -95,18 +105,30 @@ class FakeAdapter:
 
     async def send_pending(self, question, message):
         self.kept.append(("send", question.message_id, message.state))
-        if message.state in self.answering:
-            raise DeliveryError(self.answering[message.state])
+        refusals = self.refusals.get(message.state)
+        if refusals:
+            error = refusals.pop(0)
+            raise error if isinstance(error, DeliveryError) else DeliveryError(str(error), permanent=True)
         return DeliveryHandle(question.channel, question.tenant_id, question.installation_id,
-                              question.chat_id, f"om_{question.message_id}", generation=0)
+                              question.chat_id, question.message_id, generation=0)
+
+    async def _through(self, kind, handle):
+        self.calls.append(kind)
+        failures = self.update_failures.get(kind)
+        if failures:
+            raise failures.pop(0)
 
     async def update_queued(self, handle, message):
+        await self._through("queued", handle)
         self.kept.append(("queued", handle.message_id, message.ahead))
 
     async def update_answer(self, handle, answer):
+        await self._through("answer", handle)
         self.kept.append(("answer", handle.message_id))
+        self.kept_answers.append((handle.message_id, answer))
 
     async def update_error(self, handle, reason):
+        await self._through("error", handle)
         self.kept.append(("error", handle.message_id, reason))
 
 
@@ -192,3 +214,334 @@ def test_a_settled_decision_and_a_failed_answer_are_shown_as_what_they_are():
 def test_a_title_long_enough_to_name_a_room_is_cut_to_it():
     long = "这句话要长到超过一张卡片给标题留出的六十个字符位置才算数 " * 3
     assert len(title_of(long)) == 60 and title_of("短问题") == "短问题"
+
+
+# --- the hub ----------------------------------------------------------------------------------------
+
+from kwiki.channels import ConversationHub
+
+QUESTION = "读超时是多少？"
+
+
+def arrives(event_id, message=None, chat="oc_1", user="ou_alice", channel="feishu", kind="dm",
+            thread="", text=QUESTION):
+    """A question as an adapter hands it over."""
+    return IncomingQuestion(channel, "t1", "a1", chat, kind, user, event_id, message or f"om_{event_id}",
+                            text, thread_id=thread)
+
+
+class Scripted:
+    """The answer service, stood in for: the events each question is told to say, and a hold that
+    keeps an answer going until the test lets it end. What it was asked — question and history —
+    is kept, as the real service keeps its own."""
+
+    def __init__(self):
+        self.asked, self.scripts, self.holds = [], {}, {}
+
+    def script(self, question, events):
+        self.scripts[question] = events
+
+    def hold_on(self, question):
+        self.holds[question] = asyncio.Event()
+
+    def let_go(self, question):
+        self.holds.get(question, asyncio.Event()).set()
+
+    async def __call__(self, question, history, request=None):
+        self.asked.append((question, [dict(turn) for turn in history]))
+        for event in self.scripts.get(question, [{"type": "answer", "status": "ok", "text": f"answer to {question}"}]):
+            if event == "hold":
+                await self.holds.setdefault(question, asyncio.Event()).wait()
+                continue
+            yield event
+
+
+_waits = []
+
+
+async def _no_wait(seconds):
+    _waits.append(seconds)
+
+
+def taken(scripted, adapter, *, authorize=None, queue_limit=16, per_conversation_limit=3,
+          limits=lambda: (5, 20_000), retries=3, backoff=0.0, clock=lambda: 0.0):
+    """A hub on the scripted service and the fake adapter, with no waits and a clock that stands
+    still, as a test needs."""
+    return ConversationHub(scripted, authorize=authorize, limits=limits, queue_limit=queue_limit,
+                           per_conversation_limit=per_conversation_limit, retries=retries,
+                           backoff=backoff, clock=clock, sleep=_no_wait)
+
+
+@pytest.mark.asyncio
+async def test_a_question_is_answered_with_one_card_that_is_finished():
+    scripted, adapter = Scripted(), FakeAdapter()
+    scripted.script(QUESTION, [{"type": "queued", "ahead": 2}, {"type": "step_start"},
+                               {"type": "answer", "status": "ok", "text": "答案在这里"}])
+    hub = taken(scripted, adapter)
+    await hub.take(adapter, arrives("e_1"))
+    assert [step[:2] for step in adapter.kept] == [("send", "om_e_1"), ("queued", "om_e_1"),
+                                                   ("answer", "om_e_1")]
+    assert adapter.kept[0][2] == "looking" and adapter.kept[1][2] == 2
+    (message, answer), = adapter.kept_answers
+    assert answer["text"] == "答案在这里" and answer["steps"] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_event_the_platform_sends_again_is_answered_once():
+    """Feishu and Slack both send an event again when they are not sure it was taken: it costs one
+    answer and one card, however many times it arrives."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter)
+    first = asyncio.create_task(hub.take(adapter, arrives("e_1")))
+    await asyncio.sleep(0)  # the first has been taken in
+    again = asyncio.create_task(hub.take(adapter, arrives("e_1")))
+    await asyncio.gather(first, again)
+    assert scripted.asked == [(QUESTION, [])] and len(adapter.kept) == 2  # send + answer, once
+    # a resend after the end costs nothing either: the event is remembered as dealt with
+    await hub.take(adapter, arrives("e_1"))
+    assert len(scripted.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_question_not_ours_to_answer_is_dropped_without_a_word():
+    """Only a permitted person's private chat is answered by default: anything else is dropped, and
+    the drop is remembered, so a platform's resend of it costs nothing either."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter, authorize=lambda q: False)
+    await hub.take(adapter, arrives("e_1"))
+    await hub.take(adapter, arrives("e_1"))
+    assert scripted.asked == [] and adapter.kept == []
+
+
+@pytest.mark.asyncio
+async def test_two_conversations_are_answered_together_and_one_conversation_in_order():
+    """Questions of different conversations go together; questions of one conversation wait for
+    their earlier ones to end, and are read with what those earlier ones were answered."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter)
+    scripted.script("held", ["hold", {"type": "answer", "status": "ok", "text": "the held answer"}])
+    one = asyncio.create_task(hub.take(adapter, arrives("e_1", chat="oc_1", user="ou_a", text="held")))
+    await asyncio.sleep(0.05)  # the first is held mid-answer
+    other = asyncio.create_task(hub.take(adapter, arrives("e_2", chat="oc_2", user="ou_b", text="held")))
+    await asyncio.sleep(0.05)
+    assert [q for q, _ in scripted.asked] == ["held", "held"]  # both are being answered together
+    scripted.let_go("held")
+    await asyncio.gather(one, other)
+    assert [step for step in adapter.kept if step[0] == "answer"] == [
+        ("answer", "om_e_1"), ("answer", "om_e_2")]
+
+    # The same conversation's questions go one after another, in order of arrival.
+    scripted.asked.clear()
+    scripted.script("q1", ["hold", {"type": "answer", "status": "ok", "text": "a1"}])
+    scripted.script("q2", [{"type": "answer", "status": "ok", "text": "a2"}])
+    first = asyncio.create_task(hub.take(adapter, arrives("e_3", chat="oc_9", user="ou_z", text="q1")))
+    second = asyncio.create_task(hub.take(adapter, arrives("e_4", chat="oc_9", user="ou_z", text="q2")))
+    await asyncio.sleep(0.05)
+    assert [q for q, _ in scripted.asked] == ["q1"]  # q2 waits for q1 to end
+    scripted.let_go("q1")
+    await asyncio.gather(first, second)
+    assert [q for q, _ in scripted.asked] == ["q1", "q2"]
+    _, history = scripted.asked[-1]
+    assert history == [{"question": "q1", "answer": "a1"}]  # read in the context of what came before
+
+
+@pytest.mark.asyncio
+async def test_a_full_waiting_room_says_so_and_takes_nothing_more():
+    """The waiting room has bounds — one for everyone together, one for a single conversation.
+    Past either, the reader is told the service is busy, and no model is started for them."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter, queue_limit=1)
+    scripted.script("held", ["hold", {"type": "answer", "status": "ok", "text": "done"}])
+    answering = asyncio.create_task(hub.take(adapter, arrives("e_1", chat="oc_1", user="ou_a", text="held")))
+    await asyncio.sleep(0.05)  # the first is mid-answer, held there
+    same_chat = asyncio.create_task(hub.take(adapter, arrives("e_2", chat="oc_1", user="ou_a", text="later")))
+    other_chat = asyncio.create_task(hub.take(adapter, arrives("e_3", chat="oc_2", user="ou_b", text="later")))
+    await asyncio.sleep(0.05)
+    sent = [step for step in adapter.kept if step[0] == "send"]
+    assert [step[2] for step in sent] == ["looking", "busy"]  # the one answering; the 3rd refused
+    assert [q for q, _ in scripted.asked] == ["held"]  # the 2nd waits its turn, and has not been asked
+    scripted.let_go("held")
+    await asyncio.gather(answering, same_chat, other_chat)
+    assert [q for q, _ in scripted.asked] == ["held", "later"]  # the waiting one was answered after all
+    sent = [step for step in adapter.kept if step[0] == "send"]
+    assert [step[2] for step in sent] == ["looking", "busy", "looking"]  # its card came with its turn
+
+
+@pytest.mark.asyncio
+async def test_one_conversation_is_not_piled_up_without_end():
+    """A conversation may hold only so many questions at once: past that, the reader is told the
+    service is busy rather than left waiting behind a pile of their own earlier questions."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter, per_conversation_limit=1)
+    scripted.script("held", ["hold", {"type": "answer", "status": "ok", "text": "done"}])
+    answering = asyncio.create_task(hub.take(adapter, arrives("e_1", chat="oc_1", user="ou_a", text="held")))
+    await asyncio.sleep(0.05)
+    same_chat = asyncio.create_task(hub.take(adapter, arrives("e_2", chat="oc_1", user="ou_a", text="next")))
+    await asyncio.sleep(0.05)
+    sent = [step for step in adapter.kept if step[0] == "send"]
+    assert [step[2] for step in sent] == ["looking", "busy"]  # the one being answered, and the refusal
+    scripted.let_go("held")
+    await asyncio.gather(answering, same_chat)
+    assert [q for q, _ in scripted.asked] == ["held"]  # the refused one was never asked
+
+
+@pytest.mark.asyncio
+async def test_a_card_that_cannot_be_sent_stops_the_question():
+    """No card, no answer: the model is never started on the strength of a send that did not land.
+    The refusal is remembered, so a platform's resend does not start it either."""
+    scripted = Scripted()
+    adapter = FakeAdapter(answering={"looking": ["the platform would take no card"]})
+    hub = taken(scripted, adapter, retries=2)
+    await hub.take(adapter, arrives("e_1"))
+    assert scripted.asked == []
+    sends = [step for step in adapter.kept if step[0] == "send"]
+    assert len(sends) == 1  # a placeholder is sent once: the failure was final, so no retry
+    await hub.take(adapter, arrives("e_1"))
+    assert scripted.asked == [] and len(adapter.kept) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_placeholder_the_platform_would_not_take_yet_is_sent_again():
+    """A send refused for the moment — a rate limit, with the platform naming its own wait — is
+    tried again, and the answer goes ahead when one lands."""
+    scripted = Scripted()
+    adapter = FakeAdapter(answering={"looking": [DeliveryError("too many requests", retry_after=0.0)]})
+    hub = taken(scripted, adapter, retries=1)
+    await hub.take(adapter, arrives("e_1"))
+    sends = [step for step in adapter.kept if step[0] == "send"]
+    assert len(sends) == 2 and scripted.asked == [(QUESTION, [])]  # sent again, and answered
+    assert adapter.kept[-1][0] == "answer"
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_never_comes_or_fails_is_said_so_and_not_remembered():
+    """A model that gives no answer, or breaks on the way, ends as a failure on the card — and
+    never as a turn of the conversation, so a follow-up is not read in the context of a failure."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter)
+    scripted.script(QUESTION, [{"type": "step_start"}])  # the answer never came
+    await hub.take(adapter, arrives("e_1"))
+    assert adapter.kept[-1][:2] == ("error", "om_e_1") and "没有得到回答" in adapter.kept[-1][2]
+
+    scripted.script(QUESTION, [{"type": "error", "error": "the model endpoint is gone"}])
+    await hub.take(adapter, arrives("e_2"))
+    assert "model endpoint is gone" in adapter.kept[-1][2]
+
+    scripted.script(QUESTION, [{"type": "answer", "status": "failed", "text": "", "error": "no answer"}])
+    await hub.take(adapter, arrives("e_3"))
+    assert "no answer" in adapter.kept[-1][2]
+
+    scripted.script(QUESTION, ["hold"])
+    unbuilt = asyncio.create_task(hub.take(adapter, arrives("e_4")))
+    await asyncio.sleep(0.02)
+    hub.cancel_scope(("feishu", "t1", "a1"))
+    with pytest.raises(asyncio.CancelledError):
+        await unbuilt
+    scripted.let_go(QUESTION)
+    # nothing of the conversation survived: no failure ever became a turn of it
+    scripted.script("follow-up", [{"type": "answer", "status": "ok", "text": "ok"}])
+    scripted.asked.clear()
+    await hub.take(adapter, arrives("e_5"))
+    _, history = scripted.asked[0]
+    assert history == []
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_cannot_be_delivered_is_retried_not_reasked():
+    """The answer is had, and the card will not take it: what is retried is the delivery of the
+    answer as it was already computed — the question is never asked again, and the answer is
+    remembered once however many deliveries it takes."""
+    scripted = Scripted()
+    adapter = FakeAdapter(update_failures={"answer": [DeliveryError("too many requests")]})
+    hub = taken(scripted, adapter, retries=2)
+    await hub.take(adapter, arrives("e_1"))
+    assert adapter.calls.count("answer") == 2  # delivered on the second try
+    assert [step for step in adapter.kept if step[0] == "answer"] == [("answer", "om_e_1")]
+    assert len(scripted.asked) == 1  # and asked once only
+    (message, answer), = adapter.kept_answers
+    assert answer["text"] == "answer to 读超时是多少？"
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_past_all_retry_or_past_our_permission_ends_there():
+    """A delivery that cannot be mended — permanent, or past its retries — ends with a failure said
+    on the card and no more asking. A delivery whose question is no longer ours to answer is not
+    retried at all: the answer stays undelivered, and the reader is told nothing."""
+    scripted = Scripted()
+    permanent = FakeAdapter(update_failures={"answer": [DeliveryError("the bot was removed", permanent=True)]})
+    hub = taken(scripted, permanent, retries=3)
+    await hub.take(adapter := permanent, arrives("e_1"))
+    assert [("error", "om_e_1", "回答有了，但没能发出来。")] == [step for step in permanent.kept if step[0] == "error"]
+
+    scripted, gone = Scripted(), FakeAdapter(update_failures={"answer": [DeliveryError("rate limited")]})
+    allowed = {"e_1": True}
+    hub = taken(scripted, gone, retries=3, authorize=lambda q: allowed.pop(q.event_id, True))
+    await hub.take(gone, arrives("e_1"))
+    assert [step for step in gone.kept if step[0] == "error"] == []  # no longer ours: nothing sent
+    assert len(scripted.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_card_of_one_installation_is_never_answered_on_behalf_of_another():
+    """Two installations of one platform on one service are strangers to each other: the same event
+    id, even the same chat and user, is each installation's own to answer."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter)
+    first = asyncio.create_task(hub.take(adapter, arrives("e_1")))
+    await asyncio.sleep(0)
+    twin = IncomingQuestion("feishu", "t2", "a1", "oc_1", "dm", "ou_alice", "e_1", "om_e_1", QUESTION)
+    await asyncio.gather(first, hub.take(adapter, twin))
+    assert len(scripted.asked) == 2 and len(adapter.kept) == 4
+
+
+@pytest.mark.asyncio
+async def test_the_queue_updates_are_kept_down_to_one_a_while():
+    """A reader waiting their turn is told where they stand, but not at every step of everyone
+    else's: updates that come close together are held back to the first of them."""
+    scripted, adapter = Scripted(), FakeAdapter()
+    hub = taken(scripted, adapter, clock=lambda: 0.0)  # a clock that never moves: nothing is due
+    scripted.script(QUESTION, [{"type": "queued", "ahead": 3}, {"type": "queued", "ahead": 2},
+                               {"type": "queued", "ahead": 1}, {"type": "answer", "status": "ok", "text": "ok"}])
+    await hub.take(adapter, arrives("e_1"))
+    queued = [step for step in adapter.kept if step[0] == "queued"]
+    assert queued == [("queued", "om_e_1", 3)]  # the first said it; the rest were too close behind
+
+    class Ticking:
+        def __init__(self): self.now = 0.0
+        def __call__(self): return self.now
+
+    clock = Ticking()
+    scripted2, adapter2 = Scripted(), FakeAdapter()
+    hub2 = taken(scripted2, adapter2, clock=clock)
+    scripted2.script(QUESTION, [{"type": "queued", "ahead": 3}, "hold",
+                                {"type": "queued", "ahead": 2}, {"type": "answer", "status": "ok", "text": "ok"}])
+    task = asyncio.create_task(hub2.take(adapter2, arrives("e_1")))
+    await asyncio.sleep(0.05)  # the first place in line has been said, and the answer is held
+    clock.now += 5  # a while has passed: the next place in line is worth saying
+    scripted2.let_go(QUESTION)
+    await task
+    queued = [step for step in adapter2.kept if step[0] == "queued"]
+    assert [step[2] for step in queued] == [3, 2]
+
+
+def test_a_conversation_quiet_long_enough_is_let_go_of():
+    """A conversation idle past its while is let go of: a follow-up months later is read on its
+    own, without the context of turns that have gone stale."""
+    from kwiki.channels.hub import Conversations
+
+    class Ticking:
+        def __init__(self): self.now = 0.0
+        def __call__(self): return self.now
+
+    clock = Ticking()
+    talks = Conversations(idle=12 * 3600, clock=clock)
+    talks.remember(("oc_1", "ou_alice"), ("feishu", "t1", "a1"), "q", "a", 5)
+    assert talks.history(("oc_1", "ou_alice"), 5, 20_000) == [{"question": "q", "answer": "a"}]
+    clock.now += 13 * 3600
+    assert talks.history(("oc_1", "ou_alice"), 5, 20_000) == []
+    # another installation's quiet does not take this one's context with it
+    talks.remember(("oc_2", "ou_bob"), ("feishu", "t2", "a2"), "q2", "a2", 5)
+    talks.forget(("feishu", "t1", "a1"))
+    assert talks.history(("oc_2", "ou_bob"), 5, 20_000) == [{"question": "q2", "answer": "a2"}]
+    talks.forget(("feishu", "t2", "a2"))
+    assert talks.history(("oc_2", "ou_bob"), 5, 20_000) == []

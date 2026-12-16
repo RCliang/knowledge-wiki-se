@@ -834,3 +834,105 @@ async def test_the_feishu_connection_is_stopped_and_started_as_the_configuration
 
 def test_the_adapter_the_registry_names_is_the_feishu_one():
     assert adapter_for("feishu") is FeishuAdapter
+
+
+# --- what each channel is to do, as the configuration stands -----------------------------------------
+
+from kwiki.channels.settings import feishu, of, referenced, resolved, slack
+
+
+class Standing:
+    """A configuration, as the channels read one."""
+    def __init__(self, feishu_bot=False, channels=None, sync=None, public_url=""):
+        self.feishu_bot, self.channels = feishu_bot, channels or {}
+        self.sync, self.public_url = sync or {}, public_url
+
+
+def test_a_reference_is_resolved_only_when_it_is_a_complete_one():
+    env = {"FEISHU_APP_ID": "cli_x"}
+    assert resolved("${FEISHU_APP_ID}", env) == "cli_x"
+    assert resolved("${NOT_SET}", env) == ""
+    assert resolved("cli_plain", env) == "cli_plain"
+    assert resolved("prefix-${FEISHU_APP_ID}", env) == "prefix-${FEISHU_APP_ID}"  # not a complete one
+    assert referenced("${FEISHU_APP_ID}") == "FEISHU_APP_ID" and referenced("cli_x") == ""
+
+
+def test_the_feishu_switch_comes_in_its_order_and_a_new_false_never_falls_back():
+    # the environment above all, then the channel's own, then the old scalar — and a new false
+    # holds even against an old true
+    with_sync = dict(sync={"feishu": {"app_id": "cli_s", "app_secret": "sec_s"}})
+    assert feishu(Standing(feishu_bot=True, **with_sync))["enabled"] is True  # the old switch still works
+    assert feishu(Standing(channels={"feishu": {"enabled": False}}), {"KW_FEISHU_BOT": "true"})["enabled"] is False
+    assert feishu(Standing(feishu_bot=True, channels={"feishu": {"enabled": False}}))["enabled"] is False
+    assert feishu(Standing(feishu_bot=False, channels={"feishu": {"enabled": True}},
+                           sync={"feishu": {"app_id": "cli_s", "app_secret": "sec_s"}}),
+                  {})["enabled"] is True
+    # off by default, and the environment can turn it off as well as on
+    assert feishu(Standing(), {})["enabled"] is False
+    assert feishu(Standing(feishu_bot=True), {"KW_FEISHU_BOT": "false"})["enabled"] is False
+
+
+def test_feishu_credentials_are_its_own_pair_or_the_sync_pair_never_half_of_either():
+    own = feishu(Standing(channels={"feishu": {"app_id": "cli_m", "app_secret": "sec_m"},
+                                    "enabled": True},
+                          sync={"feishu": {"app_id": "cli_s", "app_secret": "sec_s"}}), {})
+    assert (own["app_id"], own["app_secret"]) == ("cli_m", "sec_m")  # its own, as a pair
+
+    reused = feishu(Standing(channels={"feishu": {"enabled": True}},
+                              sync={"feishu": {"app_id": "cli_s", "app_secret": "sec_s"}}), {})
+    assert (reused["app_id"], reused["app_secret"]) == ("cli_s", "sec_s")  # the sync pair, as sync reads it
+
+    mixed = feishu(Standing(channels={"feishu": {"enabled": True, "app_id": "cli_m"}}), {})
+    assert mixed["enabled"] is False and "成对" in mixed["problem"]
+
+    half_sync = feishu(Standing(channels={"feishu": {"enabled": True}},
+                                 sync={"feishu": {"app_id": "cli_s", "app_secret": ""}}), {})
+    assert half_sync["enabled"] is False and "成对" in half_sync["problem"]
+
+
+def test_an_enabled_feishu_channel_names_the_variable_it_cannot_read():
+    env = {}  # nothing set
+    given = feishu(Standing(channels={"feishu": {"enabled": True, "app_id": "${FEISHU_APP_ID}",
+                                                "app_secret": "${FEISHU_APP_SECRET}"}}), env)
+    assert given["enabled"] is False
+    assert given["problem"] == "环境变量 FEISHU_APP_ID、FEISHU_APP_SECRET 未设置"
+    assert given["app_id"] == ""  # the placeholder itself is never handed on
+
+    enabled = feishu(Standing(channels={"feishu": {"enabled": True, "app_id": "${FEISHU_APP_ID}",
+                                                   "app_secret": "${FEISHU_APP_SECRET}"}}),
+                     {"FEISHU_APP_ID": "cli_e", "FEISHU_APP_SECRET": "sec_e"})
+    assert enabled["enabled"] is True and (enabled["app_id"], enabled["app_secret"]) == ("cli_e", "sec_e")
+
+
+def test_slack_names_its_tokens_and_its_bounds():
+    base = slack(Standing(channels={"slack": {"enabled": True, "bot_token": "xoxb-1", "app_token": "xapp-1",
+                                              "allowed_workspaces": ["T1"]}}), {})
+    assert base["enabled"] is True and base["reply_scope"] == "dm"
+    assert base["allowed_workspaces"] == ["T1"] and base["allowed_channels"] == []
+
+    nothing = slack(Standing(channels={"slack": {"enabled": True}}), {})
+    assert nothing["enabled"] is False and "没有配置" in nothing["problem"]
+
+    one = slack(Standing(channels={"slack": {"enabled": True, "bot_token": "xoxb-1"}}), {})
+    assert one["enabled"] is False and "成对" in one["problem"]
+
+    no_workspaces = slack(Standing(channels={"slack": {"enabled": True, "bot_token": "xoxb-1",
+                                                       "app_token": "xapp-1"}}), {})
+    assert no_workspaces["enabled"] is False and "工作区不能为空" in no_workspaces["problem"]
+
+    mentions = slack(Standing(channels={"slack": {"enabled": True, "bot_token": "xoxb-1",
+                                                  "app_token": "xapp-1", "allowed_workspaces": ["T1"],
+                                                  "reply_scope": "dm_and_mention"}}), {})
+    assert mentions["enabled"] is False and "频道列表" in mentions["problem"]
+
+    unset = slack(Standing(channels={"slack": {"enabled": True, "bot_token": "${SLACK_BOT_TOKEN}",
+                                               "app_token": "${SLACK_APP_TOKEN}",
+                                               "allowed_workspaces": ["T1"]}}), {})
+    assert unset["enabled"] is False
+    assert unset["problem"] == "环境变量 SLACK_BOT_TOKEN、SLACK_APP_TOKEN 未设置"
+
+
+def test_the_settings_of_a_channel_no_one_knows_are_nothing():
+    assert of("teams", Standing()) == {}
+    assert of("feishu", Standing(feishu_bot=True,
+                                 sync={"feishu": {"app_id": "cli_s", "app_secret": "sec_s"}}), {})["enabled"] is True

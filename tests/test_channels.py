@@ -114,3 +114,81 @@ def test_an_adapter_keeps_the_protocol_without_a_platform():
     """The protocol is small enough to be kept whole by hand — no platform, no SDK, no connection:
     everything an adapter is asked, and everything it answers, in plain calls."""
     assert isinstance(FakeAdapter(), Adapter)  # structural: it keeps the whole protocol
+
+
+# --- what an answer looks like in a chat -------------------------------------------------------------
+
+from kwiki.channels import FormattedAnswer, cleaned, format_answer, title_of
+
+ANSWER = ("存在口径冲突：公司口径 2.24 亿美元 [source: doc-a | as-of: 2024-02-28]，"
+          "分析师口径 1.98 亿美元 [source: doc-b | as-of: 2024-05-14]。"
+          "详见 [[entities/order-service]]。")
+EVENT = {
+    "type": "answer", "status": "ok", "text": ANSWER,
+    "sources": [{"doc_slug": "doc-a", "title": "公司口径文档", "url": "https://docs.example.com/a"},
+                {"doc_slug": "doc-b", "title": "分析师纪要", "url": ""}],
+    "pages": ["entities/order-service.md"],
+    "conflicts": [{"issue_id": "i1", "topic": "营收口径", "text": "CONFLICT: 营收口径",
+                   "status": "open", "stale": False,
+                   "paths": ["entities/order-service.md", "escalations.md"],
+                   "sources": [{"doc_slug": "doc-a", "title": "公司口径文档"},
+                               {"doc_slug": "doc-b", "title": "分析师纪要"}]}],
+    "decisions": [],
+    "usage": {"seconds": 3.4},
+}
+
+
+def test_the_public_address_is_used_only_when_it_is_one_to_build_on():
+    assert cleaned("https://kb.example.com/") == "https://kb.example.com"
+    assert cleaned("http://kb.example.com/team") == "http://kb.example.com/team"
+    assert cleaned("kb.example.com") == ""            # no scheme: a name, not an address
+    assert cleaned("javascript:alert(1)") == ""       # not a page a link may open
+    assert cleaned("https://user:pass@kb.example.com") == ""
+    assert cleaned("") == ""
+
+
+def test_an_answer_is_shaped_what_a_chat_can_show():
+    shown = format_answer("营收口径是什么？", EVENT, public_url="https://kb.example.com/")
+    assert isinstance(shown, FormattedAnswer)
+    assert shown.title == "营收口径是什么？" and shown.state == "answered" and not shown.truncated
+    assert "[1]" in shown.body and "[2]" in shown.body and "**" not in shown.body
+    assert "[[" not in shown.body and "order-service" in shown.body  # the page is named, not linked
+    assert [(s.number, s.name, s.url) for s in shown.sources] == [
+        (1, "公司口径文档", "https://docs.example.com/a"), (2, "分析师纪要", "")]
+    assert [(p.name, p.url) for p in shown.pages] == [
+        ("order-service", "https://kb.example.com/#/wiki/entities/order-service.md")]
+    assert shown.pages_note == "查看当前版本"  # the link opens the wiki as it now stands
+    assert shown.conflicts == ["⚠️ 营收口径（order-service、escalations）：公司口径文档 与 分析师纪要"]
+    assert shown.decisions == [] and shown.seconds == 3.4
+
+
+def test_without_a_public_address_the_pages_are_named_and_not_linked():
+    shown = format_answer("营收口径是什么？", EVENT)
+    assert [(p.name, p.url) for p in shown.pages] == [("order-service", "")]
+    assert shown.pages_note == ""  # nothing is offered as openable, so nothing is marked current
+
+
+def test_a_long_answer_is_cut_and_what_matters_is_kept():
+    long_event = {**EVENT, "text": "很长的回答。" * 400}
+    shown = format_answer("营收口径是什么？", long_event, room=600)
+    assert shown.truncated and len(shown.body) < 800
+    assert "只放得下前面这一部分" in shown.body
+    # the conflicts, the decisions and the sources are kept whole: they are the reason to trust the rest
+    assert shown.conflicts and len(shown.conflicts[0]) > 10 and len(shown.sources) == 2
+
+
+def test_a_settled_decision_and_a_failed_answer_are_shown_as_what_they_are():
+    settled = format_answer("q", {**EVENT, "decisions": [
+        {"issue_id": "i1", "topic": "营收口径", "status": "resolved",
+         "paths": ["entities/order-service.md"], "sources": [],
+         "decision": {"status": "resolved", "conclusion": "采用公司口径", "reason": "评审记录"}}]})
+    assert settled.decisions == ["✅ 营收口径：采用公司口径（评审记录）"]
+    failed = format_answer("q", {**EVENT, "status": "failed", "text": "", "pages": [], "conflicts": []})
+    assert failed.state == "failed" and failed.body == ""
+    unanswered = format_answer("q", {**EVENT, "text": "知识库中未收录该问题。"})
+    assert unanswered.state == "unanswered"
+
+
+def test_a_title_long_enough_to_name_a_room_is_cut_to_it():
+    long = "这句话要长到超过一张卡片给标题留出的六十个字符位置才算数 " * 3
+    assert len(title_of(long)) == 60 and title_of("短问题") == "短问题"

@@ -32,5 +32,9 @@ def is_available(name: str) -> bool:
     return name in ADAPTERS
 
 
+from .formatting import FormattedAnswer, ShownPage, ShownSource, cleaned, format_answer, for_card, title_of
+
 __all__ = ["Adapter", "AdapterStatus", "DeliveryError", "DeliveryHandle", "IncomingQuestion",
-           "PendingMessage", "ReplyScope", "ADAPTERS", "adapter_for", "is_available"]
+           "PendingMessage", "ReplyScope", "ADAPTERS", "adapter_for", "is_available",
+           "FormattedAnswer", "ShownPage", "ShownSource", "cleaned", "format_answer", "for_card",
+           "title_of"]

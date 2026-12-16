@@ -321,3 +321,168 @@ def test_giving_up_and_cancelling_end_the_trying_without_erasing_the_record():
         assert "令牌被吊销" in lost.last_error  # the reason stays for the page to say
     finally:
         shutil.rmtree(room, ignore_errors=True)
+
+
+# --- the one who sends what the queue holds ------------------------------------------------------------
+
+from kwiki.channels import DeliveryError
+from kwiki.notify import Worker
+from kwiki.notify.delivery import CANCELLED, FAILED, PENDING, SENT
+
+
+def a_worker(queue, sent, standings, refresh=None, clock=None):
+    clock = clock or Ticking()
+    async def send(target, message):
+        sent.append((target.id, message))
+        if isinstance(sent, dict):  # hmm — replaced below
+            pass
+    return Worker(queue, send=send, standings=standings, refresh=refresh, when=clock), clock
+
+
+@pytest.mark.asyncio
+async def test_a_temporary_failure_waits_out_its_backoff_and_the_fourth_ends_it():
+    room = Path(tempfile.mkdtemp())
+    try:
+        clock = Ticking()
+        queue = Queue(room, clock=clock)
+        queue.put([a_telling()], "v1")
+        sent, tried = [], 0
+
+        async def refusing(target, message):
+            nonlocal tried
+            tried += 1
+            raise DeliveryError("the platform is busy")
+
+        standings = lambda: ([target_of("owner", FULL)], "v1")
+        worker = Worker(queue, send=refusing, standings=standings, when=clock)
+        await worker.pulse()  # the first try fails: 30 seconds to wait
+        (record,) = queue.recent()
+        assert (record.status, record.attempts, record.next_attempt) == (PENDING, 1, 1030.0)
+        clock.now = 1030.0
+        await worker.pulse()  # the second: two minutes
+        (record,) = queue.recent()
+        assert (record.attempts, record.next_attempt) == (2, 1150.0)
+        clock.now = 1150.0
+        await worker.pulse()  # the third: ten minutes
+        (record,) = queue.recent()
+        assert (record.attempts, record.next_attempt) == (3, 1750.0)
+        clock.now = 1750.0
+        await worker.pulse()  # the fourth failure ends the trying
+        (record,) = queue.recent()
+        assert record.status == FAILED and "the platform is busy" in record.last_error
+        assert tried == 4  # the initial try and three retries — no more
+
+        # a longer wait the platform itself asked for is honoured over the backoff
+        clock.now, queue.put([a_telling("pub:y")], "v1")
+        async def throttled(target, message):
+            raise DeliveryError("too many requests", retry_after=900.0)
+        worker = Worker(queue, send=throttled, standings=standings, when=clock)
+        await worker.pulse()
+        (record,) = [r for r in queue.recent() if r.event_id == "pub:y"]
+        assert record.next_attempt == 2650.0  # the platform's 15 minutes, not the backoff's 30 seconds
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_permanent_failure_ends_the_trying_at_once():
+    room = Path(tempfile.mkdtemp())
+    try:
+        clock = Ticking()
+        queue = Queue(room, clock=clock)
+        queue.put([a_telling()], "v1")
+
+        async def refused(target, message):
+            raise DeliveryError("the bot was removed from the chat", permanent=True)
+
+        worker = Worker(queue, send=refused,
+                        standings=lambda: ([target_of("owner", FULL)], "v1"), when=clock)
+        await worker.pulse()
+        (record,) = queue.recent()
+        assert record.status == FAILED and record.attempts == 1  # once, and done
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_telling_whose_target_was_withdrawn_or_moved_is_cancelled_not_failed():
+    room = Path(tempfile.mkdtemp())
+    try:
+        clock = Ticking()
+        queue = Queue(room, clock=clock)
+        queue.put([a_telling("pub:gone", "owner"), a_telling("pub:stopped", "ops"),
+                   a_telling("pub:moved", "hook"), a_telling("pub:kept", "watcher")], "v1")
+        sent = []
+
+        async def send(target, message):
+            sent.append(target.id)
+
+        from dataclasses import replace as amended
+        standings = lambda: ([target_of("watcher", FULL), target_of("ops", FULL, enabled=False),
+                              amended(target_of("hook", FULL), problem="凭据未配置")], "v1")
+        worker = Worker(queue, send=send, standings=standings, when=clock)
+        await worker.pulse()
+        by_id = {record.event_id: record.status for record in queue.recent()}
+        assert by_id == {"pub:gone": CANCELLED, "pub:stopped": CANCELLED,
+                         "pub:moved": CANCELLED, "pub:kept": SENT}
+        assert sent == ["watcher"]  # only the one still standing as it was made
+
+        # the targets moving under a new shape of configuration ends the waiting tellings too
+        queue.put([a_telling("pub:v2", "watcher")], "v1")
+        await Worker(queue, send=send, standings=lambda: ([target_of("watcher", FULL)], "v2"),
+                     when=clock).pulse()
+        (moved,) = [r for r in queue.recent() if r.event_id == "pub:v2"]
+        assert moved.status == CANCELLED and "配置已变更" in moved.last_error
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_message_gone_stale_while_waiting_is_told_as_it_now_stands():
+    room = Path(tempfile.mkdtemp())
+    try:
+        clock = Ticking()
+        queue = Queue(room, clock=clock)
+        queue.put([a_telling("pub:fresh", "owner"), a_telling("pub:stale", "owner")], "v1")
+        sent = []
+
+        async def send(target, message):
+            sent.append(message)
+
+        def refresh(message):
+            if message.event_id == "pub:stale":
+                return None  # what it had to say was settled while it waited
+            return message
+
+        worker = Worker(queue, send=send, standings=lambda: ([target_of("owner", FULL)], "v1"),
+                        refresh=refresh, when=clock)
+        await worker.pulse()
+        assert len(sent) == 1 and sent[0].event_id == "pub:fresh"
+        by_id = {record.event_id: record.status for record in queue.recent()}
+        assert by_id["pub:stale"] == CANCELLED  # not sent, not failed: nothing left to say
+        # the refresh runs only before the first send — a retried telling goes as it was made
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_picks_up_where_the_queue_stands():
+    room = Path(tempfile.mkdtemp())
+    try:
+        clock = Ticking()
+        queue = Queue(room, clock=clock)
+        queue.put([a_telling()], "v1")
+        queue.retry("pub:x", "the platform was busy", 1030.0)  # a try failed before the restart
+        clock.now = 1030.0
+
+        async def send(target, message):
+            pass
+
+        # the worker after the restart is only a worker on the same queue
+        again = Worker(queue, send=send, standings=lambda: ([target_of("owner", FULL)], "v1"),
+                       when=clock)
+        await again.pulse()
+        (record,) = queue.recent()
+        assert record.status == SENT  # the pending telling went out, on its due time
+    finally:
+        shutil.rmtree(room, ignore_errors=True)

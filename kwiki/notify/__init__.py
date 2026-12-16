@@ -4,6 +4,7 @@ built from records that already exist, by template."""
 from .events import Facts, failure_is_real, publication_facts
 from .settings import EVENTS, Target, config_version_of, serving, targets
 from .summaries import Message, failure_summaries, publish_summaries
+from .worker import Worker
 
-__all__ = ["EVENTS", "Facts", "Message", "Target", "config_version_of", "failure_is_real",
+__all__ = ["EVENTS", "Facts", "Message", "Target", "Worker", "config_version_of", "failure_is_real",
            "failure_summaries", "publication_facts", "publish_summaries", "serving", "targets"]

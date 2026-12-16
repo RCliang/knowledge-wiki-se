@@ -115,6 +115,13 @@ class Queue:
                        (CANCELLED, self._clock(), target, PENDING))
         return counted
 
+    def cancel(self, event_id: str, reason: str) -> None:
+        """One telling taken out of the queue — its target was withdrawn, or what it had to say
+        was settled while it waited. The record and the reason stay for the diagnostics."""
+        with self._db() as db, db:
+            db.execute("UPDATE deliveries SET status=?, last_error=?, updated_at=? WHERE event_id=?",
+                       (CANCELLED, reason, self._clock(), event_id))
+
     def recent(self, limit: int = 100) -> list[Record]:
         """The tellings as they stand, newest first: what the settings page shows of them."""
         with self._db() as db:

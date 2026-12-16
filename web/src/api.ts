@@ -260,6 +260,73 @@ export interface ConfigFile {
   text: string;
 }
 
+/** How one chat channel stands, as the integrations page shows it. */
+export interface ChannelStanding {
+  name: string;
+  enabled: boolean;
+  installed: boolean;
+  state: 'disabled' | 'connecting' | 'connected' | 'error' | 'missing_dependency';
+  detail: string;
+  sdk: boolean;
+  settings: Record<string, unknown>;
+  metrics: ChannelMetrics;
+}
+
+export interface ChannelMetrics {
+  started_at: number;
+  taken: number;
+  answered: number;
+  failed: number;
+  refused: number;
+  busy: number;
+  delivery_failures: number;
+  success_rate: number | null;
+  seconds_median: number | null;
+  seconds_p95: number | null;
+  last_received_at: number | null;
+  last_delivered_at: number | null;
+  recent_error: string;
+  answering: number;
+}
+
+/** The integrations as a whole, for the page that manages them. */
+export interface IntegrationsDetail {
+  version: string;
+  channels: ChannelStanding[];
+  mcp: { read: boolean; operate: boolean; public_url: string; endpoint: string };
+}
+
+/** One entrance and whether it stands, for the page that only asks questions. */
+export interface IntegrationsSummaryEntry {
+  name: string;
+  state: ChannelStanding['state'];
+}
+
+/** What a channel form sends: the fields it has, each optional — absent means untouched, the mask
+ * means kept, null takes the key out — and the version of the configuration as it was shown. */
+export interface ChannelForm {
+  version?: string;
+  enabled?: boolean | null;
+  app_id?: string | null;
+  app_secret?: string | null;
+  reply_scope?: string | null;
+  bot_token?: string | null;
+  app_token?: string | null;
+  allowed_workspaces?: string[] | null;
+  allowed_channels?: string[] | null;
+}
+
+/** What the MCP form sends: a token set by hand, made anew, or taken out — by its role — and the
+ * address the tools are reached at. */
+export interface McpForm {
+  version?: string;
+  public_url?: string | null;
+  role?: 'read' | 'operate' | null;
+  value?: string | null;
+  generate?: boolean;
+  clear?: boolean;
+}
+
 export interface StreamEvent {
   type: string;
   [key: string]: unknown;
@@ -449,4 +516,46 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
     }),
+
+  /** The integrations as they stand, for anyone who may ask a question: which entrances there
+   * are, and whether they stand. */
+  getIntegrationsSummary: () => request<IntegrationsSummaryEntry[]>('/api/integrations/summary'),
+
+  /** How every channel stands and what it runs on, for whoever keeps the service. */
+  getIntegrations: () => request<IntegrationsDetail>('/api/integrations'),
+
+  /** Saves a channel's declared fields as the form says them. */
+  saveChannel: (name: string, form: ChannelForm) =>
+    request<{ saved: boolean; state: string; connected: boolean; detail: string; version: string }>(
+      `/api/integrations/channels/${encodeURIComponent(name)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      },
+    ),
+
+  /** Checks a channel's configuration against its platform: nothing started, nothing sent. */
+  testChannel: (name: string) =>
+    request<{ name: string; state: string; detail: string }>(
+      `/api/integrations/channels/${encodeURIComponent(name)}/test`,
+      { method: 'POST' },
+    ),
+
+  /** Asks for a channel to be connected again as it is configured. */
+  reconnectChannel: (name: string) =>
+    request<{ reconnected: string }>(`/api/integrations/channels/${encodeURIComponent(name)}/reconnect`, {
+      method: 'POST',
+    }),
+
+  /** Sets, makes, turns or takes out an MCP token, and names where the tools are reached. */
+  saveMcp: (form: McpForm) =>
+    request<{ role?: string; token?: string; saved: boolean; read?: boolean; operate?: boolean; public_url?: string; version?: string }>(
+      '/api/integrations/mcp',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      },
+    ),
 };

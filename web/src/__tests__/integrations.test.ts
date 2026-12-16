@@ -1,0 +1,107 @@
+import { describe, expect, it } from 'vitest';
+import type { ChannelMetrics, ChannelStanding } from '../api';
+import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, shownState, slackManifest, stateVariant } from '../integrations';
+
+const quiet: ChannelMetrics = {
+  started_at: 0, taken: 0, answered: 0, failed: 0, refused: 0, busy: 0, delivery_failures: 0,
+  success_rate: null, seconds_median: null, seconds_p95: null, last_received_at: null,
+  last_delivered_at: null, recent_error: '', answering: 0,
+};
+
+const busy: ChannelMetrics = {
+  ...quiet, taken: 9, answered: 8, failed: 1, delivery_failures: 2, busy: 3, refused: 1,
+  success_rate: 0.8889, seconds_median: 0.4, seconds_p95: 21.7, answering: 2,
+  recent_error: 'Feishu would not take the card: 230027 no permission',
+};
+
+describe('how a standing is shown', () => {
+  it('says each state in the words of the page, and colours it', () => {
+    const states: ChannelStanding['state'][] = ['disabled', 'connecting', 'connected', 'error', 'missing_dependency'];
+    expect(states.map(shownState)).toEqual(['未启用', '连接中', '已连接', '连接失败', '未安装 SDK']);
+    expect(states.map(stateVariant)).toEqual(['neutral', 'blue', 'green', 'red', 'yellow']);
+  });
+
+  it('shows the MCP tools in one of their four ways', () => {
+    expect(mcpStanding(false, false).label).toBe('未配置（/mcp 关闭）');
+    expect(mcpStanding(true, false)).toEqual({ label: '仅只读令牌', variant: 'blue' });
+    expect(mcpStanding(false, true).label).toBe('仅运维令牌');
+    expect(mcpStanding(true, true)).toEqual({ label: '只读 + 运维令牌', variant: 'green' });
+  });
+});
+
+describe('what the metrics say', () => {
+  it('says there is nothing yet, when there is nothing', () => {
+    expect(metricLines(quiet)).toEqual(['暂无数据']);
+  });
+
+  it('counts and spans, without the empty parts', () => {
+    const lines = metricLines(busy);
+    expect(lines[0]).toBe('获准提问 9 · 成功 8 · 失败 1');
+    expect(lines[1]).toContain('成功率 89%');
+    expect(lines[1]).toContain('回答中位数 不到 1 秒');
+    expect(lines[1]).toContain('P95 22 秒');
+    expect(lines[1]).toContain('投递失败 2');
+    expect(lines[1]).toContain('繁忙拒绝 3');
+    expect(lines[1]).toContain('范围外 1');
+    expect(lines[1]).toContain('正在回答 2');
+    expect(lines[2]).toContain('最近错误：Feishu would not take the card');
+    // a quiet number is not said at all
+    expect(metricLines({ ...busy, busy: 0, refused: 0, delivery_failures: 0, answering: 0, recent_error: '' }).length).toBe(2);
+  });
+});
+
+describe('where the MCP tools are reached', () => {
+  it('prefers the public address the configuration names', () => {
+    expect(mcpEndpoint('https://kb.example.com/', 'http://localhost:5173'))
+      .toEqual({ url: 'https://kb.example.com/mcp', previewOnly: false });
+  });
+
+  it('falls back to where the page is being read, marked as no more than that', () => {
+    expect(mcpEndpoint('', 'http://localhost:5173/'))
+      .toEqual({ url: 'http://localhost:5173/mcp', previewOnly: true });
+  });
+
+  it('gives the three examples a caller copies, with the token it was given', () => {
+    const examples = mcpExamples('https://kb.example.com/mcp', 'tok-123');
+    expect(examples.cursor).toContain('"url": "https://kb.example.com/mcp"');
+    expect(examples.cursor).toContain('"Authorization": "Bearer tok-123"');
+    expect(examples.claude).toBe('claude mcp add --transport http kwiki https://kb.example.com/mcp --header "Authorization: Bearer tok-123"');
+    expect(examples.python).toContain('requests.post("https://kb.example.com/mcp"');
+    // a caller without a token yet is told to bring one
+    expect(mcpExamples('https://kb.example.com/mcp').python).toContain('<TOKEN>');
+  });
+});
+
+describe('what a channel form sends', () => {
+  it('names the fields each channel declares, in the order the card shows them', () => {
+    expect(fieldsOf('feishu').map((field) => field.key)).toEqual(['enabled', 'app_id', 'app_secret', 'reply_scope']);
+    expect(fieldsOf('slack').map((field) => field.key)).toEqual(
+      ['enabled', 'bot_token', 'app_token', 'reply_scope', 'allowed_workspaces', 'allowed_channels']);
+  });
+
+  it('sends only what was filled in, and the version rides along', () => {
+    const form = formOf('feishu', { enabled: true, app_id: 'cli_x', app_secret: '', reply_scope: 'p2p' },
+                        'v1', { app_secret: 's3cret' });
+    expect(form).toEqual({ version: 'v1', enabled: true, app_id: 'cli_x', reply_scope: 'p2p' });
+    // the untouched empty secret and the mask both stand for what is there: neither is sent
+    expect(form.app_secret).toBeUndefined();
+    const masked = formOf('feishu', { app_secret: MASK }, 'v1', { app_secret: 's3cret' });
+    expect(masked.app_secret).toBeUndefined();
+  });
+
+  it('splits a list as it is typed, and clears it only when it had one', () => {
+    const form = formOf('slack', { allowed_workspaces: 'T1, T2、T3', allowed_channels: '' }, 'v1',
+                        { allowed_workspaces: ['T9'], allowed_channels: ['C9'] });
+    expect(form.allowed_workspaces).toEqual(['T1', 'T2', 'T3']);
+    expect(form.allowed_channels).toBeNull(); // emptied, and it had one: the key goes
+    const untouched = formOf('slack', { allowed_channels: '' }, 'v1', {});
+    expect(untouched.allowed_channels).toBeUndefined(); // never had one: nothing is sent
+  });
+
+  it('the mask is spelled as the page shows it, and the manifest is JSON a Slack app takes', () => {
+    expect(MASK).toBe('********');
+    const manifest = JSON.parse(slackManifest(['T1'], ['C01']));
+    expect(manifest.settings.socket_mode_enabled).toBe(true);
+    expect(manifest.oauth_config.scopes).toContain('chat:write');
+  });
+});

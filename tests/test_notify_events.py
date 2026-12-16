@@ -252,6 +252,7 @@ class Ticking:
         return self.now
 
 
+import asyncio
 import shutil
 import tempfile
 
@@ -486,3 +487,122 @@ async def test_a_restart_picks_up_where_the_queue_stands():
         assert record.status == SENT  # the pending telling went out, on its due time
     finally:
         shutil.rmtree(room, ignore_errors=True)
+
+
+# --- the card in a direct message --------------------------------------------------------------------
+
+from kwiki.notify import FeishuSender, card_of
+
+
+def texts_of(cards: dict) -> list[str]:
+    return [part["content"] for part in cards["body"]["elements"] if part.get("tag") == "markdown"]
+
+
+def test_the_card_says_the_counts_and_carries_the_entries():
+    message = Message(event_id="pub:1", kind="publish", target_id="owner", revision="git:a83f27c",
+                      run_id="run-101", at="2026-12-16T09:30:00Z",
+                      events=({"type": "conflict.added", "count": 2},
+                              {"type": "decision.stale", "count": 1}),
+                      stale=({"issue_id": "i9", "topic": "支付重试上限", "seq": 4},),
+                      returned=1, removed=1, changed_documents=12)
+    cards = card_of(message, "https://kb.example.com")
+    assert cards["header"]["title"]["content"] == "知识库更新 · 2 条新增冲突、1 条裁决待复核"
+    assert cards["header"]["template"] == "blue"
+    said = "\n".join(texts_of(cards))
+    assert "本次更新 12 篇文档，已确认消除 1 条冲突，1 条冲突重新出现。" in said
+    assert "git:a83f27c · run-101 · 2026-12-16T09:30:00Z" in said
+    assert "[查看本次新增](https://kb.example.com/#/conflicts/added/git%3Aa83f27c)" in said
+    assert "[前往复核](https://kb.example.com/#/conflicts/all/live)" in said
+    assert "[查看构建报告](https://kb.example.com/#/runs/run-101)" in said
+    assert "**待复核**　支付重试上限（原裁决依据已变化，请对照最新原文）" in said
+
+
+def test_a_rollback_is_named_and_a_failure_says_what_stands():
+    rolled = Message(event_id="pub:2", kind="publish", target_id="owner", revision="git:rb1",
+                     rollback=True, events=({"type": "decision.stale", "count": 1},))
+    cards = card_of(rolled, "https://kb.example.com")
+    assert cards["header"]["title"]["content"] == "版本回滚 · 1 条裁决待复核"
+    assert cards["header"]["template"] == "orange"
+
+    failed = Message(event_id="fail:3", kind="failure", target_id="ops", run_id="run-9",
+                     attempt=2, at="2026-12-16T09:31:00Z",
+                     events=({"type": "build.failed", "count": 1},), error="目录检查未通过")
+    cards = card_of(failed, "https://kb.example.com")
+    assert cards["header"]["title"]["content"] == "构建未发布（第 2 次尝试）"
+    assert cards["header"]["template"] == "red"
+    said = "\n".join(texts_of(cards))
+    assert "本次构建未发布：目录检查未通过。" in said
+    assert "当前仍提供上次成功发布的知识。" in said
+    assert "[查看构建报告](https://kb.example.com/#/runs/run-9)" in said
+
+
+def test_without_an_address_the_card_spells_out_what_it_has_in_words():
+    message = Message(event_id="pub:4", kind="publish", target_id="owner", revision="git:abc",
+                      run_id="run-2", at="2026-12-16T09:30:00Z",
+                      events=({"type": "decision.stale", "count": 1},))
+    said = "\n".join(texts_of(card_of(message)))
+    assert "http" not in said and "查看" not in said  # no domain is guessed, no link is offered
+    assert "git:abc · run-2" in said  # the version and the run, in plain words
+
+
+def test_the_sender_sends_as_the_bots_own_client_keyed_by_the_telling():
+    import kwiki.bot as bots
+    sent = []
+
+    class Plain:
+        def __init__(self, app_id, app_secret):
+            self.app_id, self.app_secret = app_id, app_secret
+
+        async def send(self, cards, to, key=""):
+            sent.append((self.app_id, to, key, cards))
+            return "om_1"
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(bots, "LongConnection", Plain)
+    try:
+        message = Message(event_id="pub:5", kind="publish", target_id="owner",
+                          events=({"type": "conflict.added", "count": 1},))
+        sender = FeishuSender(lambda: ("cli_x", "s3cret"))
+        target = target_of("owner", FULL)
+
+        async def go():
+            await sender.send(target, message)
+
+        asyncio.run(go())
+    finally:
+        monkey.undo()
+    (app_id, to, key, cards), = sent
+    assert (app_id, to, key) == ("cli_x", "ou_owner", "pub:5")  # the telling's own id is the key
+    assert cards["header"]["title"]["content"] == "知识库更新 · 1 条新增冲突"
+
+
+def test_what_feishu_would_not_take_is_told_as_a_delivery_error():
+    import kwiki.bot as bots
+
+    class Refusing:
+        def __init__(self, app_id, app_secret):
+            pass
+
+        async def send(self, cards, to, key=""):
+            raise RuntimeError(f"Feishu would not take the card: {self.code} {self.msg}")
+
+    Refusing.code, Refusing.msg = "230027", "no permission"
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(bots, "LongConnection", Refusing)
+    try:
+        sender = FeishuSender(lambda: ("cli_x", "s"))
+        message = Message(event_id="pub:6", kind="publish", target_id="owner", events=())
+
+        async def go():
+            await sender.send(target_of("owner", FULL), message)
+
+        with pytest.raises(DeliveryError) as taken:
+            asyncio.run(go())
+        assert taken.value.permanent is True and "230027" in taken.value.reason
+
+        Refusing.code, Refusing.msg = "11232", "frequency limit"
+        with pytest.raises(DeliveryError) as taken:
+            asyncio.run(go())
+        assert taken.value.permanent is False  # a rate limit is worth waiting out
+    finally:
+        monkey.undo()

@@ -585,10 +585,14 @@ async def test_a_channel_is_started_stopped_and_reloaded_as_its_configuration_sa
     assert adapter.kept[0][:2] == ("start", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
     assert adapter.kept[0][2] == 1  # the first generation
 
-    # Saving the configuration again is a reload, in the channel's own order, onto a new
-    # generation: what belonged to the old connection can be told apart from the new one's.
+    # Saving the same configuration again leaves the connection alone, as the bot always has.
+    kept = len(adapter.kept)
     manager.apply("fake", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
-    assert adapter.kept[-1] == ("reload", {"enabled": True, "app_id": "cli_x", "app_secret": "s"}, 2)
+    assert len(adapter.kept) == kept
+    # A changed one is a reload, onto a new generation: what belonged to the old connection can
+    # be told apart from the new one's.
+    manager.apply("fake", {"enabled": True, "app_id": "cli_x", "app_secret": "s2"})
+    assert adapter.kept[-1] == ("reload", {"enabled": True, "app_id": "cli_x", "app_secret": "s2"}, 2)
 
     stopped = manager.apply("fake", {"enabled": False})
     assert (stopped.enabled, stopped.state) == (False, "disabled")

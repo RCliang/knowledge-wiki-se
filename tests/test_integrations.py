@@ -1,6 +1,7 @@
 """The integrations API and the wiring behind it: which chat channels serve the service, how they
 stand, what they run on, and how Feishu is routed between the channel and the compatibility bot."""
 import asyncio
+from pathlib import Path
 
 import httpx
 import pytest
@@ -8,7 +9,7 @@ import pytest
 import kwiki.bot as bots
 from kwiki.channels import AdapterStatus
 from kwiki.channels.feishu import FeishuAdapter
-from kwiki.server import MASK
+from kwiki.server import MASK, create_app
 
 from test_channels import Plugged, lark_event
 from test_feishu_bot import Idle, serving
@@ -183,3 +184,168 @@ async def test_a_question_that_cannot_be_answered_is_counted_as_a_failure(tmp_pa
         metrics = (await api.get("/api/integrations")).json()["channels"][0]["metrics"]
         assert (metrics["taken"], metrics["answered"], metrics["failed"]) == (1, 0, 1)
         assert "知识库还没有构建" in metrics["recent_error"]
+
+
+# --- saving through the forms, safely -----------------------------------------------------------------
+
+from kwiki.config import load_config
+
+
+@pytest.mark.asyncio
+async def test_a_form_saves_its_fields_and_the_comments_and_layout_stay(tmp_path, plugged):
+    settings = tmp_path / "config.yaml"
+    settings.write_text("# 服务的配置：这些注释在表单保存后要还在\nbatch_tokens: 60  # 每批的 token 数\n"
+                        f"workspace: {tmp_path / 'ws'}\n", encoding="utf-8", newline="\n")
+    app = create_app(settings, client_factory=lambda _: ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        version = (await api.get("/api/integrations")).json()["version"]
+        reply = await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "enabled": True, "app_id": "cli_x", "app_secret": "s3cret",
+            "reply_scope": "p2p"})
+        assert reply.status_code == 200 and reply.json()["state"] == "connected"
+        connection, = Plugged.made
+        assert (connection.app_id, connection.app_secret) == ("cli_x", "s3cret")
+        # the file grew the section as it is written, and the comments and layout of the rest stayed
+        raw = settings.read_text(encoding="utf-8")
+        assert raw.startswith("# 服务的配置：这些注释在表单保存后要还在\nbatch_tokens: 60  # 每批的 token 数\n")
+        assert "channels:\n  feishu:\n    enabled: true\n    app_id: cli_x\n    app_secret: s3cret\n    reply_scope: p2p\n" in raw
+        # the form is answered with the file's new version, and an old version is refused
+        assert (await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "enabled": False})).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_a_form_leaves_what_it_does_not_name_and_takes_out_what_it_names_null(tmp_path, plugged):
+    app = running(tmp_path, ScriptedLLM(), channels={"feishu": {"enabled": True, "app_id": "cli_x",
+                                                                "app_secret": "s3cret"}})
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        version = (await api.get("/api/integrations")).json()["version"]
+        reply = await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "app_secret": MASK, "reply_scope": "p2p"})
+        assert reply.status_code == 200
+        raw = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+        assert "app_secret: s3cret" in raw  # the mask kept what was there
+        assert "reply_scope: p2p" in raw and "enabled: true" in raw  # untouched fields untouched
+        # null takes the keys out; a channel still switched on without its credentials is refused
+        cleared = await api.put("/api/integrations/channels/feishu", json={
+            "version": (await api.get("/api/integrations")).json()["version"], "app_id": None,
+            "app_secret": None})
+        assert cleared.status_code == 422 and "没有配置" in cleared.json()["detail"]
+        # taken out with the switch, they go — and the channel stands down
+        reply = await api.put("/api/integrations/channels/feishu", json={
+            "version": (await api.get("/api/integrations")).json()["version"], "app_id": None,
+            "app_secret": None, "enabled": False})
+        assert reply.status_code == 200 and reply.json()["state"] == "disabled"
+        raw = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+        assert "app_id" not in raw and "app_secret" not in raw
+        # a field the channel has not declared is refused outright
+        assert (await api.put("/api/integrations/channels/feishu", json={
+            "version": (await api.get("/api/integrations")).json()["version"],
+            "allowed_workspaces": ["T1"]})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_form_with_a_stale_version_is_refused_not_written(tmp_path, plugged):
+    app = running(tmp_path, ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        stale = await api.put("/api/integrations/channels/feishu", json={
+            "version": "an-old-version", "enabled": True, "app_id": "cli_x", "app_secret": "s"})
+        assert stale.status_code == 409 and "刷新" in stale.json()["detail"]
+        assert Plugged.made == []  # nothing was written, nothing was connected
+        assert "channels" not in (tmp_path / "config.yaml").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_that_cannot_run_is_refused_with_its_reason(tmp_path, plugged):
+    app = running(tmp_path, ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        version = (await api.get("/api/integrations")).json()["version"]
+        half = await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "enabled": True, "app_id": "cli_x"})  # one of a pair
+        assert half.status_code == 422 and "成对" in half.json()["detail"]
+        broken = await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "enabled": "maybe"})
+        assert broken.status_code == 422
+        empty_workspaces = await api.put("/api/integrations/channels/slack", json={
+            "version": version, "enabled": True, "bot_token": "xoxb-tokens-1",
+            "app_token": "xapp-tokens-1"})
+        assert empty_workspaces.status_code == 422 and "工作区" in empty_workspaces.json()["detail"]
+        assert Plugged.made == []  # nothing started on the strength of what was refused
+
+
+@pytest.mark.asyncio
+async def test_a_token_made_here_is_said_once_and_takes_effect_at_once(tmp_path, plugged):
+    app = running(tmp_path, ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        version = (await api.get("/api/integrations")).json()["version"]
+        made = await api.put("/api/integrations/mcp", json={"version": version, "role": "read",
+                                                            "generate": True})
+        assert made.status_code == 200 and made.headers["cache-control"] == "no-store"
+        token = made.json()["token"]
+        assert len(token) == 64
+        raw = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+        assert f"mcp_token: {token}" in raw  # written for the service, spelled as it is
+        assert load_config(tmp_path / "config.yaml").mcp_token == token  # and in force at once
+        # said once: the integrations never show it, only that it is there
+        shown = (await api.get("/api/integrations")).json()["mcp"]
+        assert shown["read"] is True and token not in str(shown)
+        # one submission cannot become two: the same version again is refused
+        again = await api.put("/api/integrations/mcp", json={"version": version, "role": "read",
+                                                             "generate": True})
+        assert again.status_code == 409
+        # taken out, it closes what it opened — and the old token no longer opens it
+        out = await api.put("/api/integrations/mcp", json={
+            "version": (await api.get("/api/integrations")).json()["version"], "role": "read",
+            "clear": True})
+        assert out.status_code == 200 and out.json()["read"] is False
+        assert load_config(tmp_path / "config.yaml").mcp_token == ""
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        assert (await api.post("/mcp", json=rpc, headers=headers)).status_code == 404  # closed again
+
+
+@pytest.mark.asyncio
+async def test_a_hand_set_token_is_checked_as_the_file_is_saved(tmp_path, plugged):
+    app = running(tmp_path, ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        version = (await api.get("/api/integrations")).json()["version"]
+        weak = await api.put("/api/integrations/mcp", json={"version": version, "role": "read",
+                                                            "value": "short"})
+        assert weak.status_code == 422 and "at least 8" in weak.json()["detail"]
+        same = await api.put("/api/integrations/mcp", json={"version": version, "role": "operate",
+                                                            "value": "one-token-0123456789"})
+        assert same.status_code == 200
+        clash = await api.put("/api/integrations/mcp", json={
+            "version": (await api.get("/api/integrations")).json()["version"], "role": "read",
+            "value": "one-token-0123456789"})
+        assert clash.status_code == 422 and "must differ" in clash.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_mount_refuses_the_save_and_leaves_the_running_state_alone(tmp_path, plugged,
+                                                                                    monkeypatch):
+    app = running(tmp_path, ScriptedLLM())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        version = (await api.get("/api/integrations")).json()["version"]
+        settings = tmp_path / "config.yaml"
+        real = create_app.__globals__["write_text"]
+
+        def refusing(path, content):
+            if Path(path) == settings:  # the configuration's own mount is read-only
+                raise OSError("read-only file system")
+            return real(path, content)
+
+        import kwiki.server as serving
+        monkeypatch.setattr(serving, "write_text", refusing)
+        refused = await api.put("/api/integrations/channels/feishu", json={
+            "version": version, "enabled": True, "app_id": "cli_x", "app_secret": "s"})
+        assert refused.status_code == 422 and "cannot be written" in refused.json()["detail"]
+        assert Plugged.made == []  # the running state is unchanged
+        assert "channels" not in settings.read_text(encoding="utf-8")

@@ -508,7 +508,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                           "sdk": standing.installed,
                           "settings": _shown_settings(name, wanted),
                           "metrics": hub.tally(name).report() | {"answering": hub.in_flight(name)}})
-        return {"channels": shown, "mcp": _mcp_standing()}
+        return {"version": version_of(raw_text()), "channels": shown, "mcp": _mcp_standing()}
 
     def _shown_settings(name: str, wanted: dict) -> dict:
         """A channel's settings as a maintainer may read them: no secret, ever — a mask in its
@@ -525,6 +525,94 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         cfg = config()
         return {"read": bool(cfg.mcp_token), "operate": bool(cfg.mcp_operate_token),
                 "public_url": cfg.public_url, "endpoint": "/mcp"}
+
+    DECLARED = {"feishu": ("enabled", "app_id", "app_secret", "reply_scope"),
+                "slack": ("enabled", "bot_token", "app_token", "reply_scope",
+                          "allowed_workspaces", "allowed_channels")}
+
+    class ChannelForm(BaseModel):
+        """A channel's settings as a form brings them: the fields the channel has declared, each one
+        optional — absent means untouched, the mask means kept, and null takes the key out."""
+        version: str = ""
+        enabled: bool | None = None
+        app_id: str | None = None
+        app_secret: str | None = None
+        reply_scope: str | None = None
+        bot_token: str | None = None
+        app_token: str | None = None
+        allowed_workspaces: list[str] | None = None
+        allowed_channels: list[str] | None = None
+
+    @api.put("/api/integrations/channels/{name}")
+    async def save_channel(name: str, body: ChannelForm, actor=Depends(maintainer)):
+        """Saves a channel's declared fields as the form says them — into the file as it is written,
+        comments and all — and applies them, answering with what stands after: saved, applied,
+        connected or not. A field the form leaves out is untouched; the mask keeps what is there;
+        null takes the key out."""
+        if name not in DECLARED:
+            raise HTTPException(404, f"no channel named {name}")
+        named = set(body.model_fields_set) - {"version"}
+        unknown = named - set(DECLARED[name])
+        if unknown:
+            raise HTTPException(422, f"{'、'.join(sorted(unknown))} 不是 {name} 渠道声明的字段")
+        changes = {}
+        for field in DECLARED[name]:
+            if field not in body.model_fields_set:
+                continue
+            value = getattr(body, field)
+            if value == MASK:
+                continue  # the mask stands for what is there
+            changes[f"channels.{name}.{field}"] = value  # None takes the key out
+        content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
+                              "save", f"channel:{name}")
+        standing = channels.status_of(name)
+        return {"saved": True, "applied": True, "state": standing.state,
+                "connected": standing.state == "connected", "detail": standing.detail,
+                "version": version_of(content)}
+
+    class McpForm(BaseModel):
+        """The MCP tools' settings as a form brings them: a token set by hand, made anew, or taken
+        out — by the role it serves — and the address the tools are reached at."""
+        version: str = ""
+        public_url: str | None = None
+        role: Literal["read", "operate"] | None = None
+        value: str | None = None
+        generate: bool = False
+        clear: bool = False
+
+    @api.put("/api/integrations/mcp")
+    async def save_mcp(body: McpForm, response: Response, actor=Depends(maintainer)):
+        """Sets, makes, turns or takes out an MCP token, and names where the tools are reached. A
+        token made here is said once, in this answer alone — never cached, never shown again; the
+        version the form was shown is required, so one submission cannot become two."""
+        if body.role is None and body.public_url is None:
+            raise HTTPException(422, "named a role or a public_url")
+        made = None
+        if body.role is not None:
+            key = "mcp_token" if body.role == "read" else "mcp_operate_token"
+            if body.generate:
+                if not body.version:
+                    raise HTTPException(422, "生成令牌需带上表单的配置版本")
+                made = secrets.token_hex(32)
+                changes = {key: made}
+            elif body.clear:
+                changes = {key: None}
+            elif body.value is not None:
+                changes = {key: body.value}
+            else:
+                raise HTTPException(422, "set, generate or clear — one of them")
+        else:
+            changes = {}
+        if body.public_url is not None:
+            changes["public_url"] = body.public_url
+        content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
+                              "save", "mcp")
+        if made is not None:
+            response.headers["Cache-Control"] = "no-store"  # the token is said once, here alone
+            return {"role": body.role, "token": made, "saved": True}
+        standing = _mcp_standing()
+        return {"saved": True, "read": standing["read"], "operate": standing["operate"],
+                "public_url": standing["public_url"], "version": version_of(content)}
 
     @api.post("/api/integrations/channels/{name}/test")
     async def test_channel(name: str, actor=Depends(maintainer)):
@@ -811,27 +899,43 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         admin_log(config(), actor, "save", f"prompt:{name}", "saved")
         return get_prompt(name)
 
-    @api.get("/api/config")
-    def get_config(actor=Depends(maintainer)):
-        return {"text": masked(raw_text())}
+    def version_of(text: str) -> str:
+        """The version a form is checked against: what the file as it stands says, digested. It moves
+        with every save, so a stale form is refused rather than writing over what another saved."""
+        import hashlib
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
-    @api.put("/api/config")
-    async def save_config(body: ConfigFile, request: Request, actor=Depends(maintainer)):
-        cfg = config()
-        if demo(cfg):
+    def channel_problems(cfg) -> dict:
+        """What would keep a channel from running as the candidate configuration says — checked as
+        the candidate stands, with the routing rule as it runs: the compatibility bot holds Feishu
+        until a switch of the channel's own names it."""
+        problems = {}
+        for name in ("feishu", "slack"):
+            if name == "feishu" and (os.environ.get("KW_FEISHU_BOT") is None
+                                     and not (cfg.channels or {}).get("feishu")):
+                continue
+            wanted = channel_settings.of(name, cfg)
+            if wanted.get("problem"):
+                problems[name] = wanted["problem"]
+        return problems
+
+    def save_edited(content: str, actor, version: str | None, action: str, target: str) -> str:
+        """One configuration change, seen through: the version the form was shown is checked, the
+        candidate as a whole is validated, the file is written with a backup and an atomic replace,
+        and the running service is set on the new configuration — rolled back, file and all, when
+        applying fails, and the affected channels stood down when even the rollback fails. The raw
+        text and the channel forms come through here alike."""
+        if demo(config()):
             raise HTTPException(403, "演示工作区不可修改配置：请在部署侧复制一份自己的工作区")
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
         previous = raw_text()
+        if version is not None and version != version_of(previous):
+            raise HTTPException(409, "配置已被其它修改抢先，请刷新后重试")
         try:
-            content = with_secrets(body.text, previous)
             data = yaml.safe_load(content)
         except yaml.YAMLError as exc:
-            said = f"write the mask as '{MASK}', or type the secret over it" if UNQUOTED_MASK.search(body.text) \
-                else f"invalid YAML: {_yaml_error(exc)}"
-            raise HTTPException(422, said) from exc
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
+            raise HTTPException(422, f"invalid YAML: {_yaml_error(exc)}") from exc
         if not isinstance(data, dict):
             raise HTTPException(422, "the configuration must be a mapping, one `name: value` a line")
         old = yaml.safe_load(previous)
@@ -847,17 +951,57 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             candidate = Path(tmp) / "config.yaml"
             write_text(candidate, content)
             try:
-                validate_config(load_config(candidate))
+                as_candidate = load_config(candidate)
+                validate_config(as_candidate)
             except (TypeError, ValueError, AttributeError) as exc:
                 raise HTTPException(422, str(exc)) from exc
-        if content != previous:
+            for name, problem in channel_problems(as_candidate).items():
+                raise HTTPException(422, f"channels.{name}: {problem}")
+        if content == previous:
+            return content  # nothing changed: nothing is written, nothing is reconnected
+        try:
             if path.exists():  # the version being replaced is kept, and only the latest one
                 write_text(path.with_name(path.name + ".bak"), previous)  # as closed as the file, secrets included
             write_text(path, content)
-        scheduler.reconfigure()
-        bot.configure(**bot_settings())
-        apply_channels()
-        admin_log(cfg, actor, "save", "config", "saved")
+        except OSError as exc:
+            raise HTTPException(422, f"the configuration cannot be written here: {exc}") from exc
+        try:
+            scheduler.reconfigure()
+            bot.configure(**bot_settings())
+            apply_channels()
+        except Exception as exc:
+            outcome = "saved, applying failed, rolled back"
+            try:
+                write_text(path, previous)
+                scheduler.reconfigure()
+                bot.configure(**bot_settings())
+                apply_channels()
+            except Exception:
+                outcome = "saved, applying failed, channels stood down"  # the rollback itself would not take
+                for name in channels.channels():
+                    with contextlib.suppress(Exception):
+                        channels.apply(name, {"enabled": False})
+                log.exception("the saved configuration could not be applied, and the rollback failed")
+            admin_log(config(), actor, action, target, outcome)
+            raise HTTPException(503, f"配置已保存但未能应用（{exc}），已回滚并保持原运行状态") from exc
+        admin_log(config(), actor, action, target, "saved")
+        return content
+
+    @api.get("/api/config")
+    def get_config(actor=Depends(maintainer)):
+        return {"text": masked(raw_text())}
+
+    @api.put("/api/config")
+    async def save_config(body: ConfigFile, request: Request, actor=Depends(maintainer)):
+        if UNQUOTED_MASK.search(body.text):
+            raise HTTPException(422, f"write the mask as '{MASK}', or type the secret over it")
+        try:
+            content = with_secrets(body.text, raw_text())
+        except yaml.YAMLError as exc:
+            raise HTTPException(422, f"invalid YAML: {_yaml_error(exc)}") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        content = save_edited(content, actor, request.headers.get("if-match"), "save", "config")
         return {"text": masked(content)}
 
     def mcp_tokens():
@@ -984,6 +1128,128 @@ def _as_written(text, node):
     if node.start_mark.line == node.end_mark.line:
         return text.split("\n")[node.start_mark.line][node.start_mark.column:node.end_mark.column]
     return json.dumps(node.value, ensure_ascii=False)
+
+
+_PLAIN_SCALAR = re.compile(r"^[A-Za-z0-9_./:@${}<>-]+$")
+_AMBIGUOUS = {"true", "false", "null", "yes", "no", "on", "off", "~", ""}
+
+
+def _spelled(value) -> str:
+    """A value as YAML writes it: plain when a plain scalar can hold it, quoted when it cannot. A
+    list or a mapping is written as the flow form JSON gives, which YAML takes as it is."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str) and _PLAIN_SCALAR.match(value) and value.lower() not in _AMBIGUOUS:
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _place_to_add(mapping, text) -> tuple[int, int]:
+    """Where a missing key of a mapping is added: on the line after the mapping's last, at its
+    children's indentation. A document with nothing in it takes its first line; a mapping not in
+    block style cannot be added to in place."""
+    if mapping is None:
+        return len(text.split("\n")), 0
+    if not isinstance(mapping, yaml.MappingNode):
+        raise ValueError("the place to add it to is not a mapping: edit the file by hand")
+    if mapping.flow_style:
+        raise ValueError("the place to add it to is written as a flow mapping: edit the file by hand")
+    keys = [key for key, _ in mapping.value]
+    if not keys:
+        raise ValueError("the place to add it to is empty and shaped differently than a block:"
+                         " edit the file by hand")
+    after = max(value.end_mark.line for _, value in mapping.value)
+    return after + 1, keys[0].start_mark.column
+
+
+def _lines_of(tree: dict, indent: int) -> list[str]:
+    """A tree of fields as YAML lines: a parent holds its children under it, a leaf stands as one
+    line, and a value that is a list or a mapping is written as the flow form JSON gives."""
+    lines = []
+    for key, value in tree.items():
+        place = "  " * indent
+        if isinstance(value, dict) and value:
+            lines.append(f"{place}{key}:")
+            lines += _lines_of(value, indent + 1)
+        else:
+            spelled = _spelled(value)
+            lines.append(f"{place}{key}:" + (f" {spelled}" if spelled else ""))
+    return lines
+
+
+def set_fields(text, changes):
+    """`text`, a configuration as written, with each named field — `channels.feishu.enabled`,
+    `mcp_token` — changed in place: an existing key's value replaced where it stands, a missing key
+    added under its parents (the parents added with it when they are missing too, several missing
+    fields of one place added together), and None taking a key out — a key that is not there is
+    left alone. Comments, unknown fields and the layout of the rest are left as they were; a
+    structure too intricate to edit in place raises ValueError saying where to edit by hand."""
+    windows = "\r\n" in text  # a file written on Windows keeps the endings it was written with
+    text = text.replace("\r\n", "\n")
+    document = yaml.compose(text)
+    lines = text.split("\n")
+    edits = []    # one per change, applied from the last place in the file back
+    inserts = {}  # (line, column) -> the tree of fields to add there, merged
+
+    def add_missing(mapping, segments, value):
+        line, column = _place_to_add(mapping, text)
+        tree = inserts.setdefault((line, column), {})
+        for segment in segments[:-1]:
+            tree = tree.setdefault(segment, {})
+        tree[segments[-1]] = value
+
+    for path, change in changes.items():
+        segments = path.split(".")
+        mapping, at = document, 0
+        for step in segments[:-1]:
+            found = None
+            if isinstance(mapping, yaml.MappingNode):
+                for key, value in mapping.value:
+                    if isinstance(key, yaml.ScalarNode) and key.value == step:
+                        found = value
+                        break
+            if found is None:
+                if change is not None:  # a removal of what is not there is no change at all
+                    add_missing(mapping, segments[at:], change)
+                break
+            mapping, at = found, at + 1
+        else:
+            for key, value in (mapping.value if isinstance(mapping, yaml.MappingNode) else []):
+                if isinstance(key, yaml.ScalarNode) and key.value == segments[-1]:
+                    if change is None:
+                        edits.append(("remove", key.start_mark.line, value.end_mark.line))
+                    elif isinstance(value, yaml.ScalarNode):
+                        edits.append(("replace", value.start_mark, value.end_mark, _spelled(change)))
+                    else:
+                        raise ValueError(f"{path} holds a whole section, not one value: edit the file by hand")
+                    break
+            else:
+                if change is not None:
+                    add_missing(mapping, [segments[-1]], change)
+
+    for (line, column), tree in inserts.items():
+        edits.append(("insert", line, _lines_of(tree, column // 2)))
+
+    for edit in sorted(edits, key=lambda e: e[1] if e[0] != "replace" else e[1].line, reverse=True):
+        if edit[0] == "replace":
+            _, start, end, spelled = edit
+            lines[start.line] = f"{lines[start.line][:start.column]}{spelled}{lines[end.line][end.column:]}"
+            del lines[start.line + 1:end.line]
+        elif edit[0] == "remove":
+            _, first, last = edit
+            del lines[first:last + 1]
+        else:
+            _, line, added = edit
+            if lines and lines[-1] == "" and line >= len(lines) - 1:
+                line = len(lines) - 1  # the file ends with its newline: the addition goes before it
+            line = min(line, len(lines))
+            lines[line:line] = added
+    out = "\n".join(lines)
+    return out.replace("\n", "\r\n") if windows else out
 
 
 def with_secrets(text, previous):

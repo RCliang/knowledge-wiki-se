@@ -39,7 +39,7 @@ class ChannelManager:
         """The channels this service knows, in the order they are listed."""
         return list(self._adapters)
 
-    def apply(self, name: str, config: dict) -> AdapterStatus:
+    def apply(self, name: str, config: dict, force: bool = False) -> AdapterStatus:
         """Starts, reloads or stops the channel as its configuration says, and says how it stands.
         Called on the service's loop; one channel's changes are made one at a time."""
         with self._serial[name]:
@@ -52,6 +52,8 @@ class ChannelManager:
                 adapter.stop()
                 return self.status_of(name)
             previous = self._applied.get(name)
+            if previous is not None and previous == config and not force:
+                return self.status_of(name)  # the same again: the connection is left as it is
             if previous is not None and any(previous.get(key) != config.get(key) for key in TRUSTED):
                 self._hub.cancel_channel(name)  # the old connection's answers are not the new one's to deliver
             generation = self._generations.get(name, 0) + 1
@@ -82,7 +84,7 @@ class ChannelManager:
 
     def _reconnect(self, name: str) -> None:
         try:
-            self.apply(name, self._applied[name])
+            self.apply(name, self._applied[name], force=True)  # asked for by name: connect again
         except Exception:
             log.exception("the %s channel could not be reconnected", name)
         finally:

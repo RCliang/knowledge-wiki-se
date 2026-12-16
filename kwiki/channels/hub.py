@@ -62,6 +62,13 @@ class Conversations:
             self._asked_at.pop(conversation, None)
             self._whose.pop(conversation, None)
 
+    def forget_channel(self, channel: str) -> None:
+        """Lets go of every conversation of one channel, whatever installation it arrived by."""
+        for conversation in [c for c, whose in self._whose.items() if whose[0] == channel]:
+            self._turns.pop(conversation, None)
+            self._asked_at.pop(conversation, None)
+            self._whose.pop(conversation, None)
+
     def _forget(self):
         """Lets go of the conversations that have been quiet for longer than `idle`."""
         idle = [c for c, asked_at in self._asked_at.items() if self._clock() - asked_at > self._idle]
@@ -146,6 +153,13 @@ class ConversationHub:
         for task in list(self._tasks.get(scope, ())):
             task.cancel()
         self.conversations.forget(scope)
+
+    def cancel_channel(self, channel: str) -> None:
+        """Every installation of one channel, at once: the channel's credentials changed, and no
+        task of the old ones may deliver to the new connection's targets."""
+        for scope in [scope for scope in list(self._tasks) if scope[0] == channel]:
+            self.cancel_scope(scope)
+        self.conversations.forget_channel(channel)
 
     async def _in_turn(self, adapter: Adapter, question: IncomingQuestion) -> None:
         """Waits for the conversation's earlier questions to end, then answers this one. Questions

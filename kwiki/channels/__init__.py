@@ -11,6 +11,7 @@ from .base import (Adapter, AdapterStatus, DeliveryError, DeliveryHandle, Incomi
                    PendingMessage, ReplyScope)
 from .formatting import FormattedAnswer, ShownPage, ShownSource, cleaned, format_answer, for_card, title_of
 from .hub import ConversationHub
+from .manager import ChannelManager
 
 #: The adapters the service knows, in the order the settings page lists them. Nothing is imported
 #: from an adapter's platform here; the adapter itself does that, and only when started.
@@ -37,4 +38,4 @@ def is_available(name: str) -> bool:
 __all__ = ["Adapter", "AdapterStatus", "DeliveryError", "DeliveryHandle", "IncomingQuestion",
            "PendingMessage", "ReplyScope", "ADAPTERS", "adapter_for", "is_available",
            "FormattedAnswer", "ShownPage", "ShownSource", "cleaned", "format_answer", "for_card",
-           "title_of", "ConversationHub"]
+           "title_of", "ConversationHub", "ChannelManager"]

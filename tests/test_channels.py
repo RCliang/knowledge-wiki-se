@@ -545,3 +545,127 @@ def test_a_conversation_quiet_long_enough_is_let_go_of():
     assert talks.history(("oc_2", "ou_bob"), 5, 20_000) == [{"question": "q2", "answer": "a2"}]
     talks.forget(("feishu", "t2", "a2"))
     assert talks.history(("oc_2", "ou_bob"), 5, 20_000) == []
+
+
+# --- the manager ------------------------------------------------------------------------------------
+
+from kwiki.channels import ChannelManager
+
+
+class Wired(FakeAdapter):
+    """A fake adapter whose status answers as the test needs, and whose questions land on the hub
+    as the manager wires them."""
+
+    def __init__(self):
+        super().__init__()
+        self.standing = AdapterStatus("fake", enabled=True, installed=True, state="connected")
+        self.received = []
+
+    def status(self):
+        return self.standing
+
+    def start(self, config, on_question, generation):
+        super().start(config, on_question, generation)
+        self.on_question = on_question
+
+    async def send_pending(self, question, message):
+        self.received.append(question)
+        return await super().send_pending(question, message)
+
+
+@pytest.mark.asyncio
+async def test_a_channel_is_started_stopped_and_reloaded_as_its_configuration_says():
+    hub = ConversationHub(Scripted())
+    adapter, other = Wired(), FakeAdapter()
+    manager = ChannelManager(hub, {"fake": adapter, "plain": other})
+    assert manager.channels() == ["fake", "plain"]
+
+    started = manager.apply("fake", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
+    assert (started.enabled, started.state) == (True, "connected")  # only the connection says connected
+    assert adapter.kept[0][:2] == ("start", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
+    assert adapter.kept[0][2] == 1  # the first generation
+
+    # Saving the configuration again is a reload, in the channel's own order, onto a new
+    # generation: what belonged to the old connection can be told apart from the new one's.
+    manager.apply("fake", {"enabled": True, "app_id": "cli_x", "app_secret": "s"})
+    assert adapter.kept[-1] == ("reload", {"enabled": True, "app_id": "cli_x", "app_secret": "s"}, 2)
+
+    stopped = manager.apply("fake", {"enabled": False})
+    assert (stopped.enabled, stopped.state) == (False, "disabled")
+    assert ("stop",) in adapter.kept
+    assert manager.status_of("fake").state == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_a_channel_without_its_sdk_says_so_and_stays_disabled():
+    class Bare(FakeAdapter):
+        def is_available(self):
+            return False
+
+    hub = ConversationHub(Scripted())
+    manager = ChannelManager(hub, {"bare": Bare()})
+    off = manager.status_of("bare")
+    assert (off.enabled, off.installed, off.state) == (False, False, "missing_dependency")
+
+
+@pytest.mark.asyncio
+async def test_changed_credentials_cancel_the_old_connection_s_work():
+    """A reload onto the same credentials lets the old connection's answers go on; onto changed
+    ones, the old tasks are cancelled and their conversations let go of, so nothing of the old
+    trust delivers onto the new connection's targets."""
+    scripted = Scripted()
+    hub = ConversationHub(scripted)
+    adapter = Wired()
+    manager = ChannelManager(hub, {"fake": adapter})
+
+    manager.apply("fake", {"enabled": True, "app_id": "cli_x", "app_secret": "s", "reply_scope": "p2p"})
+    scripted.script("读超时是多少？", ["hold", {"type": "answer", "status": "ok", "text": "done"}])
+    adapter.on_question(arrives("e_1"))
+    await asyncio.sleep(0.05)  # the question is in flight on the old connection
+
+    cancelled = []
+    original = hub.cancel_channel
+    hub.cancel_channel = lambda channel: (cancelled.append(channel), original(channel))
+    manager.apply("fake", {"enabled": True, "app_id": "cli_y", "app_secret": "s", "reply_scope": "p2p"})
+    assert cancelled == ["fake"]  # the credentials changed: the old work is not the new one's
+    hub.cancel_channel = original
+    manager.apply("fake", {"enabled": True, "app_id": "cli_y", "app_secret": "s2", "reply_scope": "p2p"})
+    hub.cancel_channel = lambda channel: (cancelled.append(channel), original(channel))
+    manager.apply("fake", {"enabled": True, "app_id": "cli_y", "app_secret": "s2", "reply_scope": "dm_and_mention"})
+    assert cancelled == ["fake", "fake"]  # the receiving scope changed too
+    hub.cancel_channel = original
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_is_carried_out_once_and_only_for_a_running_channel():
+    hub = ConversationHub(Scripted())
+    adapter = Wired()
+    manager = ChannelManager(hub, {"fake": adapter})
+    assert manager.reconnect("fake") == "disabled"  # nothing running: nothing to reconnect
+
+    manager.apply("fake", {"enabled": True})
+    assert manager.reconnect("fake") == "started"
+    assert manager.reconnect("fake") == "merged"  # asked again before it was done: one reconnect
+    await asyncio.sleep(0.1)
+    assert ("reload", {"enabled": True}, 2) in adapter.kept  # the second generation, same config
+    assert manager.reconnect("fake") == "started"  # done, and ready to be asked again
+
+
+@pytest.mark.asyncio
+async def test_an_adapters_question_is_answered_on_the_services_loop():
+    """What an adapter hands over reaches the hub as the manager wired it, whatever thread the
+    adapter called from."""
+    scripted = Scripted()
+    hub = ConversationHub(scripted)
+    adapter = Wired()
+    manager = ChannelManager(hub, {"fake": adapter})
+    manager.apply("fake", {"enabled": True})
+
+    def from_the_platforms_thread():
+        adapter.on_question(arrives("e_1"))
+
+    await asyncio.to_thread(from_the_platforms_thread)  # the adapter's own thread, as a real one
+    await asyncio.sleep(0.1)
+    assert [q for q, _ in scripted.asked] == ["读超时是多少？"]
+    assert [step[:2] for step in adapter.kept if step[0] in ("send", "answer")] == [
+        ("send", "om_e_1"), ("answer", "om_e_1")]

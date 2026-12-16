@@ -90,13 +90,14 @@ async def test_the_summary_is_for_anyone_and_the_detail_for_a_maintainer_alone(t
     async with app.router.lifespan_context(app), httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
         summary = (await api.get("/api/integrations/summary")).json()
-        assert [{"name": "feishu", "state": "connected"}] == summary  # an entrance, and its standing
+        assert summary[0] == {"name": "feishu", "state": "connected"}  # an entrance, and its standing
+        assert summary[1]["name"] == "slack"  # slack too — saying what it needs, when it does
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://away") as away:
             assert (await away.get("/api/integrations/summary")).status_code == 200  # anyone may ask
             detail = await away.get("/api/integrations")
             assert detail.status_code == 401  # but only a maintainer may see how it all runs
         detail = (await api.get("/api/integrations")).json()  # the machine itself is the maintainer
-        channel, = detail["channels"]
+        channel = detail["channels"][0]
         assert (channel["name"], channel["state"], channel["installed"]) == ("feishu", "connected", True)
         assert channel["settings"]["app_id"] == "cli_x"
         assert channel["settings"]["app_secret"] == MASK  # the secret never leaves as itself

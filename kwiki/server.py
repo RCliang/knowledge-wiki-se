@@ -444,9 +444,22 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     # answer service the page and the MCP tools use. Feishu is the channel's to serve when a switch
     # of its own is named — the environment's, or a channels.feishu section, however small; until
     # then the old `feishu_bot` switch feeds the compatibility bot, as it always has.
-    hub = ConversationHub(answer, authorize=lambda question: question.chat_type == "dm",
+    def channel_allows(question) -> bool:
+        """Who may ask over a chat channel: a private chat is anyone the platform brought in; a
+        channel is Slack's to allow — the receiving scope opened, the workspace and the channel
+        named. What cannot be confirmed is not answered in a channel, by anyone."""
+        if question.chat_type == "dm":
+            return True
+        if question.channel != "slack":
+            return False
+        wanted = channel_settings.of("slack", config())
+        return (wanted.get("reply_scope") == "dm_and_mention"
+                and question.tenant_id in (wanted.get("allowed_workspaces") or [])
+                and question.chat_id in (wanted.get("allowed_channels") or []))
+
+    hub = ConversationHub(answer, authorize=channel_allows,
                           limits=lambda: (config().qa_history_turns, config().qa_history_chars))
-    channels = ChannelManager(hub, {name: adapter_for(name)() for name in ("feishu",)})
+    channels = ChannelManager(hub, {name: adapter_for(name)() for name in ("feishu", "slack")})
     api.state.hub, api.state.channels = hub, channels
     api.state.builds = builds  # what a write must wait for, or refuse beside
 

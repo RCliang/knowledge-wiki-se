@@ -941,3 +941,247 @@ def test_the_settings_of_a_channel_no_one_knows_are_nothing():
     assert of("teams", Standing()) == {}
     assert of("feishu", Standing(feishu_bot=True,
                                  sync={"feishu": {"app_id": "cli_s", "app_secret": "sec_s"}}), {})["enabled"] is True
+
+
+# --- the slack channel ------------------------------------------------------------------------------
+
+from kwiki.channels.slack import SlackAdapter, incoming_of as slack_incoming
+
+SLACK_ON = {"enabled": True, "bot_token": "xoxb-1", "app_token": "xapp-1", "reply_scope": "dm",
+            "allowed_workspaces": [], "allowed_channels": []}
+
+
+def envelope(kind="message", text="what is Acme?", channel="D1", user="U1", ts="1000.01", thread=None,
+             event_id="e_1", team="T1", app="A1", subtype=None, bot=None, channel_type="im"):
+    """An event as Socket Mode hands it over, in its envelope: the event's own ids, the team and
+    the app it is for, and the message it carries."""
+    event = {"channel": channel, "user": user, "ts": ts, "text": text, "channel_type": channel_type}
+    if thread:
+        event["thread_ts"] = thread
+    if subtype:
+        event["subtype"] = subtype
+    if bot:
+        event["bot_id"] = bot
+    return {"type": kind, "event_id": event_id, "team_id": team, "api_app_id": app, "event": event}
+
+
+def test_a_slack_dm_becomes_a_question_with_its_own_isolation_keys():
+    question = slack_incoming(envelope(), SLACK_ON)
+    assert (question.channel, question.tenant_id, question.installation_id) == ("slack", "T1", "A1")
+    assert (question.chat_id, question.chat_type, question.user_id) == ("D1", "dm", "U1")
+    assert (question.event_id, question.message_id) == ("e_1", "1000.01")
+    assert question.conversation == ("D1", "U1")  # a person's private chat
+    assert question.question == "what is Acme?"
+    # a direct message of a thread of its own is still the private chat's conversation
+    threaded = slack_incoming(envelope(thread="999.00"), SLACK_ON)
+    assert threaded.conversation == ("D1", "U1")
+
+
+def test_nothing_else_a_slack_event_carries_is_a_question():
+    assert slack_incoming(envelope(subtype="message_changed"), SLACK_ON) is None  # an edit
+    assert slack_incoming(envelope(bot="B1"), SLACK_ON) is None  # the bot's own message
+    assert slack_incoming(envelope(text="   "), SLACK_ON) is None
+    assert slack_incoming({"type": "pong", "event": {}}, SLACK_ON) is None
+    assert slack_incoming(envelope(channel_type="public"), SLACK_ON) is None  # a channel, not a dm
+
+
+def test_a_channel_mention_is_a_question_only_where_it_is_allowed():
+    on = {**SLACK_ON, "reply_scope": "dm_and_mention", "allowed_workspaces": ["T1"],
+          "allowed_channels": ["C1"]}
+    mentioned = slack_incoming(envelope(kind="app_mention", text="<@U0> what is Acme?", channel="C1",
+                                        channel_type="channel", ts="2000.01"), on)
+    assert (mentioned.chat_type, mentioned.chat_id) == ("channel", "C1")
+    assert mentioned.question == "what is Acme?"  # the bot's own name is not the question
+    assert mentioned.conversation == ("C1", "2000.01")  # a top-level mention is its own thread's root
+    in_thread = slack_incoming(envelope(kind="app_mention", text="<@U0> and its EBITDA?", channel="C1",
+                                        channel_type="channel", ts="2001.01", thread="2000.01"), on)
+    assert in_thread.conversation == ("C1", "2000.01")  # two questions of one thread, one context
+
+    # nowhere the configuration has not allowed
+    assert slack_incoming(envelope(kind="app_mention", channel="C1", channel_type="channel"),
+                          {**on, "reply_scope": "dm"}) is None  # channels closed
+    assert slack_incoming(envelope(kind="app_mention", channel="C2", channel_type="channel"),
+                          on) is None  # a channel not named
+    assert slack_incoming(envelope(kind="app_mention", channel="C1", channel_type="channel", team="T2"),
+                          on) is None  # a workspace not named
+
+
+class SlackPlugged(SlackAdapter):
+    """The Slack channel with its platform stood in for: what was posted and updated, keyed by the
+    platform's own ts, and the events handed over — the SDK's own socket never opened."""
+
+    def __init__(self):
+        super().__init__()
+        self.posted, self.updated, self.handed = [], [], []
+
+    def is_available(self):
+        return True  # the SDK stood in for: the platform is here, whatever is installed
+
+    def _platform(self, config):
+        return None  # no bolt app: the events come from the test, the posts stay here
+
+    async def _serve(self):
+        return  # no socket: nothing to serve
+
+    def take(self, body):
+        self.handed.append(body)
+        super().take(body)
+
+    async def _post(self, question, blocks):
+        self.posted.append((question.chat_id, question.thread_id, blocks))
+        return f"{len(self.posted)}000.00"
+
+    async def _update(self, handle, blocks):
+        self.updated.append((handle.chat_id, handle.message_id, blocks))
+
+
+@pytest.mark.asyncio
+async def test_a_dm_question_is_answered_on_the_service_its_thread_untouched():
+    scripted = Scripted()
+    scripted.script("what is Acme?", [{"type": "answer", "status": "ok", "text": "3 秒。",
+                                       "sources": [], "pages": [], "usage": {}}])
+    hub = ConversationHub(scripted)
+    adapter = SlackPlugged()
+    manager = ChannelManager(hub, {"slack": adapter})
+    manager.apply("slack", SLACK_ON)
+
+    adapter.take(envelope())
+    for _ in range(200):
+        if adapter.updated:
+            break
+        await asyncio.sleep(0.05)
+    (chat, thread, blocks), = adapter.posted  # posted once, in the dm, no thread to answer in
+    assert (chat, thread) == ("D1", "")
+    assert blocks[0]["text"]["text"] == "正在查…"
+    (chat, ts, blocks), = adapter.updated
+    assert (chat, ts) == ("D1", "1000.00")
+    assert blocks[0]["text"]["text"] == "3 秒。"
+
+
+@pytest.mark.asyncio
+async def test_a_channel_mention_is_answered_in_its_own_thread():
+    """Two questions of one channel, each in the thread it was asked in: the answers never cross
+    threads, and the context of a thread is the thread's alone."""
+    scripted = Scripted()
+    scripted.script("first", [{"type": "answer", "status": "ok", "text": "one", "sources": [], "usage": {}}])
+    scripted.script("second", [{"type": "answer", "status": "ok", "text": "two", "sources": [], "usage": {}}])
+    hub = ConversationHub(scripted, authorize=lambda question: True)  # the threads are the test, not the scope
+    adapter = SlackPlugged()
+    manager = ChannelManager(hub, {"slack": adapter})
+    manager.apply("slack", {**SLACK_ON, "reply_scope": "dm_and_mention",
+                            "allowed_workspaces": ["T1"], "allowed_channels": ["C1"]})
+
+    adapter.take(envelope(kind="app_mention", text="<@U0> first", channel="C1", channel_type="channel",
+                          ts="2000.01", event_id="e_1"))
+    adapter.take(envelope(kind="app_mention", text="<@U0> second", channel="C1", channel_type="channel",
+                          ts="2001.01", thread="2000.05", event_id="e_2"))
+    for _ in range(200):
+        if len(adapter.updated) == 2:
+            break
+        await asyncio.sleep(0.05)
+    threads = [thread for chat, thread, blocks in adapter.posted]
+    assert threads == ["2000.01", "2000.05"]  # each answer in the thread it was asked in
+    _, history = scripted.asked[-1]
+    assert history == []  # the second thread was not the first's context
+
+
+@pytest.mark.asyncio
+async def test_an_event_slack_sends_again_costs_one_answer():
+    """Slack sends an event again when it is not sure it was taken: the question is answered once,
+    and the card posted once — the resend of the envelope changes nothing."""
+    scripted = Scripted()
+    hub = ConversationHub(scripted)
+    adapter = SlackPlugged()
+    manager = ChannelManager(hub, {"slack": adapter})
+    manager.apply("slack", SLACK_ON)
+    adapter.take(envelope())
+    await asyncio.sleep(0.05)  # taken in
+    adapter.take(envelope())  # the resend
+    for _ in range(200):
+        if adapter.updated:
+            break
+        await asyncio.sleep(0.05)
+    assert len(scripted.asked) == 1 and len(adapter.posted) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_workspaces_of_the_same_names_are_strangers():
+    """The same channel name in two workspaces is two channels: one installation's question is
+    never another's, and their answers never cross."""
+    scripted = Scripted()
+    scripted.script("what is Acme?", [{"type": "answer", "status": "ok", "text": "ok", "sources": [],
+                                       "usage": {}}])
+    hub = ConversationHub(scripted)
+    adapter = SlackPlugged()
+    manager = ChannelManager(hub, {"slack": adapter})
+    manager.apply("slack", SLACK_ON)
+    adapter.take(envelope(team="T1", event_id="e_1"))
+    adapter.take(envelope(team="T2", event_id="e_1"))  # the same event id, another workspace
+    for _ in range(200):
+        if len(adapter.updated) == 2:
+            break
+        await asyncio.sleep(0.05)
+    assert len(scripted.asked) == 2 and len(adapter.posted) == 2  # each answered, each posted
+
+
+@pytest.mark.asyncio
+async def test_a_send_slack_would_not_take_ends_the_question():
+    """A placeholder the platform would not take — a token revoked, a channel the bot left —
+    ends the question: the model is never started on the strength of a send that did not land."""
+    scripted = Scripted()
+
+    class Refusing(SlackPlugged):
+        async def _post(self, question, blocks):
+            raise DeliveryError("the bot was removed from the chat", permanent=True)
+
+    adapter = Refusing()
+    hub = ConversationHub(scripted)
+    manager = ChannelManager(hub, {"slack": adapter})
+    manager.apply("slack", SLACK_ON)
+    adapter.take(envelope())
+    await asyncio.sleep(0.1)
+    assert scripted.asked == []  # never asked: no card, no answer
+    assert adapter.updated == []
+
+
+@pytest.mark.asyncio
+async def test_the_slack_channel_is_reconnected_as_it_is_configured():
+    """A reconnect stops the old connection's work and starts again on the same configuration —
+    what the old one had in flight is cancelled with it, not delivered onto the new one."""
+    scripted = Scripted()
+    scripted.script("what is Acme?", ["hold", {"type": "answer", "status": "ok", "text": "ok",
+                                               "sources": [], "usage": {}}])
+    adapter = SlackPlugged()
+    stopped = []
+    stopped_apply = SlackAdapter.stop
+
+    hub = ConversationHub(scripted)
+    manager = ChannelManager(hub, {"slack": adapter})
+    manager.apply("slack", SLACK_ON)
+    adapter.take(envelope())
+    await asyncio.sleep(0.05)  # the question is in flight
+    assert manager.reconnect("slack") == "started"
+    await asyncio.sleep(0.1)
+    assert len(scripted.asked) == 1 and adapter.updated == []  # cancelled, nothing delivered
+    assert scripted.asked[0][0] == "what is Acme?"  # and never re-asked
+
+
+def test_the_slack_answer_blocks_say_what_the_answer_stands_among():
+    adapter = SlackAdapter()
+    adapter._public_url = "https://kb.example.com"
+    blocks = adapter._answer_blocks({
+        "text": "公司口径 2.24 亿。", "sources": [{"doc_slug": "doc-a", "title": "公司口径文档",
+                                                 "url": "https://docs.example.com/a"}],
+        "pages": ["entities/acme.md"],
+        "conflicts": [{"topic": "营收口径", "paths": ["entities/acme.md"], "sources": []}],
+        "decisions": [{"topic": "营收口径", "paths": ["entities/acme.md"],
+                       "decision": {"conclusion": "采用公司口径"}}],
+    })
+    said = [block for block in blocks if block["type"] == "section"]
+    context = [block for block in blocks if block["type"] == "context"]
+    assert said[0]["text"]["text"] == "公司口径 2.24 亿。"
+    assert "[1] <https://docs.example.com/a|公司口径文档>" in context[0]["elements"][0]["text"]
+    assert "<https://kb.example.com/#/wiki/entities/acme.md|acme>" in context[1]["elements"][0]["text"]
+    assert "查看当前版本" in context[1]["elements"][0]["text"]
+    assert "未决冲突" in context[2]["elements"][0]["text"] and "营收口径" in context[2]["elements"][0]["text"]
+    assert "已裁决" in context[3]["elements"][0]["text"] and "采用公司口径" in context[3]["elements"][0]["text"]

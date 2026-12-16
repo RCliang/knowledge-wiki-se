@@ -1,7 +1,7 @@
 /** The integrations page's own workings: how a standing is shown, what the metrics say, what the
  * copy-and-paste examples for the MCP tools look like, and what a channel form sends. The page
  * renders; this decides. */
-import type { ChannelForm, ChannelMetrics, ChannelStanding } from './api';
+import type { ChannelForm, ChannelMetrics, ChannelStanding, NotificationsForm } from './api';
 
 /** How a channel's state reads, in the words of the page. */
 export function shownState(state: ChannelStanding['state']): string {
@@ -153,4 +153,47 @@ export function slackManifest(workspaces: string[], channels: string[]): string 
     },
     channels: channels.map((id) => ({ id })),
   }, null, 2);
+}
+
+/** How an event a target may take reads, in the words of the page. */
+export function eventShown(name: string): string {
+  return { 'conflict.added': '新增冲突', 'decision.stale': '裁决待复核', 'build.failed': '构建失败' }[name] ?? name;
+}
+
+/** How a telling's standing reads, in the words of the page. */
+export function deliveryShown(status: string): string {
+  return { pending: '待投递', sent: '已送达', failed: '投递失败', cancelled: '已取消' }[status] ?? status;
+}
+
+/** One telling of late, as a line: its standing, how far the trying went, and why it ended so —
+ * the reason said shortly, never a path or a stack. */
+export function deliveryLine(delivery: { status: string; attempts: number; error: string }): string {
+  const parts = [deliveryShown(delivery.status)];
+  if (delivery.attempts && delivery.status === 'pending') parts.push(`已重试 ${delivery.attempts} 次`);
+  if (delivery.error) parts.push(delivery.error.slice(0, 120));
+  return parts.join(' · ');
+}
+
+/** What a target's choices become in a form: only what changed — untouched events, detail and
+ * standing are not sent — with the version riding along. */
+export function notificationForm(
+  version: string,
+  choices: { id: string; events?: string[]; detail?: string; enabled?: boolean }[],
+  was: Record<string, { events: string[]; detail: string; enabled: boolean }>,
+): NotificationsForm {
+  const targets = choices
+    .filter((choice) => {
+      const before = was[choice.id];
+      if (!before) return false;
+      return (choice.events ?? before.events).join() !== before.events.join()
+        || (choice.detail ?? before.detail) !== before.detail
+        || (choice.enabled ?? before.enabled) !== before.enabled;
+    })
+    .map((choice) => ({
+      id: choice.id,
+      events: choice.events && choice.events.join() !== was[choice.id].events.join() ? choice.events : undefined,
+      detail: choice.detail && choice.detail !== was[choice.id].detail ? choice.detail : undefined,
+      enabled: choice.enabled !== undefined && choice.enabled !== was[choice.id].enabled ? choice.enabled : undefined,
+    }));
+  return { version, targets };
 }

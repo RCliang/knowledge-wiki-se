@@ -335,6 +335,34 @@ export interface McpStanding {
   examples: { cursor: string; claude: string; python: string };
 }
 
+/** One registered notification target as the page shows it: its alias, what it takes, its
+ * problems in words, and how its tellings have gone of late. What it is reached with is not
+ * the page's to see. */
+export interface TargetShown {
+  id: string;
+  type: string;
+  events: string[];
+  detail: 'summary' | 'detailed';
+  enabled: boolean;
+  problem: string;
+  deliveries: { event_id: string; kind: string; status: string; attempts: number; error: string; at: number }[];
+}
+
+/** The notification settings as they stand, for whoever keeps the service. */
+export interface NotificationsStanding {
+  version: string;
+  enabled: boolean;
+  targets: TargetShown[];
+}
+
+/** What the notifications form sends: the choices among the registered targets, against the
+ * version of the configuration as it was shown. */
+export interface NotificationsForm {
+  version?: string;
+  enabled?: boolean | null;
+  targets?: { id: string; enabled?: boolean | null; events?: string[] | null; detail?: string | null }[];
+}
+
 /** What the MCP form sends: a token set by hand, made anew, or taken out — by its role — and the
  * address the tools are reached at. */
 export interface McpForm {
@@ -569,6 +597,22 @@ export const api = {
     request<{ reconnected: string }>(`/api/integrations/channels/${encodeURIComponent(name)}/reconnect`, {
       method: 'POST',
     }),
+
+  /** The notification targets as they stand, with their tellings of late. */
+  getNotifications: () => request<NotificationsStanding>('/api/notifications'),
+
+  /** Chooses among the registered targets: which stand, what they take, how much they show. */
+  saveNotifications: (form: NotificationsForm) =>
+    request<{ saved: boolean; version: string }>('/api/notifications', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(form),
+    }),
+
+  /** Sends one fictional telling, marked as a test, by the same sender as any other. */
+  testNotification: (id: string) =>
+    request<{ sent: boolean; error?: string; permanent?: boolean }>(
+      `/api/notifications/${encodeURIComponent(id)}/test`, { method: 'POST' }),
 
   /** Sets, makes, turns or takes out an MCP token, and names where the tools are reached. */
   saveMcp: (form: McpForm) =>

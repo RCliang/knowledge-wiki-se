@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChannelMetrics, ChannelStanding } from '../api';
-import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, shownState, slackManifest, sourceShown, stateVariant } from '../integrations';
+import { MASK, deliveryLine, deliveryShown, eventShown, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, notificationForm, shownState, slackManifest, sourceShown, stateVariant } from '../integrations';
 
 const quiet: ChannelMetrics = {
   started_at: 0, taken: 0, answered: 0, failed: 0, refused: 0, busy: 0, delivery_failures: 0,
@@ -111,5 +111,40 @@ describe('how a field\'s source reads', () => {
     expect(sourceShown('env')).toBe('环境变量 · 只读');
     expect(sourceShown('file')).toBe('配置文件');
     expect(sourceShown('default')).toBe('未设置');
+  });
+});
+
+describe('the telling as the page words it', () => {
+  it('names the events a target may take, and a telling\'s standing', () => {
+    expect(eventShown('conflict.added')).toBe('新增冲突');
+    expect(eventShown('decision.stale')).toBe('裁决待复核');
+    expect(eventShown('build.failed')).toBe('构建失败');
+    expect(eventShown('unknown.event')).toBe('unknown.event');
+    expect(deliveryShown('pending')).toBe('待投递');
+    expect(deliveryShown('sent')).toBe('已送达');
+    expect(deliveryShown('failed')).toBe('投递失败');
+    expect(deliveryShown('cancelled')).toBe('已取消');
+  });
+
+  it('says how a telling of late went, in one line', () => {
+    expect(deliveryLine({ status: 'sent', attempts: 2, error: '' })).toBe('已送达');
+    expect(deliveryLine({ status: 'pending', attempts: 3, error: '' })).toBe('待投递 · 已重试 3 次');
+    expect(deliveryLine({ status: 'failed', attempts: 4, error: 'webhook 应答 404' })).toBe(
+      '投递失败 · webhook 应答 404');
+    const long = deliveryLine({ status: 'failed', attempts: 4, error: 'x'.repeat(300) });
+    expect(long.length).toBeLessThan(140);  // the reason is said shortly
+  });
+
+  it('sends only what changed, with the version riding along', () => {
+    const was = { owner: { events: ['conflict.added'], detail: 'summary', enabled: true } };
+    // nothing changed: nothing is sent
+    expect(notificationForm('v1', [{ id: 'owner', events: ['conflict.added'], detail: 'summary', enabled: true }], was))
+      .toEqual({ version: 'v1', targets: [] });
+    // the events and the standing changed: both are sent, the untouched detail is not
+    const form = notificationForm('v1', [{ id: 'owner', events: ['conflict.added', 'build.failed'],
+                                          detail: 'summary', enabled: false }], was);
+    expect(form.targets).toEqual([{ id: 'owner', events: ['conflict.added', 'build.failed'], enabled: false }]);
+    // a target the page did not know is not sent
+    expect(notificationForm('v1', [{ id: 'stranger', enabled: false }], was).targets).toEqual([]);
   });
 });

@@ -10,6 +10,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { api, type ChannelStanding, type IntegrationsDetail, type McpStanding } from '../api';
+import { NotificationsPanel } from './NotificationsPanel';
 import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, slackManifest, shownState, sourceShown, stateVariant } from '../integrations';
 
 /** The MCP card: the tools' standing, its tokens and public address, and the examples a caller
@@ -279,6 +280,7 @@ export function IntegrationsPanel({ isMaintainer = true }: { isMaintainer?: bool
   return (
     <VStack gap={5} maxWidth={860}>
       <McpCard onSaved={load} />
+      <NotificationsPanel />
       {detail.channels.map((standing) => (
         <ChannelCard key={standing.name} standing={standing} version={detail.version} onSaved={load} />
       ))}

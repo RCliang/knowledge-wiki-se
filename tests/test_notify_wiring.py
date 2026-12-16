@@ -10,6 +10,7 @@ import pytest
 from kwiki.server import create_app
 
 from test_pipeline_e2e import ScriptedLLM
+from test_notify_events import FULL, hook_of
 from test_question_answering import service
 
 
@@ -287,3 +288,130 @@ async def test_a_test_telling_is_fictional_marked_and_sent_the_same_way(tmp_path
         assert message.error.startswith("测试样例")
         # no knowledge was read and no model asked: the fiction carries its own grounds
         assert message.revision == "" and message.run_id == "test-run"
+
+
+# --- the acceptance of the whole telling (§6, P1) ------------------------------------------------------
+
+import hashlib
+import hmac as signing
+
+from kwiki.notify import WebhookSender as RealSender
+from kwiki.notify.webhook import signature_of
+
+
+def received(secret: bytes, timestamp: str, body: bytes, signature: str) -> bool:
+    """A receiver's own check, as the plan describes it: the same digest over the same bytes,
+    compared in the way comparisons are done."""
+    expected = "sha256=" + signing.new(secret, timestamp.encode() + b"." + body,
+                                       hashlib.sha256).hexdigest()
+    return signing.compare_digest(expected, signature)
+
+
+@pytest.mark.asyncio
+async def test_one_publication_one_card_carrying_all_of_it(tmp_path, recipients, monkeypatch):
+    """The first section's scenario: two conflicts newly on record, one confirmed gone, one
+    settled decision gone stale — a target subscribed to both classes gets one card, saying all
+    of it, delivered by the worker through the sender, with the answering bot never started."""
+    Carded.outbox.clear()
+    monkeypatch.setattr(bots, "LongConnection", Carded)
+    model = Quarrelled()
+    app = service(tmp_path, model, notifications=NOTIFIED)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        assert app.state.bot.transport is None  # the answering bot never started: telling only
+
+        model.line = (QUARREL.format(30) + "\n"
+                      "- CONFLICT: prd 要求 45 分钟；design 配置 order.close_grace_sec=900"
+                      "（15 分钟）。[source: doc-a] [source: doc-b]\n")
+        await build_wiki(api)
+        info = (await api.get("/api/wiki/conflicts")).json()
+        timeout, = [i for i in info["issues"] if "close_timeout" in str(i["topic"])]
+        settled = await api.post(f"/api/wiki/conflicts/{timeout['issue_id']}/events", json={
+            "revision": info["revision"], "seq": 0, "evidence_hash": timeout["evidence_hash"],
+            "status": "resolved", "conclusion": "采用", "reason": "评审"})
+        assert settled.status_code == 200
+
+        # the next publication: the timeout conflict's evidence moves, the grace one leaves,
+        # two new ones arrive
+        model.line = (QUARREL.format(90) + "\n"
+                      "- CONFLICT: prd 要求 3 次；design 配置 payment.webhook.max_retries=3。\n"
+                      "[source: doc-a] [source: doc-b]\n"
+                      "- CONFLICT: prd 要求 5 次；design 配置 payment.webhook.max_retries=5。\n"
+                      "[source: doc-a] [source: doc-b]\n")
+        await build_wiki(api)
+        records = [r for r in app.state.notify_queue.recent() if r.target == "owner"
+                   and not r.message.get("rollback")]
+        assert len(records) == 1  # one card for the whole of it, not one per thing
+        told = records[0].message
+        counts = {event["type"]: event["count"] for event in told["events"]}
+        assert counts == {"conflict.added": 2, "decision.stale": 1}
+        assert told["removed"] + told["missing"] == 1  # the grace conflict gone from the record
+
+        # delivered: the worker takes it, the sender sends it, the card says all of it
+        await app.state.notify_worker.pulse()
+        (to, key, card), = Carded.outbox
+        assert to == "ou_alice"
+        assert card["header"]["title"]["content"] == "知识库更新 · 2 条新增冲突、1 条裁决待复核"
+        said = "\n".join(part["content"] for part in card["body"]["elements"]
+                         if part.get("tag") == "markdown")
+        assert "已确认消除" in said or "依据不足" in said  # the gone conflict, told as that
+
+
+@pytest.mark.asyncio
+async def test_a_re_decided_issue_tells_again_when_it_goes_stale_again(tmp_path, recipients):
+    """A settled decision that went stale is told once; settled again on the new evidence and
+    gone stale again, it is told again — the telling is of the transition, not of the issue."""
+    model = Quarrelled()
+    app = service(tmp_path, model, notifications=NOTIFIED)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        model.line = QUARREL.format(30)
+        await build_wiki(api)
+        info = (await api.get("/api/wiki/conflicts")).json()
+        issue = info["issues"][0]
+        settled = await api.post(f"/api/wiki/conflicts/{issue['issue_id']}/events", json={
+            "revision": info["revision"], "seq": 0, "evidence_hash": issue["evidence_hash"],
+            "status": "resolved", "conclusion": "初裁决", "reason": "评审"})
+        assert settled.status_code == 200
+
+        model.line = QUARREL.format(90)
+        await build_wiki(api)  # the evidence moved under the decision: told
+        first, = [r for r in app.state.notify_queue.recent() if r.target == "owner"]
+
+        # settled again, against the evidence as it now stands
+        info = (await api.get("/api/wiki/conflicts")).json()
+        again = [i for i in info["issues"] if i["issue_id"] == issue["issue_id"]][0]
+        settled = await api.post(f"/api/wiki/conflicts/{issue['issue_id']}/events", json={
+            "revision": info["revision"], "seq": again["seq"], "evidence_hash": again["evidence_hash"],
+            "status": "resolved", "conclusion": "再裁决", "reason": "评审"})
+        assert settled.status_code == 200
+
+        model.line = QUARREL.format(60)
+        await build_wiki(api)  # and moved again: told again
+        tellings = [r for r in app.state.notify_queue.recent() if r.target == "owner"]
+        assert len(tellings) == 2
+        assert tellings[0].event_id != tellings[1].event_id  # another telling, not the same twice
+
+
+@pytest.mark.asyncio
+async def test_the_receiver_of_a_signed_post_rejects_what_it_cannot_verify(tmp_path):
+    """A receiver holding the secret verifies what we send; a byte moved, or a signature not
+    ours, is refused — the telling may be retried, but not forged."""
+    hook = hook_of(events=FULL)
+    stamps = iter(["1766244600"])
+
+    class Timed:
+        def __call__(self):
+            return int(next(stamps))
+
+    from test_notify_events import Replies, a_reply
+    told = a_message()
+    client = Replies(a_reply(200))
+    await WebhookSender(client=client, when=Timed()).send(hook, told, "https://kb.example.com")
+    (url, body, headers), = client.posts
+    stamp = headers["X-Kwiki-Timestamp"]
+    signature = headers["X-Kwiki-Signature"]
+    assert received(b"signing-secret", stamp, body, signature) is True  # ours, as sent
+    assert received(b"signing-secret", stamp, body + b" ", signature) is False  # a byte moved
+    assert received(b"another-secret", stamp, body, signature) is False  # not our secret's word
+    assert received(b"signing-secret", str(int(stamp) - 600), body, signature) is False  # another time

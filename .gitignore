@@ -12,3 +12,4 @@ web/dist/
 .kwiki-server.lock
 *.tsbuildinfo
 .ralph/
+examples/demo_workspace/notify/

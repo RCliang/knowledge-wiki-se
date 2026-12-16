@@ -271,6 +271,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             task = asyncio.create_task(scheduler.run())
             telling = notify.Worker(notify_queue, send=send_a_telling, standings=notify_standing,
                                     refresh=refreshed)
+            api.state.notify_worker = telling  # for whoever watches the telling at work
             telling_task = asyncio.create_task(telling.run())
             try:
                 async with mcp.open():

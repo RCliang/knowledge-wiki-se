@@ -47,14 +47,16 @@ def _routes(base: str, message: Message) -> list[tuple[str, str]]:
 def _titled(message: Message) -> str:
     counts = {event["type"]: event["count"] for event in message.events}
     if message.kind == "failure":
-        return "构建未发布" + (f"（第 {message.attempt} 次尝试）" if message.attempt > 1 else "")
-    said = []
-    if counts.get("conflict.added"):
-        said.append(f"{counts['conflict.added']} 条新增冲突")
-    if counts.get("decision.stale"):
-        said.append(f"{counts['decision.stale']} 条裁决待复核")
-    heading = "、".join(said)
-    return (f"版本回滚 · {heading}" if message.rollback else f"知识库更新 · {heading}") if heading else "知识库更新"
+        title = "构建未发布" + (f"（第 {message.attempt} 次尝试）" if message.attempt > 1 else "")
+    else:
+        said = []
+        if counts.get("conflict.added"):
+            said.append(f"{counts['conflict.added']} 条新增冲突")
+        if counts.get("decision.stale"):
+            said.append(f"{counts['decision.stale']} 条裁决待复核")
+        heading = "、".join(said)
+        title = (f"版本回滚 · {heading}" if message.rollback else f"知识库更新 · {heading}") if heading else "知识库更新"
+    return f"【测试】{title}" if message.test else title
 
 
 def card_of(message: Message, public_url: str = "") -> dict:

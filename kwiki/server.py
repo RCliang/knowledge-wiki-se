@@ -27,7 +27,7 @@ from .bot import FeishuBot
 from . import notify
 from .channels import ChannelManager, ConversationHub, adapter_for
 from .channels import settings as channel_settings
-from .channels.base import AdapterStatus
+from .channels.base import AdapterStatus, DeliveryError
 from .channels.formatting import cleaned
 from .builds import Builds, recency
 from .config import load_config
@@ -231,6 +231,33 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 "detail": "" if (not cfg.feishu_bot or stands_down) else
                 "feishu_bot is on, but the Feishu app is not named: set sync.feishu.app_id and app_secret"}
 
+    def feishu_app() -> tuple:
+        """The app that notifies, as the answering bot answers with: the sync settings' own."""
+        pair = settings().feishu
+        return credential(pair.app_id), credential(pair.app_secret)
+
+    async def send_a_telling(target, message):
+        """One telling, to one target, by its own sender — the card or the signed POST, each
+        with the public address the configuration names. The same path a test telling takes."""
+        base = cleaned(config().public_url)
+        if target.type == "feishu":
+            await notify.FeishuSender(feishu_app).send(target, message, base)
+        else:
+            await notify.WebhookSender().send(target, message, base)
+
+    def refreshed(message):
+        """A message's decisions to review, checked as they stand now: one settled while
+        the message waited is dropped from it — the rest of the telling stands as made."""
+        if not message.stale:
+            return message
+        try:
+            cfg = config()
+            standing = audit.view(audit.current(cfg), audit.events(cfg))
+        except Exception:  # cannot say what stands: the telling stands as it was made
+            return message
+        still = {issue["issue_id"] for issue in standing["issues"] if issue["stale"]}
+        return notify.stale_pruned(message, still)
+
     @contextlib.asynccontextmanager
     async def lifespan(app):
         cfg = config()
@@ -242,31 +269,6 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             apply_channels()
             await asyncio.to_thread(builds.prune, cfg)
             task = asyncio.create_task(scheduler.run())
-
-            def feishu_app() -> tuple:
-                pair = settings().feishu
-                return credential(pair.app_id), credential(pair.app_secret)
-
-            async def send_a_telling(target, message):
-                base = cleaned(config().public_url)
-                if target.type == "feishu":
-                    await notify.FeishuSender(feishu_app).send(target, message, base)
-                else:
-                    await notify.WebhookSender().send(target, message, base)
-
-            def refreshed(message):
-                """A message's decisions to review, checked as they stand now: one settled while
-                the message waited is dropped from it — the rest of the telling stands as made."""
-                if not message.stale:
-                    return message
-                try:
-                    cfg = config()
-                    standing = audit.view(audit.current(cfg), audit.events(cfg))
-                except Exception:  # cannot say what stands: the telling stands as it was made
-                    return message
-                still = {issue["issue_id"] for issue in standing["issues"] if issue["stale"]}
-                return notify.stale_pruned(message, still)
-
             telling = notify.Worker(notify_queue, send=send_a_telling, standings=notify_standing,
                                     refresh=refreshed)
             telling_task = asyncio.create_task(telling.run())
@@ -594,6 +596,99 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     DECLARED = {"feishu": ("enabled", "app_id", "app_secret", "reply_scope"),
                 "slack": ("enabled", "bot_token", "app_token", "reply_scope",
                           "allowed_workspaces", "allowed_channels")}
+
+    class TargetForm(BaseModel):
+        """One registered target as a form brings it: only what the page may choose — the events
+        it takes, how much it shows, whether it stands — never its id, type or credentials, which
+        the deployment holds."""
+        id: str
+        enabled: bool | None = None
+        events: list[str] | None = None
+        detail: str | None = None
+
+    class NotificationsForm(BaseModel):
+        """The notification settings as a form brings them: which of the registered targets
+        stand, what they take and show, against the version of the configuration as it was
+        shown."""
+        version: str = ""
+        enabled: bool | None = None
+        targets: list[TargetForm] = Field(default_factory=list)
+
+    @api.get("/api/notifications")
+    def notifications_standing(actor=Depends(maintainer)):
+        """The notification targets as they stand — their aliases, what they take, their problems
+        in words — and how their tellings have gone of late: statuses, tries, sanitized errors.
+        What a target is reached with is not the page's to see."""
+        cfg = config()
+        by_target: dict = {}
+        for record in notify_queue.recent(200):
+            by_target.setdefault(record.target, []).append(
+                {"event_id": record.event_id, "kind": record.kind, "status": record.status,
+                 "attempts": record.attempts, "error": (record.last_error or "")[:160],
+                 "at": record.updated_at})
+        targets = []
+        for target in notify.targets(cfg):
+            shown = target.as_shown()
+            shown["deliveries"] = by_target.get(target.id, [])[:5]
+            targets.append(shown)
+        return {"version": version_of(raw_text()),
+                "enabled": bool((cfg.notifications or {}).get("enabled")), "targets": targets}
+
+    @api.put("/api/notifications")
+    async def save_notifications(body: NotificationsForm, actor=Depends(maintainer)):
+        """Chooses among the targets the deployment registered: which stand, what they take, how
+        much they show. The targets themselves — their ids, types and credentials — are not the
+        page's to write; a form that names one it does not know is refused."""
+        raw = (config().notifications or {})
+        registered = [item for item in (raw.get("targets") or []) if isinstance(item, dict)]
+        if not registered:
+            raise HTTPException(422, "没有已登记的通知目标：请在部署侧的配置里登记后再来选择")
+        index_of = {str(item.get("id")): place for place, item in enumerate(registered)}
+        changes = {}
+        if body.enabled is not None:
+            changes["notifications.enabled"] = body.enabled
+        for form in body.targets:
+            if form.id not in index_of:
+                raise HTTPException(422, f"目标 {form.id} 未在部署侧登记")
+            place = f"notifications.targets.{index_of[form.id]}"
+            if form.events is not None:
+                unknown = [name for name in form.events if name not in notify.EVENTS]
+                if unknown:
+                    raise HTTPException(422, f"未知的事件类型：{'、'.join(unknown)}")
+                changes[f"{place}.events"] = form.events
+            if form.detail is not None:
+                if form.detail not in ("summary", "detailed"):
+                    raise HTTPException(422, "detail 只能是 summary 或 detailed")
+                changes[f"{place}.detail"] = form.detail
+            if form.enabled is not None:
+                changes[f"{place}.enabled"] = form.enabled
+        content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
+                              "save", "notifications")
+        return {"saved": True, "version": version_of(content)}
+
+    @api.post("/api/notifications/{target_id}/test")
+    async def test_notification(target_id: str, actor=Depends(maintainer)):
+        """Sends one fictional telling, marked as a test, to a registered target: the same
+        sender, the same restrictions, no knowledge read and no model asked. What came of it is
+        the answer — sent, or why not."""
+        cfg = config()
+        if demo(cfg):
+            raise HTTPException(403, "演示工作区不向外投递：请在部署侧复制一份自己的工作区")
+        stood = [target for target in notify.targets(cfg) if target.id == target_id]
+        if not stood:
+            raise HTTPException(404, f"没有名为 {target_id} 的通知目标")
+        target = stood[0]
+        if target.problem:
+            raise HTTPException(422, f"该目标当前无法投递：{target.problem}")
+        message = notify.sample_for(target, at=datetime.now(timezone.utc).isoformat(),
+                                    token=secrets.token_hex(8))
+        try:
+            await send_a_telling(target, message)
+        except DeliveryError as exc:
+            admin_log(cfg, actor, "test", f"notification:{target_id}", f"refused: {exc.reason}")
+            return {"sent": False, "error": exc.reason, "permanent": exc.permanent}
+        admin_log(cfg, actor, "test", f"notification:{target_id}", "sent")
+        return {"sent": True}
 
     class ChannelForm(BaseModel):
         """A channel's settings as a form brings them: the fields the channel has declared, each one
@@ -1321,6 +1416,10 @@ def set_fields(text, changes):
                     if isinstance(key, yaml.ScalarNode) and key.value == step:
                         found = value
                         break
+            elif isinstance(mapping, yaml.SequenceNode) and step.lstrip("-").isdigit():
+                # a step into one item of a list: the registered targets, one at a time
+                index = int(step)
+                found = mapping.value[index] if 0 <= index < len(mapping.value) else None
             if found is None:
                 if change is not None:  # a removal of what is not there is no change at all
                     add_missing(mapping, segments[at:], change)
@@ -1331,6 +1430,10 @@ def set_fields(text, changes):
                 if isinstance(key, yaml.ScalarNode) and key.value == segments[-1]:
                     if change is None:
                         edits.append(("remove", key.start_mark.line, value.end_mark.line))
+                    elif isinstance(value, yaml.SequenceNode):
+                        # a list written in block form becomes the flow form, on its key's line
+                        edits.append(("replace", key.start_mark, value.end_mark,
+                                      f"{key.value}: {_spelled(change)}"))
                     elif isinstance(value, yaml.ScalarNode):
                         edits.append(("replace", value.start_mark, value.end_mark, _spelled(change)))
                     else:
@@ -1346,7 +1449,12 @@ def set_fields(text, changes):
     for edit in sorted(edits, key=lambda e: e[1] if e[0] != "replace" else e[1].line, reverse=True):
         if edit[0] == "replace":
             _, start, end, spelled = edit
-            lines[start.line] = f"{lines[start.line][:start.column]}{spelled}{lines[end.line][end.column:]}"
+            if end.line == start.line:  # the value stands whole on its own line
+                lines[start.line] = f"{lines[start.line][:start.column]}{spelled}{lines[end.line][end.column:]}"
+                continue
+            # a value written over several lines: the flow form takes its place, and the line
+            # the span ends on — the next key's line, in a block file — stays whole, as it was
+            lines[start.line] = f"{lines[start.line][:start.column]}{spelled}"
             del lines[start.line + 1:end.line]
         elif edit[0] == "remove":
             _, first, last = edit

@@ -163,3 +163,127 @@ async def test_a_telling_that_would_not_be_made_never_changes_the_build(tmp_path
         assert job["status"] == "completed"  # the build stands, whatever the telling did
         lines = (tmp_path / "ws" / "runs" / run_id / "events.jsonl").read_text(encoding="utf-8")
         assert "notify_failed" in lines  # the failure of the telling is a diagnostic of the run
+
+
+# --- managing the telling ----------------------------------------------------------------------------
+
+import kwiki.bot as bots
+from kwiki import notify
+from kwiki.notify import WebhookSender
+
+
+class Carded:
+    """The Feishu connection stood in for, keeping every card it was asked to send — in one
+    outbox, whoever's instance the service happens to build."""
+
+    outbox = []
+
+    def __init__(self, app_id, app_secret):
+        pass
+
+    async def send(self, cards, to, key=""):
+        Carded.outbox.append((to, key, cards))
+        return "om_test"
+
+
+@pytest.mark.asyncio
+async def test_the_targets_are_shown_without_their_secrets_and_their_tellings_of_late(tmp_path, recipients):
+    app = service(tmp_path, ScriptedLLM(), notifications=NOTIFIED)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://away") as away:
+            assert (await away.get("/api/notifications")).status_code == 401  # a maintainer's alone
+        standing = (await api.get("/api/notifications")).json()
+        assert standing["enabled"] is True and standing["version"]
+        owner, ops = standing["targets"]
+        assert (owner["id"], owner["type"], owner["detail"]) == ("owner", "feishu", "detailed")
+        assert "ou_alice" not in json.dumps(standing)  # the recipient is not the page's to see
+        assert "signing-secret" not in json.dumps(standing) and "ops.example.com" not in json.dumps(standing)
+        assert owner["deliveries"] == []  # nothing told yet
+        # a telling of late, with its status and its sanitized error
+        told = a_message()
+        app.state.notify_queue.put([told], "v")
+        app.state.notify_queue.retry(told.event_id, "webhook 应答 503", 123.0)
+        standing = (await api.get("/api/notifications")).json()
+        owner, = [t for t in standing["targets"] if t["id"] == told.target_id]
+        (delivery,) = owner["deliveries"]
+        assert delivery["status"] == "pending" and delivery["attempts"] == 1
+        assert delivery["error"] == "webhook 应答 503"
+
+
+def a_message():
+    from kwiki.notify import Message
+    return Message(event_id="pub:told", kind="publish", target_id="owner",
+                   events=({"type": "conflict.added", "count": 1},))
+
+
+@pytest.mark.asyncio
+async def test_the_form_chooses_among_the_registered_targets_and_nothing_else(tmp_path, recipients):
+    app = service(tmp_path, ScriptedLLM(), notifications=NOTIFIED)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        standing = (await api.get("/api/notifications")).json()
+        version = standing["version"]
+        unknown = await api.put("/api/notifications", json={
+            "version": version, "targets": [{"id": "stranger", "enabled": True}]})
+        assert unknown.status_code == 422 and "未在部署侧登记" in unknown.json()["detail"]
+        named = await api.put("/api/notifications", json={
+            "version": version, "targets": [{"id": "ops", "events": ["meteor.fell"]}]})
+        assert named.status_code == 422 and "meteor.fell" in named.json()["detail"]
+        stale = await api.put("/api/notifications", json={
+            "version": "an-old-one", "targets": [{"id": "ops", "enabled": False}]})
+        assert stale.status_code == 409  # the section moved under the form
+
+        saved = await api.put("/api/notifications", json={
+            "version": version,
+            "targets": [{"id": "ops", "events": ["build.failed", "decision.stale"],
+                         "detail": "detailed", "enabled": False}]})
+        assert saved.status_code == 200 and saved.json()["saved"] is True
+        raw = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+        # the registered list, edited where the form said — ids and credentials as they were
+        assert "meteor" not in raw and "OPS_URL" in raw
+        from kwiki.config import load_config
+        cfg = load_config(tmp_path / "config.yaml")
+        ops, = [t for t in cfg.notifications["targets"] if t["id"] == "ops"]
+        assert ops["events"] == ["build.failed", "decision.stale"] and ops["detail"] == "detailed"
+        assert ops["enabled"] is False and ops["url_env"] == "OPS_URL"
+        # and the choice took effect at once
+        standing = (await api.get("/api/notifications")).json()
+        ops, = [t for t in standing["targets"] if t["id"] == "ops"]
+        assert ops["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_test_telling_is_fictional_marked_and_sent_the_same_way(tmp_path, recipients, monkeypatch):
+    Carded.outbox.clear()
+    monkeypatch.setattr(bots, "LongConnection", Carded)
+    posted = []
+
+    async def hooked(self, target, message, public_url=""):
+        posted.append((target.id, message))
+        return None
+
+    monkeypatch.setattr(WebhookSender, "send", hooked)
+    app = service(tmp_path, ScriptedLLM(), notifications=NOTIFIED)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        missing = await api.post("/api/notifications/stranger/test")
+        assert missing.status_code == 404
+
+        sent = await api.post("/api/notifications/owner/test")
+        assert sent.status_code == 200 and sent.json()["sent"] is True
+        (to, key, told), = Carded.outbox
+        assert to == "ou_alice" and key.startswith("test:")  # a telling of its own, keyed as a test
+        # the target takes failures among its events: the sample says it is one, and a fiction
+        assert told["header"]["title"]["content"].startswith("【测试】构建未发布")
+        assert "虚构" in json.dumps(told, ensure_ascii=False)  # the reason says it is a fiction
+        body = [part["content"] for part in told["body"]["elements"] if part.get("tag") == "markdown"]
+        assert any("测试样例" in part for part in body)
+
+        sent = await api.post("/api/notifications/ops/test")  # the webhook target, the same way
+        assert sent.status_code == 200 and sent.json()["sent"] is True
+        (identity, message), = posted
+        assert identity == "ops" and message.test is True and message.kind == "failure"
+        assert message.error.startswith("测试样例")
+        # no knowledge was read and no model asked: the fiction carries its own grounds
+        assert message.revision == "" and message.run_id == "test-run"

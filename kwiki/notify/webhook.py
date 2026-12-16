@@ -52,6 +52,8 @@ def body_of(message: Message, public_url: str = "") -> bytes:
     if message.kind == "failure":
         body["attempt"] = message.attempt
         body["reason"] = reason_code(message.error)
+    if message.test:
+        body["test"] = True
     if public_url:
         base = public_url.rstrip("/")
         links = {}

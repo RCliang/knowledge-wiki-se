@@ -39,6 +39,7 @@ class Message:
     missing: int = 0              # supplementary: evidence thin on the ground
     changed_documents: int = 0    # supplementary: documents the run took in
     error: str = ""               # a failure's reason, as the run said it
+    test: bool = False            # a fictional telling for trying a target with
 
 
 def _publish_id(kb: str, revision: str, target_id: str) -> str:
@@ -115,4 +116,26 @@ def stale_pruned(message: Message, still: set) -> Message | None:
     return replace(message, stale=kept, events=tuple(events))
 
 
-__all__ = ["DETAIL_ROOM", "Message", "failure_summaries", "publish_summaries", "stale_pruned"]
+def sample_for(target: Target, *, at: str, token: str) -> Message:
+    """A fictional telling for trying a target with: marked as a test, made of nothing real — no
+    knowledge read, no model asked — only the shape of what a telling is, with the counts of the
+    events the target takes and issues named as the fictions they are."""
+    event_id = "test:" + digest([target.id, token])
+    if "build.failed" in target.events:
+        return Message(event_id=event_id, kind="failure", target_id=target.id, run_id="test-run",
+                       attempt=1, at=at, events=({"type": "build.failed", "count": 1},),
+                       error="测试样例：目录检查未通过（虚构）", test=True)
+    events, stale, added = [], (), ()
+    if "conflict.added" in target.events or not target.events:
+        events.append({"type": "conflict.added", "count": 2})
+        added = ({"issue_id": "test-added", "topic": "测试新增议题（虚构）"},)
+    if "decision.stale" in target.events:
+        events.append({"type": "decision.stale", "count": 1})
+        stale = ({"issue_id": "test-stale", "topic": "测试复核议题（虚构）", "seq": 1},)
+    return Message(event_id=event_id, kind="publish", target_id=target.id, revision="git:test",
+                   run_id="test-run", at=at, events=tuple(events), stale=stale, added=added,
+                   changed_documents=2, test=True)
+
+
+__all__ = ["DETAIL_ROOM", "Message", "failure_summaries", "publish_summaries", "sample_for",
+           "stale_pruned"]

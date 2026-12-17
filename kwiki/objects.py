@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 from pathlib import Path
 
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -90,5 +92,43 @@ def text_of(entry: dict, objects: Path) -> str:
     return (Path(objects) / (entry["hash"] + ".txt")).read_text(encoding="utf-8")
 
 
-__all__ = ["MANIFEST", "digest_of", "manifest", "read_manifest", "store", "text_of",
-           "verify", "write_manifest"]
+def materialize(entries: list, objects: Path, target: Path) -> dict:
+    """Places each manifest entry's content at `target/<slug>.txt` — the path every reader of a
+    run's corpus has always read, so nothing downstream changes. The content comes from the
+    immutable object store, never linked from a mutable source: a hard link is used when the
+    object and the target share a filesystem and the platform allows it, a copy when they do not
+    or it will not — a cross-device or a permission is a fallback, never a failure. The reader
+    holds the contract: it does not write in place; a modification makes a new object and
+    replaces the path, for a link into the store would carry a write straight into the object."""
+    objects, target = Path(objects), Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    report = {"linked": [], "copied": []}
+    for entry in entries:
+        source = objects / (entry["hash"] + ".txt")
+        placed = target / (entry["slug"] + ".txt")
+        try:
+            os.link(source, placed)
+            report["linked"].append(entry["slug"])
+        except OSError:  # cross-device, unsupported, or not permitted: a copy, as good as a link
+            shutil.copyfile(source, placed)
+            report["copied"].append(entry["slug"])
+    return report
+
+
+def check_placed(target: Path, entries: list) -> list:
+    """Whether every placed file still says what its entry says — and whether the objects behind
+    them do too, for a write through a link lands in the object itself. Problems are named; the
+    caller refuses to publish on any of them."""
+    problems = []
+    for entry in entries:
+        placed = Path(target) / (entry["slug"] + ".txt")
+        if not placed.is_file():
+            problems.append(f"{entry['slug']} 的语料文件缺失")
+            continue
+        if digest_of(placed.read_text(encoding="utf-8")) != entry["hash"]:
+            problems.append(f"{entry['slug']} 的语料与清单不符：校验失败，禁止发布")
+    return problems
+
+
+__all__ = ["MANIFEST", "check_placed", "digest_of", "manifest", "materialize", "read_manifest",
+           "store", "text_of", "verify", "write_manifest"]

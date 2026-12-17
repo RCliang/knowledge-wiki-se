@@ -455,7 +455,7 @@ class Pipeline:
             task=(
                 f"已有 {len(ckpt.analyzed)}/{len(ckpt.batches)} 个 Analyzer 批次完成。"
                 "请对 wiki/ 执行全局整理：合并去重、核查冲突并标注 CONFLICT、修复全库链接、"
-                "对 escalations.md 排序，并完善 _index.md 与 SKILL.md。"
+                "对 escalations.md 排序，并完善 SKILL.md。"
             ),
             make_sandbox=lambda: sandbox,
             run_dir=run_dir,

@@ -158,5 +158,60 @@ class ReadGuard:
         return sorted(self._windows)
 
 
+def validate_result(answer: dict, batch: Batch, records: dict, *, doc_dir: Path,
+                    pages: dict = None) -> dict:
+    """Checks a model's answer against what it was given and what it wrote: every document of the
+    batch answered, nothing answered that was not given, every write on a page the plan allowed,
+    the documents unchanged since they were packaged, every source a document that exists, and no
+    old value still standing as a current fact where the answer says it was replaced. The model's
+    own word that it is done proves nothing — what passes, passes because it was checked.
+
+    `pages` maps the written pages' paths to their texts as they now stand; what it leaves out,
+    the old-value check leaves out too."""
+    import hashlib
+    problems = []
+    by_slug = {item.get("slug"): item for item in (answer.get("documents") or [])}
+
+    members = set(batch.members)
+    answered = set(by_slug)
+    for slug in sorted(members - answered):
+        problems.append(f"{slug} 未作答：输入未覆盖")
+    for slug in sorted(answered - members):
+        problems.append(f"{slug} 不在本批输入中")
+
+    for slug in sorted(members & answered):
+        item = by_slug[slug]
+        record = records.get(slug) or {}
+        status = item.get("status")
+        if status not in ("patched", "needs_full_extract"):
+            problems.append(f"{slug} 的状态 {status!r} 不是合法值")
+        if status == "patched" and item.get("needs_full_extract"):
+            problems.append(f"{slug} 状态为 patched 却又要求全文")
+        # the document as it stands is still the document that was packaged
+        text = (doc_dir / (slug + ".txt")).read_text(encoding="utf-8")
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+        if record.get("new_hash") and digest != record["new_hash"]:
+            problems.append(f"{slug} 的内容在打包后发生了变化：哈希不一致")
+        # every write on a page the plan allowed
+        allowed = set(record.get("expected_paths") or [])
+        for path in item.get("writes") or []:
+            if path not in allowed:
+                problems.append(f"{slug} 写入了计划外的路径 {path}")
+        # every source a document that exists
+        known = {p.stem for p in doc_dir.glob("*.txt")}
+        for change in item.get("changes") or []:
+            if change.get("source") not in known:
+                problems.append(f"{slug} 引用了不存在的来源 {change.get('source')!r}")
+            # an old value replaced must not still stand as a current fact
+            if change.get("action") == "replaced" and change.get("was") and pages:
+                said = change["was"]
+                for path, page_text in pages.items():
+                    if path not in (item.get("writes") or []):
+                        continue
+                    if said in page_text and f"was {said}" not in page_text:
+                        problems.append(f"{slug} 的旧值「{said}」仍列为现行事实")
+    return {"ok": not problems, "problems": problems}
+
+
 __all__ = ["Batch", "BeyondWindow", "Pack", "ReadGuard", "original_of", "package",
-           "plan_batches", "windows_of", "write_packages"]
+           "plan_batches", "validate_result", "windows_of", "write_packages"]

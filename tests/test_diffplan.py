@@ -213,3 +213,81 @@ def test_the_patch_prompt_loads_and_says_what_it_must():
     text = prompts.load("incremental_diff_patch")
     for said in ("was", "until", "CONFLICT", "needs_full_extract", "50 行", "拼回整篇"):
         assert said in text  # the evolution format, the contradiction rule, the degradation, the fence
+
+
+# --- the model's answer, checked against what it was given ---------------------------------------------
+
+from kwiki.diffpack import Pack, plan_batches, validate_result
+from kwiki.diffplan import _digest
+
+
+def checked(tmp_path, answer, batch_members=("doc-a",), pages=None, hashes=None):
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    for slug in ("doc-a", "doc-b", "other"):
+        (tmp_path / "docs" / f"{slug}.txt").write_text("body", encoding="utf-8")  # no newline: the digest is of just this
+    packs = [Pack(slug=slug, text="x", chars=1, blocks=1, old_hash="a" * 24,
+                  new_hash=(hashes or {}).get(slug, _digest("body")), affected=["entities/acme.md"])
+             for slug in batch_members]
+    (batch,) = plan_batches(packs, batch_chars=10_000, instruction_chars=1, reserve_chars=1)
+    records = {pack.slug: {"expected_paths": ["entities/acme.md"], "new_hash": pack.new_hash}
+               for pack in packs}
+    return validate_result(answer, batch, records, doc_dir=tmp_path / "docs", pages=pages or {})
+
+
+def a_good_answer(slug="doc-a"):
+    return {"documents": [{"slug": slug, "status": "patched",
+                           "changes": [{"action": "replaced", "fact": "超时 15s",
+                                        "source": "doc-a", "was": "超时 30s", "until": "2026-12-16"}],
+                           "writes": ["entities/acme.md"], "needs_full_extract": False}]}
+
+
+def test_a_good_answer_passes_whole(tmp_path):
+    pages = {"entities/acme.md": "- 超时 15s was 超时 30s until 2026-12-16, per doc-a。[source: doc-a]"}
+    report = checked(tmp_path, a_good_answer(), pages=pages)
+    assert report["ok"] and report["problems"] == []
+
+
+def test_an_answer_that_misses_or_invents_its_input_is_refused(tmp_path):
+    missed = checked(tmp_path, {"documents": []})
+    assert "doc-a 未作答：输入未覆盖" in missed["problems"]
+    invented = checked(tmp_path, {"documents": [{"slug": "doc-b", "status": "patched",
+                                                 "changes": [], "writes": [],
+                                                 "needs_full_extract": False}]})
+    assert "doc-b 不在本批输入中" in invented["problems"]
+
+
+def test_a_status_that_cannot_be_or_a_write_beyond_the_plan_is_a_problem(tmp_path):
+    bad_status = checked(tmp_path, {"documents": [{"slug": "doc-a", "status": "done",
+                                                   "changes": [], "writes": [],
+                                                   "needs_full_extract": False}]})
+    assert any("不是合法值" in p for p in bad_status["problems"])
+    both = checked(tmp_path, {"documents": [{"slug": "doc-a", "status": "patched",
+                                             "changes": [], "writes": [],
+                                             "needs_full_extract": True}]})
+    assert any("却又要求全文" in p for p in both["problems"])
+    stray = checked(tmp_path, {"documents": [{"slug": "doc-a", "status": "patched",
+                                              "changes": [], "writes": ["entities/elsewhere.md"],
+                                              "needs_full_extract": False}]})
+    assert any("计划外的路径" in p for p in stray["problems"])
+
+
+def test_a_document_that_changed_after_packaging_is_caught(tmp_path):
+    answer = a_good_answer()
+    report = checked(tmp_path, answer, hashes={"doc-a": "0" * 24})
+    assert any("哈希不一致" in p for p in report["problems"])
+
+
+def test_a_source_that_does_not_exist_is_a_problem(tmp_path):
+    answer = a_good_answer()
+    answer["documents"][0]["changes"][0]["source"] = "no-such-doc"
+    report = checked(tmp_path, answer)
+    assert any("不存在的来源" in p for p in report["problems"])
+
+
+def test_an_old_value_still_standing_as_current_is_the_refusal_it_deserves(tmp_path):
+    standing = {"entities/acme.md": "- 超时 30s。  [source: doc-a]"}  # the old value, bare
+    report = checked(tmp_path, a_good_answer(), pages=standing)
+    assert any("仍列为现行事实" in p for p in report["problems"])
+    kept = {"entities/acme.md": "- 超时 15s was 超时 30s until 2026-12-16。[source: doc-a]"}
+    report = checked(tmp_path, a_good_answer(), pages=kept)
+    assert report["ok"]  # kept as history, as the plan asks: not a current fact

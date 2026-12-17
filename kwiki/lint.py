@@ -228,3 +228,84 @@ def sweep_stubs(wiki_dir: Path) -> tuple[list[tuple[str, str]], list[tuple[str, 
         else:
             left.append((rel, target))
     return removed, left
+
+
+def redirect_map(wiki_dir: Path) -> tuple[dict[str, str], dict[str, set[str]], set[str]]:
+    """The redirects the stubs stand for, taken before any of them is swept: (mapping, ambiguous,
+    broken). `mapping` names each stub's slug with the one page its chain ends at; `ambiguous`
+    names a slug whose chain has more than one candidate, left for a maintainer to choose;
+    `broken` names a slug whose chain ends nowhere — deleted with no replacement."""
+    wiki_dir = Path(wiki_dir)
+    files = load_wiki(wiki_dir)
+    stubs: dict[str, list[str]] = {}
+    for rel, text in files.items():
+        matched = STUB.match(text)
+        if matched:
+            stubs.setdefault(Path(rel).stem, []).append(matched.group(1).strip())
+    standing = {Path(rel).stem for rel, text in files.items() if not STUB.match(text)}
+
+    def resolve(slug: str, seen: frozenset) -> set[str]:
+        if slug in standing:
+            return {slug}
+        if slug in seen or slug not in stubs:
+            return set()  # a loop, or gone with no replacement at all
+        return set().union(*(resolve(target, seen | {slug}) for target in stubs[slug]))
+
+    mapping, ambiguous, broken = {}, {}, set()
+    for slug in stubs:
+        ends = resolve(slug, frozenset())
+        if len(ends) == 1:
+            mapping[slug] = ends.pop()
+        elif ends:
+            ambiguous[slug] = ends
+        else:
+            broken.add(slug)
+    return mapping, ambiguous, broken
+
+
+_LINK = re.compile(r"\[\[([^\[\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]")  # target and alias both
+
+
+def rewrite_redirects(wiki_dir: Path, mapping: dict[str, str], ambiguous: dict,
+                      broken: set) -> dict:
+    """Rewrites the links of every page (save the index's own, whose guide is the maintainers'
+    and whose zone is regenerated) to the page each stub ends at. A link to an ambiguous slug is
+    left as it stands and said in the report, for a maintainer to choose; a link to a slug whose
+    chain ends nowhere is laid down as plain words, the link taken out and the page named in the
+    report. Nothing is guessed."""
+    wiki_dir = Path(wiki_dir)
+    report = {"rewritten": [], "ambiguous": [], "unlinked": []}
+    for rel, text in sorted(load_wiki(wiki_dir).items()):
+        if rel == "_index.md" or rel == "_schema.md":
+            continue  # the index's guide is the maintainers' own; its zone is built anew
+
+        def retarget(matched) -> str:
+            target, alias = matched.group(1).strip(), matched.group(2)
+            stem = Path(target).stem if "/" in target or target.endswith(".md") else target
+            if stem in mapping:
+                kept = f"|{alias}" if alias is not None else ""
+                report["rewritten"].append((rel, stem, mapping[stem]))
+                return f"[[{mapping[stem]}{kept}]]"
+            if stem in ambiguous:
+                report["ambiguous"].append((rel, stem, sorted(ambiguous[stem])))
+                return matched.group(0)  # a maintainer's to choose: left as it stands
+            if stem in broken:
+                report["unlinked"].append((rel, stem))
+                return alias or stem  # plain words: the link is taken out, the text stays
+            return matched.group(0)
+
+        rewritten = _LINK.sub(retarget, text)
+        if rewritten != text:
+            (wiki_dir / rel).write_text(rewritten, encoding="utf-8", newline="\n")
+    return report
+
+
+def sweep_with_redirects(wiki_dir: Path) -> dict:
+    """Stub cleanup in the plan's order: the redirects are taken first, the links of every page
+    follow them, and only then are the stubs themselves deleted — so no link is left pointing at
+    a page that is about to be swept. The report says what was rewritten, what was left for a
+    maintainer, what was laid down as plain words, and which stubs went and stayed."""
+    mapping, ambiguous, broken = redirect_map(wiki_dir)
+    report = rewrite_redirects(wiki_dir, mapping, ambiguous, broken)
+    report["removed"], report["left"] = sweep_stubs(wiki_dir)
+    return report

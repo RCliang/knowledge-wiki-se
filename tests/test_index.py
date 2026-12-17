@@ -126,3 +126,65 @@ def test_the_entries_come_back_by_path_for_the_build_to_check(wiki):
     assert result["entries"]["entities/order-service.md"] == "entities/service"
     assert result["entries"]["entities/trade-team.md"] == "entities/team"
     assert result["entries"]["relations/design-order-v2.md"] == "relations/design-order-v2"
+
+
+# --- the redirects the stubs stand for ----------------------------------------------------------------
+
+from kwiki.lint import redirect_map, rewrite_redirects, sweep_with_redirects
+
+
+def test_a_stubs_links_follow_it_to_where_it_ends(wiki):
+    # a rename left a stub: every link to the old page finds the new one before the stub goes
+    (wiki / "entities" / "order-svc.md").write_text("MOVED TO [[order-service]]\n", encoding="utf-8")
+    (wiki / "entities" / "payment-service.md").write_text(
+        (wiki / "entities" / "payment-service.md").read_text(encoding="utf-8")
+        + "\n- 旧称见 [[order-svc]] 与 [[order-svc|旧订单页]]。\n", encoding="utf-8")
+    report = sweep_with_redirects(wiki)
+    assert ("entities/order-svc.md", "order-service") in report["removed"]
+    body = (wiki / "entities" / "payment-service.md").read_text(encoding="utf-8")
+    assert "[[order-service]] 与 [[order-service|旧订单页]]" in body  # followed, alias kept
+    assert "order-svc" not in body
+    assert not (wiki / "entities" / "order-svc.md").exists()  # the stub went, links rewritten first
+
+
+def test_a_chain_of_stubs_is_followed_to_its_end(wiki):
+    (wiki / "entities" / "a.md").write_text("MOVED TO [[b]]\n", encoding="utf-8")
+    (wiki / "entities" / "b.md").write_text("MOVED TO [[order-service]]\n", encoding="utf-8")
+    mapping, ambiguous, broken = redirect_map(wiki)
+    assert mapping == {"a": "order-service", "b": "order-service"}
+    assert not ambiguous and not broken
+
+
+def test_an_ambiguous_end_is_left_for_a_maintainer_to_choose(wiki):
+    # the same slug points two ways: no link is rewritten, both are said in the report
+    (wiki / "entities" / "old.md").write_text("MOVED TO [[order-service]]\n", encoding="utf-8")
+    (wiki / "relations" / "old.md").write_text("MOVED TO [[payment-service]]\n", encoding="utf-8")
+    (wiki / "entities" / "payment-service.md").write_text(
+        (wiki / "entities" / "payment-service.md").read_text(encoding="utf-8")
+        + "\n- 争议引用 [[old|某旧页]]。\n", encoding="utf-8")
+    report = sweep_with_redirects(wiki)
+    body = (wiki / "entities" / "payment-service.md").read_text(encoding="utf-8")
+    assert "[[old|某旧页]]" in body  # not guessed: the link stands as it was
+    (page, stem, candidates), = report["ambiguous"]
+    assert (page, stem) == ("entities/payment-service.md", "old") and len(candidates) == 2
+
+
+def test_a_link_to_an_end_that_is_nowhere_is_laid_down_in_plain_words(wiki):
+    # the stub's own target is gone: the link keeps its words, loses the link, is named in the report
+    (wiki / "entities" / "ghost.md").write_text("MOVED TO [[nowhere-at-all]]\n", encoding="utf-8")
+    (wiki / "entities" / "payment-service.md").write_text(
+        (wiki / "entities" / "payment-service.md").read_text(encoding="utf-8")
+        + "\n- 已删的 [[ghost|幽灵页]] 一说。\n", encoding="utf-8")
+    report = sweep_with_redirects(wiki)
+    body = (wiki / "entities" / "payment-service.md").read_text(encoding="utf-8")
+    assert "已删的 幽灵页 一说。" in body  # plain words, the link taken out
+    assert ("entities/payment-service.md", "ghost") in report["unlinked"]
+    assert (wiki / "entities" / "ghost.md").exists()  # the broken stub itself stays, to be seen
+
+
+def test_the_indexs_own_words_are_never_redirected(wiki):
+    # the guide is the maintainers' and the zone is built anew: neither is touched here
+    (wiki / "entities" / "order-svc.md").write_text("MOVED TO [[order-service]]\n", encoding="utf-8")
+    before = (wiki / "_index.md").read_text(encoding="utf-8")
+    sweep_with_redirects(wiki)
+    assert (wiki / "_index.md").read_text(encoding="utf-8") == before

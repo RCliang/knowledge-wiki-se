@@ -157,3 +157,59 @@ def test_the_part_slices_map_back_to_their_documents():
     assert original_of("doc-a.part12") == "doc-a"
     assert original_of("doc-a") == "doc-a"
     assert original_of("doc-a.part2.txt") == "doc-a.part2.txt"  # only the tail counts
+
+
+# --- the fence around a diff task's reads --------------------------------------------------------------
+
+from kwiki.diffpack import BeyondWindow, ReadGuard, windows_of
+from kwiki.tools import Mount, Sandbox, ToolError
+
+
+def a_page(cite_at, length=200):
+    lines = [f"第 {n} 行的普通内容。" for n in range(1, length + 1)]
+    lines[cite_at - 1] = f"- 引用行。[source: doc-a | as-of: 2026-12-16]"
+    return "\n".join(lines)
+
+
+def test_the_windows_reach_fifty_lines_around_each_citation():
+    page = a_page(cite_at=100)
+    windows = windows_of(page, "doc-a")
+    (low, high), = windows
+    assert (low, high) == (50, 150)  # fifty above and below the cited line
+    assert windows_of(page, "doc-b") == []  # a page that never cites it has no window
+    two = windows_of(a_page(cite_at=100).replace(
+        "第 20 行的普通内容。", "- 又一引用。[source: doc-a]"), "doc-a")
+    assert two == [(1, 70), (50, 150)]  # two citations: clamped at the page's start, and the later one
+
+
+def test_the_guard_refuses_what_the_reach_does_not_cover():
+    guard = ReadGuard({"entities/acme.md": windows_of(a_page(cite_at=100), "doc-a")})
+    assert guard.allows("entities/acme.md", 60, 140)   # inside the window
+    assert guard.allows("entities/acme.md", 50, 150)   # the whole window
+    assert not guard.allows("entities/acme.md", 49, 60)  # one line above the reach
+    assert not guard.allows("entities/acme.md", 100, 200)  # reaching past the end
+    assert not guard.allows("entities/other.md", 1, 10)  # a page with no window at all
+    with pytest.raises(BeyondWindow, match="降级"):
+        guard.check("entities/acme.md", 1, 200)  # a whole-page read: refused, degraded
+
+
+def test_the_tool_layer_enforces_the_fence(tmp_path):
+    page = a_page(cite_at=100)
+    (tmp_path / "entities").mkdir(parents=True)
+    (tmp_path / "entities" / "acme.md").write_text(page, encoding="utf-8")
+    guard = ReadGuard({"entities/acme.md": windows_of(page, "doc-a")})
+    sandbox = Sandbox.of(Mount("wiki", tmp_path, writable=True))
+    sandbox.read_guard = guard
+    inside = sandbox.read_file("wiki/entities/acme.md", 90, 110)
+    assert "引用行" in inside  # within the reach: read as usual
+    with pytest.raises(BeyondWindow, match="降级"):
+        sandbox.read_file("wiki/entities/acme.md", 1, 200)  # the whole page: refused, degraded
+    sandbox.read_guard = None
+    assert "第 1 行" in sandbox.read_file("wiki/entities/acme.md", 1, 5)  # no fence: as before
+
+
+def test_the_patch_prompt_loads_and_says_what_it_must():
+    from kwiki import prompts
+    text = prompts.load("incremental_diff_patch")
+    for said in ("was", "until", "CONFLICT", "needs_full_extract", "50 行", "拼回整篇"):
+        assert said in text  # the evolution format, the contradiction rule, the degradation, the fence

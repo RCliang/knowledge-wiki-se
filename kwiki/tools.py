@@ -57,6 +57,7 @@ class Mount:
 class Sandbox:
     mounts: dict[str, Mount]
     written: set[str] = field(default_factory=set)  # virtual paths created or edited
+    read_guard: Any = None  # a diff task's fence: reads beyond its reach are refused by the tool
 
     # --- construction helpers --------------------------------------------------------------------
     @classmethod
@@ -177,6 +178,9 @@ class Sandbox:
 
     def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
         mount, rel = self._split(path)
+        if self.read_guard is not None:
+            end = end_line if end_line else start_line + READ_DEFAULT_LINES - 1
+            self.read_guard.check(rel.as_posix(), int(start_line or 1), int(end))
         if rel.as_posix() in mount.denied_reads:
             raise ToolError(f"{path} is outside this task's view; the index is not the model's to read")
         target = self._read_target(mount, rel)

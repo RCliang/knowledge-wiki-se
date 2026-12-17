@@ -115,4 +115,48 @@ def write_packages(packs: list[Pack], changes_dir: Path) -> dict:
     return written
 
 
-__all__ = ["Batch", "Pack", "original_of", "package", "plan_batches", "write_packages"]
+READ_REACH = 50  # the lines around a cited line a diff task may read
+
+
+class BeyondWindow(Exception):
+    """A read the fence refuses: outside the reach of every difference the task is about. The
+    task degrades to the whole document — it never reaches around the fence."""
+
+
+def windows_of(page: str, slug: str) -> list:
+    """The stretches of a page a diff task for `slug` may read: fifty lines above and below every
+    line that cites the document — the places its change lands. A page that never cites it has
+    no window at all."""
+    lines = page.splitlines()
+    cited = [index for index, line in enumerate(lines, 1) if slug in _CITED.findall(line)]
+    return [(max(1, at - READ_REACH), min(len(lines), at + READ_REACH)) for at in cited]
+
+
+_CITED = __import__("re").compile(r"\[source:\s*([a-z0-9-]+)", re.I)
+
+
+class ReadGuard:
+    """The fence around a diff task's reads, enforced by the tool layer: only the lines within
+    reach of a citation the task is about may be read, on the pages that carry one. Nothing
+    walks outside it, and no series of calls pieces a whole page back together — what the fence
+    refuses is a degradation, not a retry."""
+
+    def __init__(self, windows: dict):
+        self._windows = {path: spans for path, spans in windows.items() if spans}
+
+    def allows(self, path: str, start: int, end: int) -> bool:
+        spans = self._windows.get(path)
+        if not spans:
+            return False
+        return any(start >= low and end <= high for low, high in spans)
+
+    def check(self, path: str, start: int, end: int) -> None:
+        if not self.allows(path, start, end):
+            raise BeyondWindow(f"{path} 的 {start}-{end} 行在差异触达范围之外：降级为全文处理")
+
+    def pages(self) -> list:
+        return sorted(self._windows)
+
+
+__all__ = ["Batch", "BeyondWindow", "Pack", "ReadGuard", "original_of", "package",
+           "plan_batches", "windows_of", "write_packages"]

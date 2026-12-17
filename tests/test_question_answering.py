@@ -4,13 +4,15 @@ import asyncio
 import contextlib
 import json
 import re
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import yaml
 
-from kwiki import query
+from kwiki import audit, query
 from kwiki.config import Config, ModelConfig, RunnerLimits
 from kwiki.query import ask
 from kwiki.runner import AgentRunner, STREAM_UNSUPPORTED
@@ -330,7 +332,7 @@ async def session(tmp_path, model, **options):
     """A running service whose workspace holds a wiki built from one uploaded document."""
     app = service(tmp_path, model, **options)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
         api.app = app  # what only the service itself can tell
         assert (await api.post("/api/docs/upload", files={"file": ("doc-a.md", b"design")})).is_success
         run_id = (await api.post("/api/runs/build", json={"mode": "full"})).json()["run_id"]
@@ -564,3 +566,134 @@ async def test_the_page_receives_the_answer_as_it_is_written(tmp_path):
         answer = events[-1]
         assert answer["text"] == text
         assert answer["sources"][0]["doc_slug"] == "doc-a" and answer["outlinks"] == []
+
+
+class Linked(Held):
+    """Held whose answer names the page the demo corpus keeps its conflicts on."""
+
+    def __init__(self, says):
+        super().__init__()
+        self.says = says
+
+    async def _create(self, messages, tools=None, **kwargs):
+        if "只读问答的技术分析师 Agent" in messages[0]["content"]:
+            question = the_question(messages[-1]["content"])
+            self.started.append(question)
+            if question.startswith("slow"):
+                self.entered.set()
+                while not self.release.is_set():
+                    await asyncio.sleep(0.02)
+            return _resp(self.says)
+        return await super()._create(messages, tools, **kwargs)
+
+
+DEMO = Path(__file__).resolve().parents[1] / "examples/demo_workspace"
+THE_PAGE = "entities/order-service.md"
+
+
+def demo_library(tmp_path, model):
+    """A service on a copy of the packaged demo library, with its two documented conflicts, and the
+    configuration that goes with it."""
+    for name in ("wiki", "data_room"):
+        shutil.copytree(DEMO / name, tmp_path / "kb" / name)
+    settings = tmp_path / "cfg.yaml"
+    settings.write_text(yaml.safe_dump({"workspace": str(tmp_path / "kb")}), encoding="utf-8", newline="\n")
+    return create_app(settings, client_factory=lambda _: model), Config(workspace=tmp_path / "kb")
+
+
+@pytest.mark.asyncio
+async def test_an_answer_keeps_the_view_it_was_pinned_to_and_names_its_conflicts(tmp_path, monkeypatch):
+    """The answer event says which knowledge, which run's corpus, which decisions and what still
+    waits to be checked. A decision made while the answer goes on does not slip into it: the next
+    answer is the one said from the new view."""
+    monkeypatch.setenv("KW_AUDIT_TOKENS", '{"reviewer":"example-token"}')
+    model = Linked(f"见 [[entities/order-service]]")
+    app, cfg = demo_library(tmp_path, model)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        before = audit.pin_view(cfg, tmp_path / "pinned")
+        assert before.verification_status == "pending" and len(before.conflicts) == 2
+
+        slow = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        try:
+            await asyncio.wait_for(model.entered.wait(), 30)
+            # A conflict is settled while the answer is being written.
+            info = (await api.get("/api/wiki/conflicts")).json()
+            issue = info["issues"][0]
+            fields = dict(revision=info["revision"], seq=0, evidence_hash=issue["evidence_hash"],
+                          status="resolved", reason="评审", conclusion="采用30分钟")
+            url = "/api/wiki/conflicts/" + issue["issue_id"] + "/events"
+            assert (await api.post(url, json=fields)).status_code == 403  # the answer needs no token
+            api.headers["Authorization"] = "Bearer example-token"
+            assert (await api.post(url, json=fields)).status_code == 200
+            api.headers.pop("Authorization")
+        finally:
+            model.release.set()
+
+        # The answer that was already going on is said from the view it was pinned to.
+        answer = frames((await slow).text)[-1]
+        assert answer["knowledge_revision"] == before.knowledge_revision
+        assert answer["decision_version"] == before.decision_version
+        assert answer["verification_status"] == "pending"
+        assert answer["pages"] == [THE_PAGE]
+        carried = answer["conflicts"]
+        assert len(carried) == 1 and carried[0]["status"] != "resolved"  # the one on the named page alone
+        assert carried[0]["paths"] == [THE_PAGE, "escalations.md"]
+        assert carried[0]["sources"] and "quote" in carried[0]["sources"][0]
+        assert answer["decisions"] == []
+
+        # The next answer is said from the new view: the decision has settled, the digest moved.
+        settled = audit.pin_view(cfg, tmp_path / "pinned2")
+        assert settled.decision_version != before.decision_version and len(settled.decisions) == 1
+        after = frames((await api.post("/api/query", json={"question": "after"})).text)[-1]
+        assert after["decision_version"] == settled.decision_version
+        assert after["knowledge_revision"] == settled.knowledge_revision
+        assert {d["issue_id"] for d in after["decisions"]} == {d["issue_id"] for d in settled.decisions}
+        assert all(d["decision"]["conclusion"] == "采用30分钟" for d in after["decisions"])
+        assert after["conflicts"] == []  # nothing of it is left unsettled on that page
+        assert after["pages"] == [THE_PAGE]
+
+
+@pytest.mark.asyncio
+async def test_a_page_published_underneath_does_not_reach_the_answer_already_going(tmp_path):
+    """What is published while an answer goes on arrives too late for it: the answer is said from
+    the knowledge it was pinned to, and the next question from the knowledge as it now stands. The
+    rewrite moves the revision at once — and, no Git history holding the evidence's lifetime, it
+    lets the issues be seen afresh, so an earlier decision no longer applies either."""
+    model = Linked("见 [[entities/order-service]]")
+    app, cfg = demo_library(tmp_path, model)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost") as api:
+        before = audit.pin_view(cfg, tmp_path / "pinned")
+        slow = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        try:
+            await asyncio.wait_for(model.entered.wait(), 30)
+            page = cfg.wiki_dir / "entities/payment-service.md"  # a page the answer is not said from
+            page.write_text(page.read_text(encoding="utf-8") + "\n", encoding="utf-8", newline="\n")
+        finally:
+            model.release.set()
+
+        answer = frames((await slow).text)[-1]
+        assert answer["knowledge_revision"] == before.knowledge_revision  # the publish came too late
+        now = audit.pin_view(cfg, tmp_path / "pinned2")
+        assert now.knowledge_revision != before.knowledge_revision
+        after = frames((await api.post("/api/query", json={"question": "after"})).text)[-1]
+        assert after["knowledge_revision"] == now.knowledge_revision  # the next one is said from it
+        assert after["pages"] == [THE_PAGE]
+
+
+@pytest.mark.asyncio
+async def test_a_question_given_up_mid_answer_frees_its_place(tmp_path):
+    """A reader who walks away while the model is writing costs nothing: the answering is cancelled
+    and the place it held is the next question's at once."""
+    model = Held()
+    async with session(tmp_path, model, qa_concurrency=1) as api:
+        slow = asyncio.create_task(api.post("/api/query", json={"question": "slow one"}))
+        await asyncio.wait_for(model.entered.wait(), 30)
+        slow.cancel()  # the page is closed while the answer is being written
+        with pytest.raises(asyncio.CancelledError):
+            await slow
+        model.release.set()  # the model's own wait ends, if it was left running
+        after = await asyncio.wait_for(api.post("/api/query", json={"question": "after"}), 30)
+        assert "event: queued" not in after.text and frames(after.text)[-1]["text"] == "answer to after"
+        assert model.started == ["slow one", "after"]

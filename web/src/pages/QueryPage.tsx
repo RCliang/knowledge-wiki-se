@@ -26,7 +26,8 @@ import {
   ClipboardDocumentIcon,
   ArrowPathIcon,
 } from '@heroicons/react/24/outline';
-import { api, type SourceRef, type StreamEvent } from '../api';
+import { api, type IntegrationsSummaryEntry, type SourceRef, type StreamEvent } from '../api';
+import { shownState } from '../integrations';
 import { WikiMarkdown } from '../components/WikiMarkdown';
 import { citationQuote } from '../locate';
 
@@ -133,6 +134,12 @@ export function QueryPage({
   onOpenSource: (source: SourceRef) => void;
 }) {
   const showToast = useToast();
+  const [entrances, setEntrances] = useState<IntegrationsSummaryEntry[]>([]);
+  useEffect(() => {
+    api.getIntegrationsSummary().then(setEntrances).catch(() => {
+      // the entrances are a courtesy: nothing turns on them
+    });
+  }, []);
   const [turns, setTurns] = useState<QATurn[]>([]);
   const [ready, setReady] = useState(false);
   const [input, setInput] = useState('');
@@ -311,6 +318,12 @@ export function QueryPage({
             <HStack gap={2} vAlign="center">
               <Heading level={2}>溯源问答</Heading>
               <Badge label="只读沙箱 · 强制带出处" variant="yellow" />
+              {entrances.length > 0 && (
+                <Badge
+                  label={`其它入口：${entrances.map((entry) => `${entry.name} ${shownState(entry.state)}`).join(' · ')}`}
+                  variant="neutral"
+                />
+              )}
             </HStack>
             {turns.length > 0 && (
               <Button

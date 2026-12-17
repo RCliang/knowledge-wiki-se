@@ -260,6 +260,120 @@ export interface ConfigFile {
   text: string;
 }
 
+/** How one chat channel stands, as the integrations page shows it. */
+export interface ChannelStanding {
+  name: string;
+  enabled: boolean;
+  installed: boolean;
+  state: 'disabled' | 'connecting' | 'connected' | 'error' | 'missing_dependency';
+  detail: string;
+  sdk: boolean;
+  settings: Record<string, unknown>;
+  metrics: ChannelMetrics;
+}
+
+export interface ChannelMetrics {
+  started_at: number;
+  taken: number;
+  answered: number;
+  failed: number;
+  refused: number;
+  busy: number;
+  delivery_failures: number;
+  success_rate: number | null;
+  seconds_median: number | null;
+  seconds_p95: number | null;
+  last_received_at: number | null;
+  last_delivered_at: number | null;
+  recent_error: string;
+  answering: number;
+}
+
+/** The integrations as a whole, for the page that manages them. */
+export interface IntegrationsDetail {
+  version: string;
+  channels: ChannelStanding[];
+  mcp: { read: boolean; operate: boolean; public_url: string; endpoint: string };
+}
+
+/** One entrance and whether it stands, for the page that only asks questions. */
+export interface IntegrationsSummaryEntry {
+  name: string;
+  state: ChannelStanding['state'];
+}
+
+/** What a channel form sends: the fields it has, each optional — absent means untouched, the mask
+ * means kept, null takes the key out — and the version of the configuration as it was shown. */
+export interface ChannelForm {
+  version?: string;
+  enabled?: boolean | null;
+  app_id?: string | null;
+  app_secret?: string | null;
+  reply_scope?: string | null;
+  bot_token?: string | null;
+  app_token?: string | null;
+  allowed_workspaces?: string[] | null;
+  allowed_channels?: string[] | null;
+}
+
+/** How one MCP field stands: which value it takes, from where — the environment above the file
+ * above the default — and whether the page may write it at all. */
+export interface McpField {
+  configured?: boolean;
+  value?: string;
+  source: 'env' | 'file' | 'default';
+  editable: boolean;
+}
+
+/** The MCP tools' standing, field by field, with the copy-and-paste examples. */
+export interface McpStanding {
+  version: string;
+  endpoint: string;
+  public_url: McpField & { value: string };
+  read: McpField;
+  operate: McpField;
+  examples: { cursor: string; claude: string; python: string };
+}
+
+/** One registered notification target as the page shows it: its alias, what it takes, its
+ * problems in words, and how its tellings have gone of late. What it is reached with is not
+ * the page's to see. */
+export interface TargetShown {
+  id: string;
+  type: string;
+  events: string[];
+  detail: 'summary' | 'detailed';
+  enabled: boolean;
+  problem: string;
+  deliveries: { event_id: string; kind: string; status: string; attempts: number; error: string; at: number }[];
+}
+
+/** The notification settings as they stand, for whoever keeps the service. */
+export interface NotificationsStanding {
+  version: string;
+  enabled: boolean;
+  targets: TargetShown[];
+}
+
+/** What the notifications form sends: the choices among the registered targets, against the
+ * version of the configuration as it was shown. */
+export interface NotificationsForm {
+  version?: string;
+  enabled?: boolean | null;
+  targets?: { id: string; enabled?: boolean | null; events?: string[] | null; detail?: string | null }[];
+}
+
+/** What the MCP form sends: a token set by hand, made anew, or taken out — by its role — and the
+ * address the tools are reached at. */
+export interface McpForm {
+  version?: string;
+  public_url?: string | null;
+  role?: 'read' | 'operate' | null;
+  value?: string | null;
+  generate?: boolean;
+  clear?: boolean;
+}
+
 export interface StreamEvent {
   type: string;
   [key: string]: unknown;
@@ -449,4 +563,65 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
     }),
+
+  /** The integrations as they stand, for anyone who may ask a question: which entrances there
+   * are, and whether they stand. */
+  getIntegrationsSummary: () => request<IntegrationsSummaryEntry[]>('/api/integrations/summary'),
+
+  /** How every channel stands and what it runs on, for whoever keeps the service. */
+  getIntegrations: () => request<IntegrationsDetail>('/api/integrations'),
+
+  /** How the MCP tools stand, field by field: sources, editability, examples with a stand-in token. */
+  getMcp: () => request<McpStanding>('/api/integrations/mcp'),
+
+  /** Saves a channel's declared fields as the form says them. */
+  saveChannel: (name: string, form: ChannelForm) =>
+    request<{ saved: boolean; state: string; connected: boolean; detail: string; version: string }>(
+      `/api/integrations/channels/${encodeURIComponent(name)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      },
+    ),
+
+  /** Checks a channel's configuration against its platform: nothing started, nothing sent. */
+  testChannel: (name: string) =>
+    request<{ name: string; state: string; detail: string }>(
+      `/api/integrations/channels/${encodeURIComponent(name)}/test`,
+      { method: 'POST' },
+    ),
+
+  /** Asks for a channel to be connected again as it is configured. */
+  reconnectChannel: (name: string) =>
+    request<{ reconnected: string }>(`/api/integrations/channels/${encodeURIComponent(name)}/reconnect`, {
+      method: 'POST',
+    }),
+
+  /** The notification targets as they stand, with their tellings of late. */
+  getNotifications: () => request<NotificationsStanding>('/api/notifications'),
+
+  /** Chooses among the registered targets: which stand, what they take, how much they show. */
+  saveNotifications: (form: NotificationsForm) =>
+    request<{ saved: boolean; version: string }>('/api/notifications', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(form),
+    }),
+
+  /** Sends one fictional telling, marked as a test, by the same sender as any other. */
+  testNotification: (id: string) =>
+    request<{ sent: boolean; error?: string; permanent?: boolean }>(
+      `/api/notifications/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+
+  /** Sets, makes, turns or takes out an MCP token, and names where the tools are reached. */
+  saveMcp: (form: McpForm) =>
+    request<{ role?: string; token?: string; saved: boolean; read?: boolean; operate?: boolean; public_url?: string; version?: string }>(
+      '/api/integrations/mcp',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      },
+    ),
 };

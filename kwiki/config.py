@@ -121,6 +121,8 @@ class Config:
     limits: RunnerLimits = field(default_factory=RunnerLimits)
     models: dict[str, ModelConfig] = field(default_factory=lambda: {r: ModelConfig() for r in ROLES})
     sync: dict = field(default_factory=dict)
+    channels: dict = field(default_factory=dict)  # channel settings, as channels.settings reads them
+    notifications: dict = field(default_factory=dict)  # notification targets, as notify.settings reads them
 
     @property
     def entity_type_names(self) -> tuple[str, ...]:
@@ -170,7 +172,8 @@ class Config:
 
 # --- loading ---------------------------------------------------------------------------------------
 
-_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync"}
+_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync", "channels",
+                                                "notifications"}
 
 
 def _coerce(value: str, like):
@@ -250,4 +253,5 @@ def load_config(path: str | Path | None = None, env: dict | None = None) -> Conf
             m = replace(m, base_url=env[f"KW_BASE_URL_{role.upper()}"])
         models[role] = m
 
-    return replace(cfg, limits=limits, models=models, sync=data.get("sync", {}))
+    return replace(cfg, limits=limits, models=models, sync=data.get("sync", {}),
+                   channels=data.get("channels") or {}, notifications=data.get("notifications") or {})

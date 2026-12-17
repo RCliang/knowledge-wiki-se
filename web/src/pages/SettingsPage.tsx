@@ -10,10 +10,11 @@ import { TextArea } from '@astryxdesign/core/TextArea';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { useToast } from '@astryxdesign/core/Toast';
 import { api, type PromptDetail } from '../api';
+import { IntegrationsPanel } from '../components/IntegrationsPanel';
 
 export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
   const showToast = useToast();
-  const [activeTab, setActiveTab] = useState<'config' | 'prompts'>('config');
+  const [activeTab, setActiveTab] = useState<'config' | 'prompts' | 'integrations'>('config');
 
   // Config state
   const [configYaml, setConfigYaml] = useState('');
@@ -133,6 +134,12 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                   variant={activeTab === 'prompts' ? 'primary' : 'secondary'}
                   onClick={() => setActiveTab('prompts')}
                 />
+                <Button
+                  label="渠道与集成"
+                  size="sm"
+                  variant={activeTab === 'integrations' ? 'primary' : 'secondary'}
+                  onClick={() => setActiveTab('integrations')}
+                />
               </HStack>
             </HStack>
             {activeTab === 'config' ? (
@@ -143,7 +150,7 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                 isLoading={savingConfig}
                 onClick={handleSaveConfig}
               />
-            ) : (
+            ) : activeTab === 'prompts' ? (
               <HStack gap={2}>
                 {promptDetail && (
                   <Button
@@ -161,7 +168,7 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                   onClick={handleSavePrompt}
                 />
               </HStack>
-            )}
+            ) : null}
           </HStack>
         </LayoutHeader>
       }
@@ -210,6 +217,8 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                 )}
               </VStack>
             )}
+
+            {activeTab === 'integrations' && <IntegrationsPanel />}
 
             {activeTab === 'prompts' && promptDetail && (
               <VStack gap={3}>

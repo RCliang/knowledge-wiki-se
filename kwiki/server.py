@@ -9,26 +9,32 @@ import shutil
 import secrets
 import tempfile
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 import httpx
 import yaml
-from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
 from pydantic import BaseModel, Field, ValidationError
 
-from . import audit, browse, lint, preprocess, preview, prompts, query, worktree
+from . import audit, browse, lint, preprocess, preview, prompts, worktree
+from .answer_service import AnswerService, Gate
 from .bot import FeishuBot
+from . import notify
+from .channels import ChannelManager, ConversationHub, adapter_for
+from .channels import settings as channel_settings
+from .channels.base import AdapterStatus, DeliveryError
+from .channels.formatting import cleaned
 from .builds import Builds, recency
 from .config import load_config
 from .incremental import doc_changes
 from .mcp import Base, Endpoint
 from .pipeline import default_client_factory
 from .query import clip_history
-from .search import Retrieval
 from .storage import read_json, write_text
 from .sync.base import recover, synchronize
 from .sync.feishu import FeishuConnector
@@ -45,53 +51,6 @@ class HistoryTurn(BaseModel):
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=50000)
     history: list[HistoryTurn] = Field(default_factory=list, max_length=100)  # earlier turns, oldest first
-
-
-class Gate:
-    """Lets a limited number of questions run at once and keeps the others waiting, in order of
-    arrival. Each caller names the limit, so a changed setting applies without a restart."""
-
-    def __init__(self):
-        self.limit, self.active = 1, 0
-        self.waiters: list[asyncio.Future] = []
-
-    def enter(self, limit: int) -> asyncio.Future | None:
-        """Take a slot, or get a ticket to wait for one."""
-        self.limit = max(1, limit)
-        if not self.waiters and self.active < self.limit:
-            self.active += 1
-            return None
-        ticket = asyncio.get_running_loop().create_future()
-        self.waiters.append(ticket)
-        return ticket
-
-    def ahead(self, ticket: asyncio.Future) -> int:
-        return self.waiters.index(ticket)
-
-    async def wait(self, ticket: asyncio.Future) -> None:
-        """Return holding a slot, or raise without holding one."""
-        try:
-            await ticket
-        except asyncio.CancelledError:
-            # Cancelling the waiter cancels the ticket it waits on, unless the slot had already come to it.
-            if ticket.done() and not ticket.cancelled():
-                self.release()  # the slot came as the question was given up: pass it on
-            else:
-                self.drop(ticket)
-            raise
-
-    def release(self) -> None:
-        self.active -= 1
-        while self.waiters and self.active < self.limit:
-            ticket = self.waiters.pop(0)
-            if not ticket.done():  # one that was given up while waiting needs no slot
-                self.active += 1
-                ticket.set_result(None)
-
-    def drop(self, ticket: asyncio.Future | None) -> None:
-        """A ticket that will not be waited for after all."""
-        if ticket is not None and ticket in self.waiters:
-            self.waiters.remove(ticket)
 
 
 class Build(BaseModel):
@@ -139,6 +98,44 @@ def audit_actor(request):
     raise HTTPException(403, "需要维护者令牌，远程部署请配置 KW_AUDIT_TOKENS")
 
 
+def maintainer(request: Request):
+    """Who may manage the service: the one holding the deployment's `KW_ADMIN_TOKEN`, or the one
+    at the machine itself when no token is named. The token comes from the deployment environment
+    alone — the configuration page neither names it nor changes it. A reviewer's token is an
+    identity for decisions, but decisions are all it opens: it names no maintainer here.
+    Unauthenticated asks are refused outright; an identity without the right is told so."""
+    supplied = request.headers.get("authorization", "")
+    admin = os.environ.get("KW_ADMIN_TOKEN")
+    if admin and hmac.compare_digest(supplied.encode(), f"Bearer {admin}".encode()):
+        return "维护者"
+    if not admin and request.client and request.client.host in ("127.0.0.1", "::1"):
+        if request.url.hostname in ("127.0.0.1", "localhost", "::1") and not request.headers.get("x-forwarded-for"):
+            return "本机维护者"  # the machine itself, reached as itself, through no proxy
+    tokens = os.environ.get("KW_AUDIT_TOKENS")
+    if tokens and supplied.startswith("Bearer "):
+        try:
+            credentials = json.loads(tokens)
+        except ValueError:
+            credentials = None
+        if isinstance(credentials, dict) and any(
+                isinstance(token, str) and token and
+                hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode())
+                for token in credentials.values()):
+            raise HTTPException(403, "该令牌用于裁决，不用于管理")
+    raise HTTPException(401, "需要维护者令牌：在部署环境设置 KW_ADMIN_TOKEN，或在本机访问")
+
+
+def admin_log(cfg, actor, action, target, outcome):
+    """What a maintainer did, for whoever runs the service: who, when, to what, and how it went.
+    Names and outcomes alone — never a credential, never what was written."""
+    folder = cfg.workspace / "audit"
+    folder.mkdir(parents=True, exist_ok=True)
+    entry = {"at": datetime.now(timezone.utc).isoformat(), "actor": actor, "action": action,
+             "target": target, "result": outcome}
+    with (folder / "admin.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 class Prompt(BaseModel):
     content: str
 
@@ -181,8 +178,18 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     def settings():
         return SyncSettings.model_validate(config().sync)
 
-    builds = Builds(client_factory)
-    questions = Gate()
+    def notify_standing() -> tuple:
+        """The notification targets as they stand, and the version of their configuration — one
+        call, one truth, for the making of tellings and the checking of them alike. The packaged
+        demo tells no one: it has nothing real to tell and nowhere to tell it."""
+        cfg = config()
+        if demo(cfg):
+            return ([], "demo")
+        return (notify.targets(cfg), notify.config_version_of(cfg))
+
+    notify_queue = notify.Queue(config().workspace)
+    notifier = notify.Notifier(notify_queue, notify_standing)
+    builds = Builds(client_factory, on_published=notifier.published, on_failed=notifier.failed)
 
     async def sync(dry_run=False):
         if builds.writer.locked():
@@ -213,13 +220,43 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     scheduler = Scheduler(settings, scheduled)
 
     def bot_settings():
-        """What the Feishu bot is to do under the configuration as it is."""
+        """What the Feishu bot is to do under the configuration as it is. It stands down when the
+        channel serves Feishu — one app, one connection, never two."""
         cfg = config()
+        stands_down = feishu_is_served_by_the_channel()
         app_id, secret = credential(settings().feishu.app_id), credential(settings().feishu.app_secret)
-        return {"enabled": cfg.feishu_bot and bool(app_id and secret), "app_id": app_id, "app_secret": secret,
+        return {"enabled": cfg.feishu_bot and bool(app_id and secret) and not stands_down,
+                "app_id": app_id, "app_secret": secret,
                 "public_url": cfg.public_url, "turns": cfg.qa_history_turns, "chars": cfg.qa_history_chars,
-                "detail": "" if not cfg.feishu_bot else
+                "detail": "" if (not cfg.feishu_bot or stands_down) else
                 "feishu_bot is on, but the Feishu app is not named: set sync.feishu.app_id and app_secret"}
+
+    def feishu_app() -> tuple:
+        """The app that notifies, as the answering bot answers with: the sync settings' own."""
+        pair = settings().feishu
+        return credential(pair.app_id), credential(pair.app_secret)
+
+    async def send_a_telling(target, message):
+        """One telling, to one target, by its own sender — the card or the signed POST, each
+        with the public address the configuration names. The same path a test telling takes."""
+        base = cleaned(config().public_url)
+        if target.type == "feishu":
+            await notify.FeishuSender(feishu_app).send(target, message, base)
+        else:
+            await notify.WebhookSender().send(target, message, base)
+
+    def refreshed(message):
+        """A message's decisions to review, checked as they stand now: one settled while
+        the message waited is dropped from it — the rest of the telling stands as made."""
+        if not message.stale:
+            return message
+        try:
+            cfg = config()
+            standing = audit.view(audit.current(cfg), audit.events(cfg))
+        except Exception:  # cannot say what stands: the telling stands as it was made
+            return message
+        still = {issue["issue_id"] for issue in standing["issues"] if issue["stale"]}
+        return notify.stale_pruned(message, still)
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
@@ -229,13 +266,22 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             recover(cfg.docs_dir.parent)
             settings()
             bot.configure(**bot_settings())
+            apply_channels()
             await asyncio.to_thread(builds.prune, cfg)
             task = asyncio.create_task(scheduler.run())
+            telling = notify.Worker(notify_queue, send=send_a_telling, standings=notify_standing,
+                                    refresh=refreshed)
+            api.state.notify_worker = telling  # for whoever watches the telling at work
+            telling_task = asyncio.create_task(telling.run())
             try:
                 async with mcp.open():
                     yield
             finally:
-                bot.stop()  # no question comes in while the rest is put away
+                channels.stop()  # no question comes in while the rest is put away
+                telling.stop()  # and nothing is told while the service goes down
+                with contextlib.suppress(asyncio.CancelledError):
+                    await telling_task
+                bot.stop()
                 await mcp.questions.close()
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -363,14 +409,14 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         state, rows, skipped = await asyncio.to_thread(collect)
         mode = "replay" if body.replay else "retrieval"
         if not body.replay and not body.retrieve_only:
-            ticket = questions.enter(cfg.qa_concurrency)
+            ticket = answers.gate.enter(cfg.qa_concurrency)
             if ticket is not None:
-                questions.drop(ticket)
+                answers.gate.drop(ticket)
                 raise HTTPException(429, "模型繁忙，请稍后重试或先仅检索证据")
             try:
                 mode = await preview.classify(rows, cfg, client_factory)
             finally:
-                questions.release()
+                answers.gate.release()
         for row in rows:
             row.pop("context", None)
         checked = sum(r["kind"] != "unknown" for r in rows)
@@ -426,80 +472,64 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             before = audit.current(cfg)
             result = {"sha": worktree.rollback(cfg.wiki_dir, body.sha)}
             previous = worktree.corpus_id(cfg.wiki_dir, target)
-            audit.prepare(cfg, before, "git:" + result["sha"], cfg.wiki_dir,
-                          audit.room_for(cfg, previous), previous, rollback=True)
+            snap = audit.prepare(cfg, before, "git:" + result["sha"], cfg.wiki_dir,
+                                 audit.room_for(cfg, previous), previous, rollback=True)
+            history = audit.events(cfg)  # fixed at the switch, read after
+            went_back_to = read_json(audit.index_path(cfg, "git:" + target)) or before
+        # outside the lock, by the rules a publication is told by: what the rollback moved —
+        # against the terms of the evidence as they stood at the version it went back to
+        with contextlib.suppress(Exception):
+            notifier.rolled_back(cfg, went_back_to, audit.current(cfg), history, result["sha"])
             if previous and not (cfg.runs_dir / previous / "stage/data_room/docs").is_dir():
                 result["warning"] = ("the corpus snapshot of this version was cleaned up: citations cannot open "
                                      "their source until a full build is started by hand")
             return result
 
-    retrieval = Retrieval()  # one index of the published wiki for every question this service answers
-    api.state.retrieval = retrieval
-
-    async def answer(question, history, request=None):
-        """Answers as the page and the Feishu bot are answered: the question's events one after
-        another on this loop, `queued` first when it has to wait its turn."""
-        cfg = config()
-        if not cfg.wiki_dir.is_dir():
-            raise LookupError("wiki has not been built")
-        # The reader is told at once when the question has to wait, so it can say so.
-        ticket = questions.enter(cfg.qa_concurrency)
-        holding = ticket is None  # a slot taken at once is held from here on
-        try:
-            if ticket is not None:
-                yield {"type": "queued", "ahead": questions.ahead(ticket)}
-                await questions.wait(ticket)
-                holding = True
-            queue = asyncio.Queue()
-            with tempfile.TemporaryDirectory() as tmp:
-                snapshot = replace(cfg, workspace=Path(tmp))
-                def pin():
-                    with builds.view_lock:
-                        pages, version = audit.pin(cfg, snapshot.wiki_dir, decisions(cfg, request))
-                        room = published_room(cfg)
-                        rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return references(room), rid, pages, version
-                refs, rid, pages, version = await asyncio.to_thread(pin)
-                # The question's words are looked up in the wiki before the model is asked, off this
-                # loop. The index is kept from question to question, and built again only when what
-                # is published has changed.
-                leads = await asyncio.to_thread(retrieval.hits, version, pages, question) if cfg.qa_retrieve else None
-                def pages_of(text):
-                    """The wiki pages an answer names, by path: what a link from outside, the bot's
-                    card, can open where the wiki is read."""
-                    named = {Path(name).stem: name for name in pages}
-                    found = (target if target in pages else named.get(Path(target).stem) for target in browse.links(text))
-                    return list(dict.fromkeys(path for path in found if path))
-                async def run():
-                    def emit(event):
-                        if event["type"] == "answer":
-                            event["sources"] = browse.sources(event["text"], refs, rid)
-                            event["outlinks"] = browse.links(event["text"])
-                            event["pages"] = pages_of(event["text"])
-                        queue.put_nowait(event)
-                    try:
-                        await query.ask(question, snapshot, client_factory=client_factory, on_event=emit,
-                                        history=history, stream=cfg.qa_stream, leads=leads)
-                    except Exception as exc:
-                        emit({"type": "error", "error": str(exc)})
-                    finally:
-                        queue.put_nowait(None)
-                task = asyncio.create_task(run())
-                try:
-                    while (event := await queue.get()) is not None:
-                        yield event
-                finally:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-        finally:
-            if holding:
-                questions.release()
-            else:
-                questions.drop(ticket)
+    answers = AnswerService(config=config, client_factory=client_factory, builds=builds,
+                             decisions=decisions, published_room=published_room, references=references)
+    answer = answers.ask  # what the page, the MCP tools and the Feishu bot hand questions to
+    api.state.retrieval = answers.retrieval
 
     bot = FeishuBot(answer)
     api.state.bot = bot
+
+    # The chat channels: every adapter plugged into one hub, which hands its questions to the same
+    # answer service the page and the MCP tools use. Feishu is the channel's to serve when a switch
+    # of its own is named — the environment's, or a channels.feishu section, however small; until
+    # then the old `feishu_bot` switch feeds the compatibility bot, as it always has.
+    def channel_allows(question) -> bool:
+        """Who may ask over a chat channel: a private chat is anyone the platform brought in; a
+        channel is Slack's to allow — the receiving scope opened, the workspace and the channel
+        named. What cannot be confirmed is not answered in a channel, by anyone."""
+        if question.chat_type == "dm":
+            return True
+        if question.channel != "slack":
+            return False
+        wanted = channel_settings.of("slack", config())
+        return (wanted.get("reply_scope") == "dm_and_mention"
+                and question.tenant_id in (wanted.get("allowed_workspaces") or [])
+                and question.chat_id in (wanted.get("allowed_channels") or []))
+
+    hub = ConversationHub(answer, authorize=channel_allows,
+                          limits=lambda: (config().qa_history_turns, config().qa_history_chars))
+    channels = ChannelManager(hub, {name: adapter_for(name)() for name in ("feishu", "slack")})
+    api.state.hub, api.state.channels = hub, channels
+    api.state.builds = builds  # what a write must wait for, or refuse beside
+    api.state.notify_queue, api.state.notifier = notify_queue, notifier  # what is told, and how
+
+    def feishu_is_served_by_the_channel() -> bool:
+        cfg = config()
+        return (os.environ.get("KW_FEISHU_BOT") is not None
+                or bool((cfg.channels or {}).get("feishu")))
+
+    def channel_settings_of(name: str) -> dict:
+        if name == "feishu" and not feishu_is_served_by_the_channel():
+            return {"enabled": False}  # the compatibility bot holds Feishu while no switch names the channel
+        return channel_settings.of(name, config())
+
+    def apply_channels() -> None:
+        for name in channels.channels():
+            channels.apply(name, channel_settings_of(name))
 
     @api.post("/api/query")
     async def ask(body: Question, request: Request):
@@ -516,8 +546,298 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     @api.get("/api/bot")
     def bot_state():
-        """How the Feishu bot is, for the page to show."""
+        """How the Feishu bot is, for the page to show. When the channel serves Feishu, this is the
+        channel's own standing, in the fields the page has always read."""
+        if feishu_is_served_by_the_channel():
+            standing = channels.status_of("feishu")
+            state = {"disabled": "off", "connecting": "connecting", "connected": "connected",
+                     "error": "refused", "missing_dependency": "off"}[standing.state]
+            return {"enabled": standing.enabled, "state": state, "detail": standing.detail,
+                    "answering": hub.in_flight("feishu")}
         return bot.state()
+
+    @api.get("/api/integrations/summary")
+    def integrations_summary():
+        """Which entrances there are, and whether they stand: for anyone who may ask a question —
+        the page says which chats a question can come by, nothing more."""
+        return [{"name": standing.name, "state": standing.state} for standing in channels.status()]
+
+    @api.get("/api/integrations")
+    def integrations(actor=Depends(maintainer)):
+        """How every channel stands and what it runs on, for whoever keeps the service: the
+        settings as they take effect — secrets masked — and what the channel did, as numbers."""
+        effective = {name: channel_settings_of(name) for name in channels.channels()}
+        shown = []
+        for standing in channels.status():
+            name = standing.name
+            wanted = effective[name]
+            shown.append({"name": name, "enabled": standing.enabled, "installed": standing.installed,
+                          "state": standing.state, "detail": standing.detail,
+                          "sdk": standing.installed,
+                          "settings": _shown_settings(name, wanted),
+                          "metrics": hub.tally(name).report() | {"answering": hub.in_flight(name)}})
+        return {"version": version_of(raw_text()), "channels": shown, "mcp": _mcp_standing()}
+
+    def _shown_settings(name: str, wanted: dict) -> dict:
+        """A channel's settings as a maintainer may read them: no secret, ever — a mask in its
+        place, and what the channel is to do in plain fields."""
+        masked = {key: value for key, value in wanted.items()
+                  if key not in ("app_secret", "bot_token", "app_token")}
+        for key in ("app_secret", "bot_token", "app_token"):
+            if wanted.get(key):
+                masked[key] = MASK
+        return masked
+
+    def _mcp_standing() -> dict:
+        """How the MCP tools stand: which of their tokens is named, and where the tools are."""
+        cfg = config()
+        return {"read": bool(cfg.mcp_token), "operate": bool(cfg.mcp_operate_token),
+                "public_url": cfg.public_url, "endpoint": "/mcp"}
+
+    DECLARED = {"feishu": ("enabled", "app_id", "app_secret", "reply_scope"),
+                "slack": ("enabled", "bot_token", "app_token", "reply_scope",
+                          "allowed_workspaces", "allowed_channels")}
+
+    class TargetForm(BaseModel):
+        """One registered target as a form brings it: only what the page may choose — the events
+        it takes, how much it shows, whether it stands — never its id, type or credentials, which
+        the deployment holds."""
+        id: str
+        enabled: bool | None = None
+        events: list[str] | None = None
+        detail: str | None = None
+
+    class NotificationsForm(BaseModel):
+        """The notification settings as a form brings them: which of the registered targets
+        stand, what they take and show, against the version of the configuration as it was
+        shown."""
+        version: str = ""
+        enabled: bool | None = None
+        targets: list[TargetForm] = Field(default_factory=list)
+
+    @api.get("/api/notifications")
+    def notifications_standing(actor=Depends(maintainer)):
+        """The notification targets as they stand — their aliases, what they take, their problems
+        in words — and how their tellings have gone of late: statuses, tries, sanitized errors.
+        What a target is reached with is not the page's to see."""
+        cfg = config()
+        by_target: dict = {}
+        for record in notify_queue.recent(200):
+            by_target.setdefault(record.target, []).append(
+                {"event_id": record.event_id, "kind": record.kind, "status": record.status,
+                 "attempts": record.attempts, "error": (record.last_error or "")[:160],
+                 "at": record.updated_at})
+        targets = []
+        for target in notify.targets(cfg):
+            shown = target.as_shown()
+            shown["deliveries"] = by_target.get(target.id, [])[:5]
+            targets.append(shown)
+        return {"version": version_of(raw_text()),
+                "enabled": bool((cfg.notifications or {}).get("enabled")), "targets": targets}
+
+    @api.put("/api/notifications")
+    async def save_notifications(body: NotificationsForm, actor=Depends(maintainer)):
+        """Chooses among the targets the deployment registered: which stand, what they take, how
+        much they show. The targets themselves — their ids, types and credentials — are not the
+        page's to write; a form that names one it does not know is refused."""
+        raw = (config().notifications or {})
+        registered = [item for item in (raw.get("targets") or []) if isinstance(item, dict)]
+        if not registered:
+            raise HTTPException(422, "没有已登记的通知目标：请在部署侧的配置里登记后再来选择")
+        index_of = {str(item.get("id")): place for place, item in enumerate(registered)}
+        changes = {}
+        if body.enabled is not None:
+            changes["notifications.enabled"] = body.enabled
+        for form in body.targets:
+            if form.id not in index_of:
+                raise HTTPException(422, f"目标 {form.id} 未在部署侧登记")
+            place = f"notifications.targets.{index_of[form.id]}"
+            if form.events is not None:
+                unknown = [name for name in form.events if name not in notify.EVENTS]
+                if unknown:
+                    raise HTTPException(422, f"未知的事件类型：{'、'.join(unknown)}")
+                changes[f"{place}.events"] = form.events
+            if form.detail is not None:
+                if form.detail not in ("summary", "detailed"):
+                    raise HTTPException(422, "detail 只能是 summary 或 detailed")
+                changes[f"{place}.detail"] = form.detail
+            if form.enabled is not None:
+                changes[f"{place}.enabled"] = form.enabled
+        content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
+                              "save", "notifications")
+        return {"saved": True, "version": version_of(content)}
+
+    @api.post("/api/notifications/{target_id}/test")
+    async def test_notification(target_id: str, actor=Depends(maintainer)):
+        """Sends one fictional telling, marked as a test, to a registered target: the same
+        sender, the same restrictions, no knowledge read and no model asked. What came of it is
+        the answer — sent, or why not."""
+        cfg = config()
+        if demo(cfg):
+            raise HTTPException(403, "演示工作区不向外投递：请在部署侧复制一份自己的工作区")
+        stood = [target for target in notify.targets(cfg) if target.id == target_id]
+        if not stood:
+            raise HTTPException(404, f"没有名为 {target_id} 的通知目标")
+        target = stood[0]
+        if target.problem:
+            raise HTTPException(422, f"该目标当前无法投递：{target.problem}")
+        message = notify.sample_for(target, at=datetime.now(timezone.utc).isoformat(),
+                                    token=secrets.token_hex(8))
+        try:
+            await send_a_telling(target, message)
+        except DeliveryError as exc:
+            admin_log(cfg, actor, "test", f"notification:{target_id}", f"refused: {exc.reason}")
+            return {"sent": False, "error": exc.reason, "permanent": exc.permanent}
+        admin_log(cfg, actor, "test", f"notification:{target_id}", "sent")
+        return {"sent": True}
+
+    class ChannelForm(BaseModel):
+        """A channel's settings as a form brings them: the fields the channel has declared, each one
+        optional — absent means untouched, the mask means kept, and null takes the key out."""
+        version: str = ""
+        enabled: bool | None = None
+        app_id: str | None = None
+        app_secret: str | None = None
+        reply_scope: str | None = None
+        bot_token: str | None = None
+        app_token: str | None = None
+        allowed_workspaces: list[str] | None = None
+        allowed_channels: list[str] | None = None
+
+    @api.put("/api/integrations/channels/{name}")
+    async def save_channel(name: str, body: ChannelForm, actor=Depends(maintainer)):
+        """Saves a channel's declared fields as the form says them — into the file as it is written,
+        comments and all — and applies them, answering with what stands after: saved, applied,
+        connected or not. A field the form leaves out is untouched; the mask keeps what is there;
+        null takes the key out."""
+        if name not in DECLARED:
+            raise HTTPException(404, f"no channel named {name}")
+        named = set(body.model_fields_set) - {"version"}
+        unknown = named - set(DECLARED[name])
+        if unknown:
+            raise HTTPException(422, f"{'、'.join(sorted(unknown))} 不是 {name} 渠道声明的字段")
+        changes = {}
+        for field in DECLARED[name]:
+            if field not in body.model_fields_set:
+                continue
+            value = getattr(body, field)
+            if value == MASK:
+                continue  # the mask stands for what is there
+            changes[f"channels.{name}.{field}"] = value  # None takes the key out
+        content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
+                              "save", f"channel:{name}")
+        standing = channels.status_of(name)
+        return {"saved": True, "applied": True, "state": standing.state,
+                "connected": standing.state == "connected", "detail": standing.detail,
+                "version": version_of(content)}
+
+    class McpForm(BaseModel):
+        """The MCP tools' settings as a form brings them: a token set by hand, made anew, or taken
+        out — by the role it serves — and the address the tools are reached at."""
+        version: str = ""
+        public_url: str | None = None
+        role: Literal["read", "operate"] | None = None
+        value: str | None = None
+        generate: bool = False
+        clear: bool = False
+
+    def _field_source(name: str, env_name: str) -> dict:
+        """How one named field takes its value — the environment above the file above the default —
+        and whether the page may write it: a field the environment holds is read-only here, for a
+        page's writing it could never take effect."""
+        if os.environ.get(env_name) is not None:
+            return {"source": "env", "editable": False}
+        written = yaml.safe_load(raw_text())
+        written = written if isinstance(written, dict) else {}
+        return {"source": "file" if name in written else "default", "editable": True}
+
+    def _mcp_examples(base: str) -> dict:
+        """The copy-and-paste examples for a caller, with the token a stand-in: the page fills the
+        real one only when it has just been made."""
+        url = f"{base}/mcp" if base else "/mcp"
+        return {
+            "cursor": json.dumps({"mcpServers": {"kwiki": {
+                "url": url, "headers": {"Authorization": "Bearer <TOKEN>"}}}}, ensure_ascii=False, indent=2),
+            "claude": f'claude mcp add --transport http kwiki {url} --header "Authorization: Bearer <TOKEN>"',
+            "python": ('import requests\n\nreply = requests.post(' + json.dumps(url) + ',\n'
+                       '    headers={"Authorization": "Bearer <TOKEN>"},\n'
+                       '    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})'),
+        }
+
+    @api.get("/api/integrations/mcp")
+    def get_mcp(actor=Depends(maintainer)):
+        """How the MCP tools stand, field by field: which value each takes, from where, and whether
+        the page may write it. A field the environment holds is shown as read-only; the examples
+        carry the token as a stand-in, never a real one."""
+        cfg = config()
+        return {
+            "version": version_of(raw_text()),
+            "endpoint": "/mcp",
+            "public_url": {"value": cfg.public_url, **_field_source("public_url", "KW_PUBLIC_URL")},
+            "read": {"configured": bool(cfg.mcp_token), **_field_source("mcp_token", "KW_MCP_TOKEN")},
+            "operate": {"configured": bool(cfg.mcp_operate_token),
+                        **_field_source("mcp_operate_token", "KW_MCP_OPERATE_TOKEN")},
+            "examples": _mcp_examples(cleaned(cfg.public_url)),
+        }
+
+    @api.put("/api/integrations/mcp")
+    async def save_mcp(body: McpForm, response: Response, actor=Depends(maintainer)):
+        """Sets, makes, turns or takes out an MCP token, and names where the tools are reached. A
+        token made here is said once, in this answer alone — never cached, never shown again; the
+        version the form was shown is required, so one submission cannot become two."""
+        if body.role is None and body.public_url is None:
+            raise HTTPException(422, "named a role or a public_url")
+        made = None
+        if body.role is not None:
+            key = "mcp_token" if body.role == "read" else "mcp_operate_token"
+            if body.generate:
+                if not body.version:
+                    raise HTTPException(422, "生成令牌需带上表单的配置版本")
+                made = secrets.token_hex(32)
+                changes = {key: made}
+            elif body.clear:
+                changes = {key: None}
+            elif body.value is not None:
+                changes = {key: body.value}
+            else:
+                raise HTTPException(422, "set, generate or clear — one of them")
+        else:
+            changes = {}
+        if body.public_url is not None:
+            changes["public_url"] = body.public_url
+        held = {"mcp_token": "KW_MCP_TOKEN", "mcp_operate_token": "KW_MCP_OPERATE_TOKEN",
+                "public_url": "KW_PUBLIC_URL"}
+        for field, env_name in held.items():
+            if field in changes and os.environ.get(env_name) is not None:
+                raise HTTPException(422, f"{field} 由环境变量 {env_name} 提供，页面不可修改；请在部署侧调整")
+        content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
+                              "save", "mcp")
+        if made is not None:
+            response.headers["Cache-Control"] = "no-store"  # the token is said once, here alone
+            return {"role": body.role, "token": made, "saved": True}
+        standing = _mcp_standing()
+        return {"saved": True, "read": standing["read"], "operate": standing["operate"],
+                "public_url": standing["public_url"], "version": version_of(content)}
+
+    @api.post("/api/integrations/channels/{name}/test")
+    async def test_channel(name: str, actor=Depends(maintainer)):
+        """Checks the channel's configuration against its platform, as the configuration stands:
+        nothing is started, nothing is sent, nothing is changed."""
+        if name not in channels.channels():
+            raise HTTPException(404, f"no channel named {name}")
+        wanted = channel_settings_of(name)
+        return vars(await asyncio.to_thread(channels.test, name, wanted))
+
+    @api.post("/api/integrations/channels/{name}/reconnect")
+    def reconnect_channel(name: str, actor=Depends(maintainer)):
+        """Asks for the channel to be connected again as it is configured. Asked for twice before
+        it is done, the two are one; a channel that is not running has nothing to reconnect."""
+        if name not in channels.channels():
+            raise HTTPException(404, f"no channel named {name}")
+        outcome = channels.reconnect(name)
+        if outcome == "disabled":
+            raise HTTPException(409, "该渠道未启用，无从重连")
+        return {"reconnected": outcome}
 
     @api.get("/api/docs")
     def docs():
@@ -772,7 +1092,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 "overridden": (directory / (name+".md")).exists()}
 
     @api.put("/api/prompts/{name}")
-    async def save_prompt(name: str, body: Prompt):
+    async def save_prompt(name: str, body: Prompt, actor=Depends(maintainer)):
         if name not in prompt_names():
             raise HTTPException(404)
         if builds.writer.locked():
@@ -781,26 +1101,46 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if directory.resolve() == prompts.PROMPTS_DIR.resolve():
             raise HTTPException(409, "configure a separate prompts_dir for overrides")
         write_text(directory / (name+".md"), body.content)
+        admin_log(config(), actor, "save", f"prompt:{name}", "saved")
         return get_prompt(name)
 
-    @api.get("/api/config")
-    def get_config():
-        return {"text": masked(raw_text())}
+    def version_of(text: str) -> str:
+        """The version a form is checked against: what the file as it stands says, digested. It moves
+        with every save, so a stale form is refused rather than writing over what another saved."""
+        import hashlib
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
-    @api.put("/api/config")
-    async def save_config(body: ConfigFile):
+    def channel_problems(cfg) -> dict:
+        """What would keep a channel from running as the candidate configuration says — checked as
+        the candidate stands, with the routing rule as it runs: the compatibility bot holds Feishu
+        until a switch of the channel's own names it."""
+        problems = {}
+        for name in ("feishu", "slack"):
+            if name == "feishu" and (os.environ.get("KW_FEISHU_BOT") is None
+                                     and not (cfg.channels or {}).get("feishu")):
+                continue
+            wanted = channel_settings.of(name, cfg)
+            if wanted.get("problem"):
+                problems[name] = wanted["problem"]
+        return problems
+
+    def save_edited(content: str, actor, version: str | None, action: str, target: str) -> str:
+        """One configuration change, seen through: the version the form was shown is checked, the
+        candidate as a whole is validated, the file is written with a backup and an atomic replace,
+        and the running service is set on the new configuration — rolled back, file and all, when
+        applying fails, and the affected channels stood down when even the rollback fails. The raw
+        text and the channel forms come through here alike."""
+        if demo(config()):
+            raise HTTPException(403, "演示工作区不可修改配置：请在部署侧复制一份自己的工作区")
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
         previous = raw_text()
+        if version is not None and version != version_of(previous):
+            raise HTTPException(409, "配置已被其它修改抢先，请刷新后重试")
         try:
-            content = with_secrets(body.text, previous)
             data = yaml.safe_load(content)
         except yaml.YAMLError as exc:
-            said = f"write the mask as '{MASK}', or type the secret over it" if UNQUOTED_MASK.search(body.text) \
-                else f"invalid YAML: {_yaml_error(exc)}"
-            raise HTTPException(422, said) from exc
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
+            raise HTTPException(422, f"invalid YAML: {_yaml_error(exc)}") from exc
         if not isinstance(data, dict):
             raise HTTPException(422, "the configuration must be a mapping, one `name: value` a line")
         old = yaml.safe_load(previous)
@@ -816,15 +1156,57 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             candidate = Path(tmp) / "config.yaml"
             write_text(candidate, content)
             try:
-                validate_config(load_config(candidate))
+                as_candidate = load_config(candidate)
+                validate_config(as_candidate)
             except (TypeError, ValueError, AttributeError) as exc:
                 raise HTTPException(422, str(exc)) from exc
-        if content != previous:
+            for name, problem in channel_problems(as_candidate).items():
+                raise HTTPException(422, f"channels.{name}: {problem}")
+        if content == previous:
+            return content  # nothing changed: nothing is written, nothing is reconnected
+        try:
             if path.exists():  # the version being replaced is kept, and only the latest one
                 write_text(path.with_name(path.name + ".bak"), previous)  # as closed as the file, secrets included
             write_text(path, content)
-        scheduler.reconfigure()
-        bot.configure(**bot_settings())
+        except OSError as exc:
+            raise HTTPException(422, f"the configuration cannot be written here: {exc}") from exc
+        try:
+            scheduler.reconfigure()
+            bot.configure(**bot_settings())
+            apply_channels()
+        except Exception as exc:
+            outcome = "saved, applying failed, rolled back"
+            try:
+                write_text(path, previous)
+                scheduler.reconfigure()
+                bot.configure(**bot_settings())
+                apply_channels()
+            except Exception:
+                outcome = "saved, applying failed, channels stood down"  # the rollback itself would not take
+                for name in channels.channels():
+                    with contextlib.suppress(Exception):
+                        channels.apply(name, {"enabled": False})
+                log.exception("the saved configuration could not be applied, and the rollback failed")
+            admin_log(config(), actor, action, target, outcome)
+            raise HTTPException(503, f"配置已保存但未能应用（{exc}），已回滚并保持原运行状态") from exc
+        admin_log(config(), actor, action, target, "saved")
+        return content
+
+    @api.get("/api/config")
+    def get_config(actor=Depends(maintainer)):
+        return {"text": masked(raw_text())}
+
+    @api.put("/api/config")
+    async def save_config(body: ConfigFile, request: Request, actor=Depends(maintainer)):
+        if UNQUOTED_MASK.search(body.text):
+            raise HTTPException(422, f"write the mask as '{MASK}', or type the secret over it")
+        try:
+            content = with_secrets(body.text, raw_text())
+        except yaml.YAMLError as exc:
+            raise HTTPException(422, f"invalid YAML: {_yaml_error(exc)}") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        content = save_edited(content, actor, request.headers.get("if-match"), "save", "config")
         return {"text": masked(content)}
 
     def mcp_tokens():
@@ -951,6 +1333,141 @@ def _as_written(text, node):
     if node.start_mark.line == node.end_mark.line:
         return text.split("\n")[node.start_mark.line][node.start_mark.column:node.end_mark.column]
     return json.dumps(node.value, ensure_ascii=False)
+
+
+_PLAIN_SCALAR = re.compile(r"^[A-Za-z0-9_./:@${}<>-]+$")
+_AMBIGUOUS = {"true", "false", "null", "yes", "no", "on", "off", "~", ""}
+
+
+def _spelled(value) -> str:
+    """A value as YAML writes it: plain when a plain scalar can hold it, quoted when it cannot. A
+    list or a mapping is written as the flow form JSON gives, which YAML takes as it is."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str) and _PLAIN_SCALAR.match(value) and value.lower() not in _AMBIGUOUS:
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _place_to_add(mapping, text) -> tuple[int, int]:
+    """Where a missing key of a mapping is added: on the line after the mapping's last, at its
+    children's indentation. A document with nothing in it takes its first line; a mapping not in
+    block style cannot be added to in place."""
+    if mapping is None:
+        return len(text.split("\n")), 0
+    if not isinstance(mapping, yaml.MappingNode):
+        raise ValueError("the place to add it to is not a mapping: edit the file by hand")
+    if mapping.flow_style:
+        raise ValueError("the place to add it to is written as a flow mapping: edit the file by hand")
+    keys = [key for key, _ in mapping.value]
+    if not keys:
+        raise ValueError("the place to add it to is empty and shaped differently than a block:"
+                         " edit the file by hand")
+    after = max(value.end_mark.line for _, value in mapping.value)
+    return after + 1, keys[0].start_mark.column
+
+
+def _lines_of(tree: dict, indent: int) -> list[str]:
+    """A tree of fields as YAML lines: a parent holds its children under it, a leaf stands as one
+    line, and a value that is a list or a mapping is written as the flow form JSON gives."""
+    lines = []
+    for key, value in tree.items():
+        place = "  " * indent
+        if isinstance(value, dict) and value:
+            lines.append(f"{place}{key}:")
+            lines += _lines_of(value, indent + 1)
+        else:
+            spelled = _spelled(value)
+            lines.append(f"{place}{key}:" + (f" {spelled}" if spelled else ""))
+    return lines
+
+
+def set_fields(text, changes):
+    """`text`, a configuration as written, with each named field — `channels.feishu.enabled`,
+    `mcp_token` — changed in place: an existing key's value replaced where it stands, a missing key
+    added under its parents (the parents added with it when they are missing too, several missing
+    fields of one place added together), and None taking a key out — a key that is not there is
+    left alone. Comments, unknown fields and the layout of the rest are left as they were; a
+    structure too intricate to edit in place raises ValueError saying where to edit by hand."""
+    windows = "\r\n" in text  # a file written on Windows keeps the endings it was written with
+    text = text.replace("\r\n", "\n")
+    document = yaml.compose(text)
+    lines = text.split("\n")
+    edits = []    # one per change, applied from the last place in the file back
+    inserts = {}  # (line, column) -> the tree of fields to add there, merged
+
+    def add_missing(mapping, segments, value):
+        line, column = _place_to_add(mapping, text)
+        tree = inserts.setdefault((line, column), {})
+        for segment in segments[:-1]:
+            tree = tree.setdefault(segment, {})
+        tree[segments[-1]] = value
+
+    for path, change in changes.items():
+        segments = path.split(".")
+        mapping, at = document, 0
+        for step in segments[:-1]:
+            found = None
+            if isinstance(mapping, yaml.MappingNode):
+                for key, value in mapping.value:
+                    if isinstance(key, yaml.ScalarNode) and key.value == step:
+                        found = value
+                        break
+            elif isinstance(mapping, yaml.SequenceNode) and step.lstrip("-").isdigit():
+                # a step into one item of a list: the registered targets, one at a time
+                index = int(step)
+                found = mapping.value[index] if 0 <= index < len(mapping.value) else None
+            if found is None:
+                if change is not None:  # a removal of what is not there is no change at all
+                    add_missing(mapping, segments[at:], change)
+                break
+            mapping, at = found, at + 1
+        else:
+            for key, value in (mapping.value if isinstance(mapping, yaml.MappingNode) else []):
+                if isinstance(key, yaml.ScalarNode) and key.value == segments[-1]:
+                    if change is None:
+                        edits.append(("remove", key.start_mark.line, value.end_mark.line))
+                    elif isinstance(value, yaml.SequenceNode):
+                        # a list written in block form becomes the flow form, on its key's line
+                        edits.append(("replace", key.start_mark, value.end_mark,
+                                      f"{key.value}: {_spelled(change)}"))
+                    elif isinstance(value, yaml.ScalarNode):
+                        edits.append(("replace", value.start_mark, value.end_mark, _spelled(change)))
+                    else:
+                        raise ValueError(f"{path} holds a whole section, not one value: edit the file by hand")
+                    break
+            else:
+                if change is not None:
+                    add_missing(mapping, [segments[-1]], change)
+
+    for (line, column), tree in inserts.items():
+        edits.append(("insert", line, _lines_of(tree, column // 2)))
+
+    for edit in sorted(edits, key=lambda e: e[1] if e[0] != "replace" else e[1].line, reverse=True):
+        if edit[0] == "replace":
+            _, start, end, spelled = edit
+            if end.line == start.line:  # the value stands whole on its own line
+                lines[start.line] = f"{lines[start.line][:start.column]}{spelled}{lines[end.line][end.column:]}"
+                continue
+            # a value written over several lines: the flow form takes its place, and the line
+            # the span ends on — the next key's line, in a block file — stays whole, as it was
+            lines[start.line] = f"{lines[start.line][:start.column]}{spelled}"
+            del lines[start.line + 1:end.line]
+        elif edit[0] == "remove":
+            _, first, last = edit
+            del lines[first:last + 1]
+        else:
+            _, line, added = edit
+            if lines and lines[-1] == "" and line >= len(lines) - 1:
+                line = len(lines) - 1  # the file ends with its newline: the addition goes before it
+            line = min(line, len(lines))
+            lines[line:line] = added
+    out = "\n".join(lines)
+    return out.replace("\n", "\r\n") if windows else out
 
 
 def with_secrets(text, previous):

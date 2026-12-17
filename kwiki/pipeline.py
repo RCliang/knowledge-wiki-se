@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import gitops, lint, merge, preprocess, prompts
+from . import gitops, index, lint, merge, preprocess, prompts
 from .config import Config, ModelConfig
 from .metrics import Metrics, TaskRecord
 from .runner import AgentResult, AgentRunner, EventHook, emit
@@ -479,7 +479,17 @@ class Pipeline:
     # --- Stage 5: Finalize -----------------------------------------------------------------------
 
     def _stage_finalize(self, ckpt: Checkpoint, ckpt_path: Path, run_dir: Path) -> dict:
-        removed, left = lint.sweep_stubs(self.cfg.wiki_dir)
+        # The plan's order: the redirects are taken and followed before any stub is swept, the
+        # index is rebuilt over the pages that stand, and only then does the lint read the result.
+        swept = lint.sweep_with_redirects(self.cfg.wiki_dir)
+        removed, left = swept["removed"], swept["left"]
+        guide = None
+        saved = self.cfg.workspace / "index_guide.txt"
+        if saved.exists():
+            guide = saved.read_text(encoding="utf-8")  # the guide saved before a full build cleared
+            if (self.cfg.wiki_dir / "_index.md").exists():
+                guide = None  # an index stands: its own guide is the one to keep
+        rebuilt = index.rebuild_index(self.cfg.wiki_dir, self._entity_types_as_dict(), guide=guide)
         findings = lint.wiki_lint(
             lint.load_wiki(self.cfg.wiki_dir),
             allowed_entity_types=self._allowed_entity_types,
@@ -504,6 +514,10 @@ class Pipeline:
             "organized": bool(ckpt.organized and ckpt.organized.get("status") != "failed"),
             "stubs_removed": len(removed),
             "stubs_left": left,
+            "index": {"written": rebuilt["written"], "pages": rebuilt["pages"],
+                      "migrated": rebuilt["migrated"], "leftover": rebuilt["leftover"]},
+            "redirects": {"rewritten": swept["rewritten"], "ambiguous": swept["ambiguous"],
+                          "unlinked": swept["unlinked"]},
             "lint_blocking": blocking,
             "lint_summary": lint.lint_summary(findings),
             "failures": ckpt.failures,

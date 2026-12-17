@@ -108,8 +108,12 @@ class IncrementalPipeline(Pipeline):
         for args in (("diff", "--name-only", "HEAD"), ("ls-files", "--others", "--exclude-standard")):
             changed.update(git(self.cfg.wiki_dir, *args).splitlines())
         if stage == "organize":
-            changed.update(["_index.md", "escalations.md"])
+            changed.update(["escalations.md"])
+        # the index is the generator's, not the model's: outside the write scope, and outside
+        # the read view entirely — not read, not listed, not searched, whatever the prompt says
+        changed.discard("_index.md")
         sandbox.mounts["wiki"].allowed_paths = changed
+        sandbox.mounts["wiki"].denied_reads = frozenset({"_index.md"})
         return ("仅核对以下变动涉及的页面，更新现行事实及相关索引。\n" +
                 prompts.load("prune_deleted", self.prompts_dir) + "\n归档文档：" + ", ".join(self.changes["deleted"])
                 + "\n允许编辑的路径：\n" + "\n".join(sorted(changed)))

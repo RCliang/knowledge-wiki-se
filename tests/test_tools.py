@@ -95,3 +95,30 @@ def test_read_pagination(tmp_path):
     assert "start_line=101" in part1
     part2 = sb.read_file("docs/long.txt", start_line=201, end_line=300)
     assert "lines 201-250 of 250" in part2
+
+
+def test_a_denied_path_is_outside_the_read_view_entirely(tmp_path):
+    """The increment's model never sees the index: reading it is refused, listing the mount
+    hides it, searching finds no match of it — and writing it is outside the scope."""
+    import pytest
+    from kwiki.tools import Mount, Sandbox, ToolError
+
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "_index.md").write_text("the index holds CONFLICT: words and [[links]]\n", encoding="utf-8")
+    (base / "page.md").write_text("a page with words\n", encoding="utf-8")
+    sandbox = Sandbox.of(Mount("wiki", base, writable=True, allowed_paths={"page.md"},
+                               denied_reads=frozenset({"_index.md"})))
+
+    with pytest.raises(ToolError, match="not the model's to read"):
+        sandbox.read_file("wiki/_index.md")
+    listing = sandbox.list_dir("wiki")
+    assert "_index.md" not in listing and "page.md" in listing  # hidden from the listing
+    assert "words" not in sandbox.grep_search("CONFLICT", "wiki")  # no match of it is said
+    assert "a page with words" in sandbox.grep_search("words", "wiki")
+    with pytest.raises(ToolError, match="outside this task's view"):
+        sandbox.grep_search("words", "wiki/_index.md")
+    with pytest.raises(ToolError, match="outside the scope"):
+        sandbox.write_file("wiki/_index.md", "the model tries to write it\n")
+    said = sandbox.list_dir("wiki/_index.md")
+    assert "does not exist" in said  # missing to whoever looks

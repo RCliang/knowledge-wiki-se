@@ -42,6 +42,8 @@ class Mount:
     validate_markdown: bool = False  # enforce frontmatter/slug rules on writes (the wiki)
     allowed_entity_types: frozenset[str] | None = None  # if set, enforce metadata.type under entities/
     allowed_paths: set[str] | None = None
+    denied_reads: frozenset[str] = frozenset()  # paths outside the read view: not read, not
+    # listed, not searched — the increment's model never sees them
 
     def __post_init__(self):
         self.base = Path(self.base).resolve()
@@ -91,7 +93,10 @@ class Sandbox:
         return target
 
     def _locate(self, mount: Mount, rel: PurePosixPath) -> str:
-        """'dir', 'file', or 'missing' across the base and the overlay."""
+        """'dir', 'file', or 'missing' across the base and the overlay — a denied path is
+        missing to whoever looks: it is not in the view at all."""
+        if rel.as_posix() in mount.denied_reads:
+            return "missing"
         kind = "missing"
         roots = [mount.base] + ([mount.overlay] if mount.overlay is not None else [])
         for root in roots:
@@ -155,6 +160,8 @@ class Sandbox:
             for child in d.iterdir():
                 if child.name.startswith(".") or child.name.endswith(".lock"):
                     continue
+                if (rel / child.name).as_posix() in mount.denied_reads:
+                    continue  # a denied file is not in the view: it is not listed
                 if child.is_dir():
                     entries[child.name + "/"] = "dir"
                 else:
@@ -170,6 +177,8 @@ class Sandbox:
 
     def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
         mount, rel = self._split(path)
+        if rel.as_posix() in mount.denied_reads:
+            raise ToolError(f"{path} is outside this task's view; the index is not the model's to read")
         target = self._read_target(mount, rel)
         if not target.is_file():
             raise ToolError(f"no such file: {path} (use list_dir or grep_search to find it)")
@@ -228,6 +237,8 @@ class Sandbox:
         scoped = (path or ".").strip() not in (".", "", "/")
         if scoped:
             mount, rel = self._split(path)
+            if rel.as_posix() in mount.denied_reads:
+                raise ToolError(f"{path} is outside this task's view; the index is not the model's to search")
             if self._locate(mount, rel) == "missing":
                 return _missing_path_message(path)
             targets = [(mount, rel)]
@@ -237,6 +248,8 @@ class Sandbox:
         hits: list[str] = []
         for mount, rel in targets:
             for relpath, real in self._iter_files(mount, rel):
+                if relpath in mount.denied_reads:
+                    continue  # a denied file is not in the view: no match of it is said
                 try:
                     lines = real.read_text(encoding="utf-8", errors="replace").splitlines()
                 except OSError:

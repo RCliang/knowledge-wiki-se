@@ -188,3 +188,100 @@ def test_the_indexs_own_words_are_never_redirected(wiki):
     before = (wiki / "_index.md").read_text(encoding="utf-8")
     sweep_with_redirects(wiki)
     assert (wiki / "_index.md").read_text(encoding="utf-8") == before
+
+
+# --- the lint reads the index once, and checks the zone by full path -----------------------------------
+
+from kwiki.index import END, START, rebuild_index
+from kwiki.lint import blocking_findings, wiki_lint
+
+
+import kwiki.lint as lint
+
+
+def lint_of(wiki):
+    """The lint alone, on the pages as they stand."""
+    return wiki_lint(lint.load_wiki(wiki))
+
+
+def a_wiki_with_index(wiki):
+    rebuild_index(wiki, TYPES)
+    return lint_of(wiki)
+
+
+def test_a_zoned_index_covers_every_page_and_names_only_real_ones(wiki):
+    findings = a_wiki_with_index(wiki)
+    assert findings["zone_missing"] == [] and findings["zone_unnamed"] == []
+    assert findings["zone_ambiguous"] == [] and findings["guide_dangling"] == []
+    assert findings["index_anchors"] == [] and findings["not_indexed"] == []  # legacy checks stand down
+    assert findings["indexed_missing"] == []
+
+
+def test_a_page_the_zone_does_not_name_blocks_the_build(wiki):
+    a_wiki_with_index(wiki)
+    (wiki / "entities" / "the-new-one.md").write_text(
+        "---\nname: the-new-one\ndescription: 目录外的页面\n---\n- 一条。[source: doc-a]\n",
+        encoding="utf-8")
+    findings = lint_of(wiki)  # the index stands as it was: the new page is outside it
+    assert ("entities/the-new-one.md",) in findings["zone_missing"]
+    assert "zone_missing" in blocking_findings(findings)
+
+
+def test_a_name_the_zone_takes_for_one_page_that_is_several_blocks_it(wiki):
+    a_wiki_with_index(wiki)
+    (wiki / "metrics" / "order-service.md").write_text(
+        "- 同名页的指标。\n", encoding="utf-8")  # same stem as entities/order-service.md
+    (wiki / "_index.md").write_text(
+        (wiki / "_index.md").read_text(encoding="utf-8").replace(
+            "## team（团队）", "## team（团队）\n- [[order-service]] — 同名条目\n"), encoding="utf-8")
+    findings = lint_of(wiki)
+    entry, paths = [f for f in findings["zone_ambiguous"] if f[0] == "order-service"][0]
+    assert paths == ["entities/order-service.md", "metrics/order-service.md"]  # by full path: nothing masked
+    assert "zone_ambiguous" in blocking_findings(findings)
+
+
+def test_a_broken_anchor_is_a_block_of_its_own(wiki):
+    a_wiki_with_index(wiki)
+    sound = (wiki / "_index.md").read_text(encoding="utf-8")
+    (wiki / "_index.md").write_text(sound.replace(END, ""), encoding="utf-8")
+    findings = lint_of(wiki)  # the generator would refuse; the lint says it as it stands
+    assert findings["index_anchors"] == [("_index.md",)] and "index_anchors" in blocking_findings(findings)
+
+
+def test_the_guides_links_are_checked_apart_from_the_zones_coverage(wiki):
+    a_wiki_with_index(wiki)
+    sound = (wiki / "_index.md").read_text(encoding="utf-8")
+    # a link in the maintainers' guide to a page that is not: said, not blocked
+    (wiki / "_index.md").write_text(
+        sound.replace("## 阅读指引", "## 阅读指引\n- [[no-such-page]] — 维护者写错了的链接", 1), encoding="utf-8")
+    findings = lint_of(wiki)
+    assert ("no-such-page",) in findings["guide_dangling"]
+    assert "guide_dangling" not in blocking_findings(findings)  # the guide is the maintainers' own
+
+
+def test_the_index_has_a_room_of_its_own(wiki):
+    a_wiki_with_index(wiki)
+    findings = wiki_lint(lint.load_wiki(wiki), index_large_bytes=10)
+    assert findings["index_oversized"] and "index_oversized" not in blocking_findings(findings)
+
+
+def test_a_legacy_index_keeps_its_checks_and_levels(wiki):
+    # an index without anchors: the mention check and the entry check as they always were
+    findings = wiki_lint(lint.load_wiki(wiki))
+    assert findings["not_indexed"] == [] and findings["indexed_missing"] == []
+    assert findings["zone_missing"] == []  # nothing zoned to check
+    findings = wiki_lint({**lint.load_wiki(wiki), "entities/plain.md":
+                          "---\nname: plain\ndescription: d\n---\n- 一条。[source: doc-a]\n"})
+    assert "entities/plain.md" in findings["not_indexed"]  # legacy: the page the index never names
+    assert "not_indexed" not in blocking_findings(findings)  # and its level stays as it was
+
+
+def test_lint_parses_the_output_as_it_stands_not_the_generators_word(wiki):
+    # the generator said nothing was written; the page arrived anyway; lint sees the truth
+    a_wiki_with_index(wiki)
+    text = (wiki / "_index.md").read_text(encoding="utf-8")
+    zone = text.split(START)[1].split(END)[0].replace("[[order-service]]", "[[removed-service]]", 1)
+    (wiki / "_index.md").write_text(text.replace(text.split(START)[1].split(END)[0], zone), encoding="utf-8")
+    findings = lint_of(wiki)
+    assert ("[[removed-service]]",) in findings["zone_unnamed"]  # a name no page answers to
+    assert ("entities/order-service.md",) in findings["zone_missing"]  # and the page it displaced

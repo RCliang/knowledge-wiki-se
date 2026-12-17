@@ -94,12 +94,36 @@ def load_wiki(wiki_dir: Path) -> dict[str, str]:
     return out
 
 
+INDEX_EXCLUDED = ("_index.md", "_schema.md", "SKILL.md")  # no page of the index — shared with index.py
+INDEX_START = "<!-- AUTO-GENERATED-INDEX:START -->"
+INDEX_END = "<!-- AUTO-GENERATED-INDEX:END -->"
+TOKEN = re.compile(r"[\w-]+(?:/[\w-]+)*")  # a path or a word, as one token
+ZONE_LINK = re.compile(r"\[\[([^\[\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")  # a page the zone names
+ZONE_PATH = re.compile(r"\]\(([\w./-]+\.md)\)")  # a supporting page the zone links by path
+
+
+def pages_of_index(files: dict) -> dict[str, str]:
+    """The pages the index is built over — the generator's own rule, kept here so lint checks the
+    same set the generator builds over: roots, the escalations lists and stubs are no page of it."""
+    pages = {}
+    for path, text in files.items():
+        if path in INDEX_EXCLUDED or Path(path).stem.startswith("escalations"):
+            continue
+        if STUB.match(text or ""):
+            continue
+        pages[path] = text
+    return pages
+
+
 def wiki_lint(
     files: dict[str, str],
     large_bytes: int = 20_000,
     allowed_entity_types: set[str] | frozenset[str] | None = None,
+    index_large_bytes: int = 100_000,
 ) -> dict[str, list]:
-    """Checks on the wiki as a set of files ({relative path: text}). Each finding list is empty on pass:
+    """Checks on the wiki as a set of files ({relative path: text}). The index is read once, and
+    its zone — when it stands between anchors — is checked against the pages by full path, its
+    guide's links separately, its size by a room of its own. Each finding list is empty on pass:
       dangling_links   (path, target) for every [[link]] whose target is no file's stem (expected in
                        open_questions/: a redlink marks a gap)
       path_links       (path, target) for links written as paths or with .md
@@ -109,24 +133,67 @@ def wiki_lint(
       split_aliases    (path, alias) for an alias that is only a legal suffix
       shared_aliases   (alias, [paths]) for an alias claimed by more than one entity node
       stubs            paths whose whole content is a MOVED TO line
-      not_indexed      paths that _index.md neither links nor names by path
-      indexed_missing  index entries whose target is no file
+      not_indexed      paths that _index.md neither links nor names by path (a legacy index; a
+                       zoned index reports zone_missing instead)
+      indexed_missing  index entries whose target is no file (legacy; zone_unnamed instead)
+      zone_missing     (path,) a page the index's generated zone does not name
+      zone_unnamed     (entry,) a name in the zone no page answers to
+      zone_ambiguous   (entry, [paths]) a name the zone takes for one page that is several
+      guide_dangling   (target,) a link in the maintainers' guide no page answers to
+      index_anchors    () the index's anchors are broken — one missing, doubled, or out of order
       oversized        (path, bytes) for files over large_bytes (information, not an error)
+      index_oversized  (bytes,) the index over the room of its own (information, not an error)
     """
     stems: dict[str, list[str]] = {}
     for path in files:
         stems.setdefault(Path(path).stem, []).append(path)
     findings: dict[str, list] = {k: [] for k in (
         "dangling_links", "path_links", "bad_slugs", "name_mismatch", "bad_entity_types",
-        "split_aliases", "shared_aliases", "stubs", "not_indexed", "indexed_missing", "oversized")}
+        "split_aliases", "shared_aliases", "stubs", "not_indexed", "indexed_missing",
+        "zone_missing", "zone_unnamed", "zone_ambiguous", "guide_dangling", "index_anchors",
+        "oversized", "index_oversized")}
     claimed: dict[str, list[str]] = {}
     code_span = re.compile(r"`[^`\n]*`")
+
+    # The index is read once. Its tokens serve a legacy index's mention check; its zone — when it
+    # stands between anchors — is checked against the pages by full path, and its guide's links
+    # separately, for the guide is the maintainers' own and never a page list.
     index_text = files.get("_index.md", "")
-    index_targets = {Path(t.strip()).stem for t in WIKILINK.findall(index_text)}
-    index_paths = {
-        p for p in files
-        if re.search(r"(?<![\w/-])" + re.escape(p.removesuffix(".md")) + r"(?:\.md)?(?![\w-])", index_text)
-    }
+    tokens = set(TOKEN.findall(index_text))
+    index_stems = {Path(target.strip()).stem for target in WIKILINK.findall(index_text)}
+    starts, ends = index_text.count(INDEX_START), index_text.count(INDEX_END)
+    zoned = (starts or ends) == 1 and starts == ends and index_text.find(INDEX_START) < index_text.find(INDEX_END)
+    if starts or ends:
+        if not zoned:
+            findings["index_anchors"].append(("_index.md",))  # one missing, doubled, or out of order
+    else:
+        zoned = False
+    if zoned:
+        head = index_text.split(INDEX_START)[0]
+        tail = index_text.split(INDEX_END)[1]
+        zone = index_text.split(INDEX_START)[1].split(INDEX_END)[0]
+        for target in WIKILINK.findall(code_span.sub("", head + tail)):
+            if Path(target.strip()).stem not in {Path(p).stem for p in files}:
+                findings["guide_dangling"].append((target.strip(),))  # said to the maintainers alone
+        named = {Path(target.strip()).stem for target in ZONE_LINK.findall(zone)}
+        linked = set(ZONE_PATH.findall(zone))
+        for page in pages_of_index(files):
+            if page.startswith("entities/"):
+                if Path(page).stem not in named:
+                    findings["zone_missing"].append((page,))
+            elif page not in linked:
+                findings["zone_missing"].append((page,))  # by full path: same-named pages cannot mask
+        for entry in sorted(named):
+            answering = [p for p in files if Path(p).stem == entry and p not in INDEX_EXCLUDED]
+            if len(answering) > 1:
+                findings["zone_ambiguous"].append((entry, sorted(answering)))
+            elif not answering:
+                findings["zone_unnamed"].append((f"[[{entry}]]",))
+        for entry in sorted(linked):
+            if entry not in files:
+                findings["zone_unnamed"].append((entry,))
+        if len(index_text.encode()) > index_large_bytes:
+            findings["index_oversized"].append((len(index_text.encode()),))
     for path, text in files.items():
         stem = Path(path).stem
         if path == "_schema.md":
@@ -156,18 +223,21 @@ def wiki_lint(
                 findings["dangling_links"].append((path, target))
             elif target_stem != target:
                 findings["path_links"].append((path, target))
-        if stem not in ROOT_FILES and stem not in index_targets and path not in index_paths:
-            findings["not_indexed"].append(path)
+        if (not zoned and stem not in ROOT_FILES and stem not in index_stems
+                and path.removesuffix(".md") not in tokens):
+            findings["not_indexed"].append(path)  # a legacy index: named by stem or token, once read
         size = len((text or "").encode())
         if size > large_bytes:
             findings["oversized"].append((path, size))
     findings["shared_aliases"] = [(a, sorted(p)) for a, p in claimed.items() if len(set(p)) > 1]
-    findings["indexed_missing"] = sorted(index_targets - set(stems) - {""})
+    if not zoned:  # a legacy index: its entries checked by stem, as before
+        findings["indexed_missing"] = sorted(index_stems - set(stems) - {""})
     findings["oversized"].sort(key=lambda item: -item[1])
     return findings
 
 
-BLOCKING = ("path_links", "bad_slugs", "name_mismatch", "stubs", "indexed_missing")
+BLOCKING = ("path_links", "bad_slugs", "name_mismatch", "stubs", "indexed_missing",
+            "zone_missing", "zone_unnamed", "zone_ambiguous", "index_anchors")
 
 
 def blocking_findings(findings: dict[str, list]) -> dict[str, list]:

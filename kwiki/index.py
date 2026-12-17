@@ -15,16 +15,15 @@ import re
 from pathlib import Path
 
 from . import lint
+from .lint import INDEX_EXCLUDED, STUB as _STUB_OF
 
 START = "<!-- AUTO-GENERATED-INDEX:START -->"
 END = "<!-- AUTO-GENERATED-INDEX:END -->"
 SUMMARY_ROOM = 120  # characters of a page's description the index has room to name
 INDEX = "_index.md"
-EXCLUDED = ("_index.md", "_schema.md", "SKILL.md")
+EXCLUDED = INDEX_EXCLUDED  # the roots no page of the index — the one rule, shared with lint
 GROUPS = ("relations", "metrics", "open_questions")
 GROUP_TITLES = {"relations": "关系", "metrics": "指标", "open_questions": "待澄清"}
-STUB = re.compile(r"^MOVED TO \[\[[^\]]+\]\]\s*$", re.M)
-
 _anchors = re.compile(re.escape(START) + r"\n(.*?\n)?" + re.escape(END), re.S)
 
 
@@ -41,15 +40,15 @@ def _summary(text: str) -> str:
 
 
 def _pages(wiki: Path) -> dict[str, str]:
-    """The pages the index is built over: every file, save the index's own roots and the
-    escalations list, and nothing that is only a stub."""
+    """The pages the index is built over — the same rule lint checks against: every file, save
+    the index's own roots and the escalations lists, and nothing that is only a stub."""
     pages = {}
     for path in sorted(wiki.rglob("*.md")):
         rel = path.relative_to(wiki).as_posix()
         if rel in EXCLUDED or Path(rel).stem.startswith("escalations"):
             continue  # the escalations list is a document of conflicts, not a page of the index
         text = path.read_text(encoding="utf-8")
-        if STUB.match(text or ""):
+        if _STUB_OF.match(text or ""):
             continue
         pages[rel] = text
     return pages

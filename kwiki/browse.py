@@ -49,8 +49,9 @@ def page(files, path, manifest, run_id=None):
 def conflicts(files, manifest, run_id=None):
     items = []
     for path, body in sorted(files.items()):
-        if path in ("SKILL.md", "_schema.md"):
-            continue
+        if path in ("SKILL.md", "_schema.md", "_index.md"):
+            continue  # the index's own copies are no second evidence of a conflict: the zone is
+            # generated, the guide is navigation — neither is a page that quarrels
         for idx, raw in enumerate(body.splitlines(), 1):
             if "CONFLICT:" in raw:
                 line = raw.strip().lstrip("-* ").strip()

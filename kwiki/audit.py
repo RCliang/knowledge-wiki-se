@@ -18,7 +18,8 @@ META = re.compile(r"<!--\s*audit:\s*(.*?)\s*-->")
 SETTING = re.compile(r"([a-zA-Z][\w-]*(?:\.[\w-]+)+)\s*=\s*(\d+(?:\.\d+)?)")
 NUMBER = re.compile(r"(不少于|至少|不超过|最多|>=|<=|>|<|=)?\s*(\d+(?:\.\d+)?)\s*(分钟|秒|次|小时|min\b|s\b|ms\b)?")
 SCALE = {"分钟": 60, "min": 60, "小时": 3600, "秒": 1, "s": 1, "ms": Decimal(".001")}
-GROUPS = ("added", "changed", "removed", "missing", "returned")
+GROUPS = ("added", "changed", "removed", "missing", "returned", "index_migrated")
+INDEX = "_index.md"  # the file whose conflict copies the filter now leaves out
 
 
 def digest(value):
@@ -195,7 +196,13 @@ def snapshot(revision, issues, room, previous=None, rollback=False):
     for key, item in old.items():
         if key not in issues:
             gone[key] = item
-            delta["removed" if aligned(item, room) else "missing"].append(key)
+            if item.get("path") == INDEX:
+                # the issue stood only in the index, and the filter left the index out: the world
+                # did not change — the telling of it did. Listed as a migration, never as an
+                # elimination
+                delta["index_migrated"].append(key)
+            else:
+                delta["removed" if aligned(item, room) else "missing"].append(key)
     history = dict(previous.get("history", {})) if previous else {}
     changes = {key: kind for kind, keys in delta.items() for key in keys}
     for key, issue in (issues | gone).items():

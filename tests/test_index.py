@@ -285,3 +285,35 @@ def test_lint_parses_the_output_as_it_stands_not_the_generators_word(wiki):
     findings = lint_of(wiki)
     assert ("[[removed-service]]",) in findings["zone_unnamed"]  # a name no page answers to
     assert ("entities/order-service.md",) in findings["zone_missing"]  # and the page it displaced
+
+
+# --- the index is no conflict evidence of its own ------------------------------------------------------
+
+from kwiki import audit, browse
+from kwiki.lint import load_wiki
+
+
+def test_a_conflict_line_in_the_index_is_no_evidence_at_all(wiki):
+    # the zone repeats a conflict's words in a summary: those words are not a second conflict
+    (wiki / "_index.md").write_text(
+        (wiki / "_index.md").read_text(encoding="utf-8")
+        + "\n- CONFLICT: 目录里抄的口径不一致。[source: doc-a] [source: doc-b]\n", encoding="utf-8")
+    found = browse.conflicts(load_wiki(wiki), {})
+    assert all(item["path"] != "_index.md" for item in found["items"])
+    assert found["count"] == 4  # the demo corpus's own four, and not one more from the index
+
+
+def test_a_gone_issue_that_lived_only_in_the_index_is_a_migration_not_an_elimination(wiki):
+    # a snapshot from before the filter, holding an issue found in the index; the next snapshot,
+    # with the index left out, lists it as migrated — never as removed or missing
+    files = load_wiki(wiki)
+    room = DEMO / "data_room"  # the corpus the sources align against
+    issues = audit.extract(files, room)
+    copied = dict(next(iter(issues.values())))
+    copied.update(issue_id="the-index-copy", path="_index.md", topic=["setting", "catalog.hold_sec"])
+    issues["the-index-copy"] = copied
+    before = audit.snapshot("rev-old", issues, room)
+    after = audit.snapshot("rev-new", audit.extract(files, room), room, before)
+    assert after["delta"]["index_migrated"] == ["the-index-copy"]
+    assert not after["delta"]["removed"] and not after["delta"]["missing"]  # not an elimination
+    assert "the-index-copy" in after["gone"]  # gone from the record, identity kept

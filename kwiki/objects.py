@@ -130,5 +130,57 @@ def check_placed(target: Path, entries: list) -> list:
     return problems
 
 
-__all__ = ["MANIFEST", "check_placed", "digest_of", "manifest", "materialize", "read_manifest",
-           "store", "text_of", "verify", "write_manifest"]
+def hashes_of_run(run_dir: Path) -> list:
+    """The object digests a run's corpus stands on: from its manifest when it wrote one, and from
+    its full snapshot's own files when it did not — the runs from before the store, still readable,
+    their objects not yet named but their content as good as ever. Compatibility is read first:
+    the old way keeps working while the manifests come in one run at a time."""
+    run_dir = Path(run_dir)
+    entries = read_manifest(run_dir)
+    if entries:
+        return [entry["hash"] for entry in entries]
+    docs = run_dir / "stage" / "data_room" / "docs"
+    if not docs.is_dir():
+        return []
+    return [digest_of(path.read_text(encoding="utf-8")) for path in sorted(docs.glob("*.txt"))]
+
+
+def referenced(published_run: Path | None, runs_dir: Path, *, retention: int,
+               resumable: list = (), extra: set = ()) -> set:
+    """The union of the digests every standing thing needs, before anything is taken away: the
+    published corpus, the runs still held by retention, the runs a resume could pick up, and
+    whatever else the caller holds — the versions a rollback could reach. What this names stays;
+    the sweep may take only what it does not."""
+    keep: set = set(extra or ())
+    if published_run is not None:
+        keep.update(hashes_of_run(published_run))
+    runs_dir = Path(runs_dir)
+    if runs_dir.is_dir():
+        held = sorted((p for p in runs_dir.iterdir() if p.is_dir()),
+                      key=lambda p: p.stat().st_mtime, reverse=True)[:max(0, retention)]
+        for run in held:
+            keep.update(hashes_of_run(run))
+    for run in resumable or ():
+        keep.update(hashes_of_run(run))
+    return keep
+
+
+def sweep(objects: Path, keep: set) -> dict:
+    """Takes away the objects nothing standing needs — and only those: an object any reference
+    names is left exactly where it is, however old it looks. Returns what went and what stayed."""
+    objects = Path(objects)
+    if not objects.is_dir():
+        return {"removed": [], "kept": 0}
+    removed, kept = [], 0
+    for path in sorted(objects.glob("*.txt")):
+        if path.stem in keep:
+            kept += 1
+            continue
+        path.unlink()
+        removed.append(path.stem)
+    return {"removed": removed, "kept": kept}
+
+
+__all__ = ["MANIFEST", "check_placed", "digest_of", "hashes_of_run", "manifest", "materialize",
+           "read_manifest", "referenced", "store", "sweep", "text_of", "verify",
+           "write_manifest"]

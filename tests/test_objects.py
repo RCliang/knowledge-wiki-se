@@ -118,3 +118,73 @@ def test_a_corpus_that_no_longer_says_what_it_said_refuses_to_publish(tmp_path):
     gone = tmp_path / "empty" / "docs"
     gone.mkdir(parents=True)
     assert check_placed(gone, entries) and all("缺失" in p for p in check_placed(gone, entries))
+
+
+# --- what stays, what goes: the sweep that takes only what nothing needs -------------------------------
+
+from kwiki.objects import hashes_of_run, referenced, sweep
+
+
+def a_run_with_manifest(tmp_path, name, **documents):
+    """A run whose corpus came through the store: its manifest written, its objects placed."""
+    room = docs(tmp_path, **documents)
+    objects = tmp_path / "objects"
+    entries = manifest(room, objects)
+    run = tmp_path / "runs" / name
+    write_manifest(run, entries)
+    return run, {e["hash"] for e in entries}
+
+
+def a_legacy_run(tmp_path, name, **documents):
+    """A run from before the store: a full snapshot of docs, no manifest."""
+    run = tmp_path / "runs" / name
+    docs_dir = run / "stage" / "data_room" / "docs"
+    docs_dir.mkdir(parents=True)
+    for slug, text in documents.items():
+        (docs_dir / (slug + ".txt")).write_text(text, encoding="utf-8")
+    return run, {digest_of(text) for text in documents.values()}
+
+
+def test_a_manifest_run_names_its_objects_a_legacy_run_its_files(tmp_path):
+    modern, hashes = a_run_with_manifest(tmp_path, "run-101", **{"doc-a": "内容甲"})
+    assert hashes_of_run(modern) == sorted(hashes)
+    legacy, legacy_hashes = a_legacy_run(tmp_path, "run-100", **{"doc-b": "内容乙"})
+    assert sorted(hashes_of_run(legacy)) == sorted(legacy_hashes)  # the old way, still readable
+    assert hashes_of_run(tmp_path / "runs" / "run-none") == []  # nothing there: nothing named
+
+
+def test_the_references_cover_everything_standing_before_anything_goes(tmp_path):
+    import os
+    published, published_hashes = a_run_with_manifest(tmp_path, "run-now", **{"doc-a": "内容甲"})
+    retained, retained_hashes = a_legacy_run(tmp_path, "run-kept", **{"doc-b": "内容乙"})
+    resumable, resumable_hashes = a_run_with_manifest(tmp_path, "run-waiting", **{"doc-c": "内容丙"})
+    rollback, rollback_hashes = a_run_with_manifest(tmp_path, "run-back", **{"doc-d": "内容丁"})
+    old, old_hashes = a_legacy_run(tmp_path, "run-old", **{"doc-e": "内容戊"})
+    for age, run in enumerate((published, retained, resumable, rollback, old)):
+        stamp = 1_000_000 + (5 - age) * 100  # newest first, the old run last
+        os.utime(run, (stamp, stamp))
+
+    keep = referenced(published, tmp_path / "runs", retention=3,
+                      resumable=[resumable], extra=rollback_hashes)
+    # the published, the retained (within the three newest), the resumable, the rollback-able
+    assert published_hashes <= keep and retained_hashes <= keep
+    assert resumable_hashes <= keep and rollback_hashes <= keep
+    # the old run, fifth of five with a retention of three, is outside the window: its
+    # references are nobody's to keep, and a sweep over what this names may take them
+    assert not old_hashes <= keep
+
+
+def test_the_sweep_takes_only_what_no_reference_names(tmp_path):
+    objects = tmp_path / "objects"
+    keep = set()
+    for n, text in (("甲", "内容甲"), ("乙", "内容乙"), ("丙", "内容丙")):
+        digest, _ = store(text, objects)
+        if text != "内容丙":
+            keep.add(digest)
+    report = sweep(objects, keep)
+    (removed,) = report["removed"]
+    assert removed == digest_of("内容丙") and report["kept"] == 2
+    assert (objects / (digest_of("内容丙") + ".txt")).exists() is False
+    assert (objects / (digest_of("内容甲") + ".txt")).exists()  # named by a reference: untouched
+    # nothing to take, or nowhere to take it from: the sweep says so and does nothing
+    assert sweep(tmp_path / "empty-objects", keep) == {"removed": [], "kept": 0}

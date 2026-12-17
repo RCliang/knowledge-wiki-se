@@ -397,3 +397,85 @@ def test_an_overlay_commits_whole_and_deletes_only_what_is_named(tmp_path):
     assert not (wiki / "metrics" / "gone.md").exists()  # deleted by name, whole
     # a file absent from the overlay is untouched: absence is not deletion
     discard(overlay)
+
+
+# --- the states, and what a resume does with what a crash left -----------------------------------------
+
+from kwiki.diffstate import BatchTracker, IllegalMove
+
+
+def a_tracker(tmp_path, name="doc-a", baseline="b1", corpus="c1", inputs="i1"):
+    tracker = BatchTracker(tmp_path / "diff-state.json")
+    tracker.begin(name, baseline=baseline, corpus=corpus, inputs=inputs, members=[name])
+    return tracker
+
+
+def test_the_machine_moves_as_the_plan_draws_it(tmp_path):
+    tracker = a_tracker(tmp_path)
+    happy = ("diff_running", "diff_validated", "staged")
+    for state in happy:
+        tracker.mark("doc-a", state)
+    rolled = a_tracker(tmp_path / "again.json", name="doc-b")
+    rolled.mark("doc-b", "diff_running")
+    rolled.mark("doc-b", "discarded")  # a failure, or a validated turn sent back
+    rolled.mark("doc-b", "full_running")
+    rolled.mark("doc-b", "full_validated")
+    rolled.mark("doc-b", "staged")
+    with pytest.raises(IllegalMove):
+        rolled.mark("doc-b", "diff_running")  # rolled back: never the difference again
+    dead = a_tracker(tmp_path / "dead.json", name="doc-c")
+    dead.mark("doc-c", "diff_running")
+    dead.mark("doc-c", "failed")  # the work itself died
+    with pytest.raises(IllegalMove):
+        dead.mark("doc-c", "staged")  # and stays dead
+
+
+def test_the_record_survives_the_crash_and_the_cancellation(tmp_path):
+    tracker = a_tracker(tmp_path)
+    tracker.mark("doc-a", "diff_running")
+    tracker.mark("doc-a", "diff_validated", writes=["entities/acme.md"], verified=True)
+    tracker.save()
+    # a cancellation keeps the record where it is: nothing retries, nothing is lost
+    again = BatchTracker.load(tmp_path / "diff-state.json")
+    assert again.state_of("doc-a") == "diff_validated"
+
+
+def test_a_resume_discards_the_unverified_and_refuses_the_stale(tmp_path):
+    tracker = BatchTracker(tmp_path / "diff-state.json")
+    tracker.begin("mid-flight", baseline="b1", corpus="c1", inputs="i1", members=["x"])
+    tracker.begin("verified", baseline="b1", corpus="c1", inputs="i1", members=["y"])
+    tracker.begin("stale", baseline="b0", corpus="c1", inputs="i1", members=["z"])  # older baseline
+    tracker.mark("mid-flight", "diff_running")
+    tracker.mark("verified", "diff_running")
+    tracker.mark("verified", "diff_validated", writes=["entities/acme.md"], verified=True)
+    tracker.mark("stale", "diff_running")
+    tracker.mark("stale", "diff_validated", writes=["entities/old.md"], verified=True)
+    tracker.save()
+
+    overlays = tmp_path / "overlays"
+    (overlays / "overlay-mid-flight").mkdir(parents=True)
+    (overlays / "overlay-mid-flight" / "temp.md").write_text("unverified", encoding="utf-8")
+    resumed = BatchTracker.resume(tmp_path / "diff-state.json", baseline="b1", corpus="c1",
+                                  inputs="i1", overlays=overlays)
+    assert resumed.state_of("mid-flight") == "discarded"  # unverified: whole-text path
+    assert not (overlays / "overlay-mid-flight").exists()  # its temporary writes, discarded
+    assert resumed.batches["mid-flight"]["rollbacks"] == 1
+    assert resumed.state_of("verified") == "diff_validated"  # standing on the same ground: kept
+    assert resumed.state_of("stale") == "discarded"  # the ground moved: refused, not reused
+    assert "拒绝复用" in resumed.batches["stale"]["reason"]
+    # a rolled-back batch resumes onto the full-text path, never the difference again
+    resumed.mark("mid-flight", "full_running")
+
+
+def test_the_counts_tell_the_four_tallies_apart(tmp_path):
+    tracker = BatchTracker(tmp_path / "state.json")
+    for name, state in (("kept", "diff_validated"), ("waiting", "diff_running"),
+                        ("dead", "failed"), ("rolled", "discarded")):
+        tracker.begin(name, baseline="b", corpus="c", inputs="i", members=[name])
+        tracker.mark(name, "diff_running")
+        if state != "diff_running":
+            tracker.mark(name, state)
+    tracker.begin("untouched", baseline="b", corpus="c", inputs="i", members=["u"])
+    counts = tracker.counts()
+    assert counts["verified"] == 1 and counts["waiting"] == 1 and counts["failed"] == 1
+    assert counts["rolled_back"] == 1  # discarded — never counted as a success

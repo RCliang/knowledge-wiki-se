@@ -1,0 +1,101 @@
+"""The plan between the change and the batch: which documents may be applied from their
+difference alone, which must be read whole, and why — the four checks of the plan, each refusal
+named, nothing guessed."""
+import shutil
+from pathlib import Path
+
+import pytest
+
+from kwiki.config import Config
+from kwiki.diffplan import plan_changes
+
+BIG = "\n".join(f"第 {n} 行背景与约束说明，编号 {n}，保持口径一致。" for n in range(280))  # 6,700+ characters
+
+
+def a_change(old: str, new: str, tmp_path, previous=None):
+    cfg = Config(workspace=tmp_path / "ws")
+    (tmp_path / "ws" / "data_room" / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "ws" / "data_room" / "docs" / "doc-a.txt").write_text(new, encoding="utf-8")
+    room = previous or (tmp_path / "previous")
+    room.mkdir(parents=True, exist_ok=True)
+    (room / "doc-a.txt").write_text(old, encoding="utf-8")
+    return plan_changes(cfg, {"added": [], "deleted": [], "modified": ["doc-a"]}, room)
+
+
+def the_one(planned):
+    small, full = planned["small"], planned["full"]
+    (record,) = small or full
+    return record
+
+
+def test_a_small_change_to_a_large_document_is_admitted(tmp_path):
+    record = the_one(a_change(BIG, BIG + "\n超时改为 15s。\n", tmp_path))
+    assert record["track"] == "small" and not record["reason"]
+    assert record["diff_chars"] < 20 and record["ratio"] < 0.01
+    assert record["old_hash"] != record["new_hash"]
+
+
+def test_a_blank_only_touch_counts_as_nothing(tmp_path):
+    # trailing whitespace differs, the words do not: the difference is a format's, not a change
+    record = the_one(a_change(BIG + "\n结尾。  \n", BIG + "\n结尾。\n", tmp_path))
+    assert record["track"] == "small" and record["diff_chars"] == 0
+
+
+def test_the_text_checks_refuse_with_their_reasons(tmp_path):
+    short = the_one(a_change("短文档。", "短文档，改。", tmp_path))
+    assert short["track"] == "full" and short["reason"].startswith("文档不足")
+
+    huge = "\n".join("又加了一行说明，保持口径。  " for _ in range(500))  # ~6,500 characters
+    record = the_one(a_change(BIG, BIG + "\n" + huge, tmp_path))
+    assert record["track"] == "full" and "超过" in record["reason"] and "字符" in record["reason"]
+
+    # a small document where the change fits the character cap but is a large share of the whole
+    thin = "\n".join(f"第 {n} 行的短小说明，附一点口径背景。" for n in range(400))  # ~6,800 characters
+    body, tail = thin.splitlines()[:300], thin.splitlines()[300:]
+    touched = "\n".join(f"第 {n} 行被整段改写后的文字内容与说明。" for n in range(70))  # ~2,300 together
+    record = the_one(a_change("\n".join(body + tail), "\n".join(body) + "\n" + touched, tmp_path))
+    assert record["track"] == "full" and "占比" in record["reason"]
+
+
+def test_the_structure_checks_refuse_what_a_patch_cannot_speak_for(tmp_path):
+    re_headed = the_one(a_change(BIG, "## 新章节\n" + BIG, tmp_path))
+    assert re_headed["track"] == "full" and "标题" in re_headed["reason"]
+
+    tabled = the_one(a_change(BIG + "\n| a | b |\n| 1 | 2 |\n", BIG + "\n| a | b |\n| 1 | 2 | 3 |\n",
+                              tmp_path))
+    assert tabled["track"] == "full" and "表格" in tabled["reason"]
+
+    coded = the_one(a_change(BIG + "\n```python\nx = 1\n```\n", BIG + "\n```python\n  x = 1\n```\n",
+                             tmp_path))
+    assert coded["track"] == "full" and "缩进" in coded["reason"]
+
+
+def test_the_meanings_are_named_for_verification_never_skipped(tmp_path):
+    record = the_one(a_change(BIG, BIG + "\n超时不得超过 15s，鉴权改为必传。\n", tmp_path))
+    assert record["track"] == "small"  # a small change, whatever it means
+    assert set(record["verify"]) >= {"否定", "权限", "契约"}  # but its meanings are named
+
+
+def test_a_missing_baseline_sends_everything_whole(tmp_path):
+    cfg = Config(workspace=tmp_path / "ws")
+    (tmp_path / "ws" / "data_room" / "docs").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "ws" / "data_room" / "docs" / "doc-a.txt").write_text(BIG, encoding="utf-8")
+    planned = plan_changes(cfg, {"added": [], "deleted": [], "modified": ["doc-a"]}, None)
+    record, = planned["full"]
+    assert record["reason"] == "基线快照缺失"
+
+
+def test_the_outside_report_keeps_its_shape(tmp_path):
+    planned = a_change(BIG, BIG + "\n一处小改。\n", tmp_path)
+    assert planned["added"] == [] and planned["deleted"] == []
+    assert planned["modified"] == ["doc-a"]  # the world still hears `modified`
+    assert [r["slug"] for r in planned["small"]] == ["doc-a"]  # the pipeline takes the split
+
+
+def test_the_expected_paths_name_the_pages_the_change_touches(tmp_path):
+    wiki = tmp_path / "ws" / "wiki" / "entities"
+    wiki.mkdir(parents=True, exist_ok=True)
+    (wiki / "acme.md").write_text("- 事实。[source: doc-a]\n", encoding="utf-8")
+    (wiki / "other.md").write_text("- 无关事实。[source: doc-b]\n", encoding="utf-8")
+    record = the_one(a_change(BIG, BIG + "\n小改。\n", tmp_path))
+    assert record["expected_paths"] == ["entities/acme.md"]  # the entity that cites the document

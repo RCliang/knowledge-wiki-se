@@ -112,6 +112,12 @@ class Config:
     # Protocol. A request brings one of these as a bearer token. Without either the endpoint stays closed.
     mcp_token: str = ""  # asks, reads and looks
     mcp_operate_token: str = ""  # the same, and starts builds and syncs
+    # Diff-only: a small change to a large document may be applied from its difference alone.
+    # Off by default; the standard incremental path reads the whole document, as it always has.
+    incremental_diff_only: bool = False
+    diff_only_min_doc_chars: int = 6000  # the document must be at least this long to qualify
+    diff_only_max_chars: int = 4000  # added and removed content, together, at most this much
+    diff_only_max_ratio: float = 0.15  # and at most this share of the new document
     # corpus-specific wording and custom prompt/entity settings
     prompts_dir: Path | None = None  # optional override dir; missing files fall back to built-in prompts/
     domain_context: str = ""  # e.g. "，面向研发团队的技术文档（PRD/方案设计/接口文档）与会议纪要"

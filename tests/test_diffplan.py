@@ -479,3 +479,91 @@ def test_the_counts_tell_the_four_tallies_apart(tmp_path):
     counts = tracker.counts()
     assert counts["verified"] == 1 and counts["waiting"] == 1 and counts["failed"] == 1
     assert counts["rolled_back"] == 1  # discarded — never counted as a success
+
+
+# --- the plan a run is made from, and the report it leaves ---------------------------------------------
+
+from kwiki.diffreport import carry_over, comparison_report, plan_run, report_of
+from kwiki.diffstate import BatchTracker
+from kwiki.difftx import Outcome
+
+
+def a_last_run(tmp_path, states):
+    """A tracker with the last run's ending states, each walked to its state the machine's way."""
+    tracker = BatchTracker(tmp_path / "last.json")
+    for name, state in states.items():
+        tracker.begin(name, baseline="b", corpus="c", inputs="i", members=[name])
+        if state == "staged":  # the whole happy way
+            tracker.mark(name, "diff_running")
+            tracker.mark(name, "diff_validated")
+            tracker.mark(name, "staged")
+        elif state == "diff_validated":
+            tracker.mark(name, "diff_running")
+            tracker.mark(name, "diff_validated")
+        elif state == "full_validated":
+            tracker.mark(name, "diff_running")
+            tracker.mark(name, "discarded")
+            tracker.mark(name, "full_running")
+            tracker.mark(name, "full_validated")
+        else:  # waiting, rolled back, dead: the machine's own states along the way
+            tracker.batches[name]["state"] = state
+    return tracker
+
+
+def test_carry_over_reads_what_the_last_run_left_unfinished(tmp_path):
+    tracker = a_last_run(tmp_path, {"doc-staged": "staged", "doc-verified": "diff_validated",
+                                    "doc-waiting": "full_running", "doc-rolled": "discarded",
+                                    "doc-dead": "failed"})
+    # staged and validated finished; waiting, rolled back, failed — unfinished, each in its turn
+    assert carry_over(tracker) == ["doc-dead", "doc-rolled", "doc-waiting"]
+
+
+def test_the_plan_reads_the_list_first_and_judges_the_verdict_last(tmp_path):
+    cfg = Config(workspace=tmp_path / "ws")
+    (tmp_path / "ws" / "data_room" / "docs").mkdir(parents=True)
+    (tmp_path / "ws" / "data_room" / "docs" / "doc-a.txt").write_text(BIG, encoding="utf-8")
+    room = tmp_path / "previous"
+    room.mkdir()
+    (room / "doc-a.txt").write_text(BIG, encoding="utf-8")
+
+    last = a_last_run(tmp_path, {"doc-b": "discarded"})  # rolled back last time: unfinished
+    (tmp_path / "ws" / "data_room" / "docs" / "doc-b.txt").write_text(BIG, encoding="utf-8")
+    (room / "doc-b.txt").write_text(BIG + "\n旧值。\n", encoding="utf-8")
+
+    changes = {"added": [], "deleted": [], "modified": ["doc-a"]}
+    planned = plan_run(last, changes, cfg, room)
+    # doc-b carried over from the last run and merged into this one's judgement
+    assert planned["carry_over"] == ["doc-b"]
+    assert {r["slug"] for r in planned["modified"] and ()} or "doc-b" in [r["slug"] for r in planned["small"] + planned["full"]]
+    assert planned["verdict"] == "diff"  # decided only now, after the reading and the merging
+
+    # nothing changed and nothing carried: the skip is said last, as what it is
+    quiet = plan_run(None, {"added": [], "deleted": [], "modified": []}, cfg, room)
+    assert quiet["verdict"] == "skipped" and quiet["small"] == [] and quiet["full"] == []
+
+
+def test_the_report_maps_the_batches_as_they_were_to_as_they_ended(tmp_path):
+    planned = {"verdict": "diff", "carry_over": ["doc-b"],
+               "small": [{"slug": "doc-a", "reason": ""}],
+               "full": [{"slug": "doc-b", "reason": "结构变化：标题层级变化"}]}
+    outcomes = [Outcome("doc-a", committed=["entities/acme.md"]),
+                Outcome("doc-b", full_text=True, reason="结构变化：标题层级变化")]
+    report = report_of(planned, outcomes)
+    assert report["counts"] == {"verified": 1, "waiting": 0, "failed": 0, "rolled_back": 1}
+    (rolled,) = [b for b in report["batches"] if b["batch"] == "doc-b"]
+    assert rolled["original"] == ["doc-b"] and rolled["ended"] == "full_text"
+    assert "标题" in rolled["reason"]  # the refusal travels with its document
+    (refusal,) = report["refusals"]
+    assert refusal == {"slug": "doc-b", "reason": "结构变化：标题层级变化"}
+
+
+def test_the_comparison_mode_reports_without_publishing():
+    planned = {"verdict": "diff", "small": [{"slug": "doc-a"}], "full": [],
+               "carry_over": []}
+    report = {"verdict": "diff", "counts": {"verified": 1, "waiting": 0, "failed": 0,
+                                            "rolled_back": 0}, "batches": [], "refusals": []}
+    said = comparison_report(planned, report)
+    assert said["mode"] == "comparison" and said["published"] is False
+    assert said["adjudication"] == "untouched"  # no online adjudication written
+    assert said["plan"]["small"] == ["doc-a"]
+    assert "doc-a" not in said.get("writes", ())  # the reviewer sees the plan, not the publication

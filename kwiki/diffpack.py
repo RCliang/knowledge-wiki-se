@@ -1,0 +1,118 @@
+"""One document's difference, packaged for a task to work from: the unified diff with its
+context, the facts of where it came from, and a budget that counts the whole task — the
+difference, the context, the instruction, the affected paths, and the room the model's answer
+needs.
+
+A package is never split and never truncated: what a batch cannot hold whole, the batch says so
+and the document stands alone. The counts — blocks, characters, the reason a batch broke — are
+recorded for the report, so a run can say what it did and why, not merely that it did.
+"""
+from __future__ import annotations
+
+import difflib
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DIFF_CONTEXT = 5  # the lines of context around each block
+PART = re.compile(r"\.part\d+$")  # a batch file's slice of a longer document
+HEAD = "---- kwiki diff ----"
+
+
+@dataclass
+class Pack:
+    """One document's difference, as a task takes it."""
+    slug: str
+    text: str            # the packaged difference, header and all
+    chars: int           # the complete-task budget it consumes on its own
+    blocks: int          # difference blocks
+    old_hash: str
+    new_hash: str
+    affected: list       # the pages the change is expected to touch
+
+
+def original_of(name: str) -> str:
+    """The document a batch file's name stands for: a `.partN` slice maps back to its whole."""
+    return PART.sub("", name)
+
+
+def package(record: dict, old_text: str, new_text: str, affected: list) -> Pack:
+    """Writes one document's difference as the plan packages it: a header naming the document,
+    its date, its source, its old and new digests, its blocks' line ranges and the pages the
+    change touches — and below it the unified diff, five lines of context around each block."""
+    diff = list(difflib.unified_diff(old_text.splitlines(), new_text.splitlines(), n=DIFF_CONTEXT,
+                                     fromfile=f"{record['slug']} (old)", tofile=f"{record['slug']} (new)",
+                                     lineterm=""))
+    blocks = [line for line in diff if line.startswith("@@")]
+    header = [
+        HEAD,
+        f"document: {record['slug']}",
+        f"old-hash: {record['old_hash']}",
+        f"new-hash: {record['new_hash']}",
+        f"blocks: {len(blocks)} ({'; '.join(blocks) or 'none'})",
+        f"affected: {', '.join(affected) or '(none named)'}",
+        f"verify: {', '.join(record.get('verify') or []) or '(none marked)'}",
+    ]
+    text = "\n".join(header + diff) + "\n"
+    return Pack(slug=record["slug"], text=text, chars=len(text) + sum(len(p) for p in affected),
+                blocks=len(blocks), old_hash=record["old_hash"], new_hash=record["new_hash"],
+                affected=list(affected))
+
+
+@dataclass
+class Batch:
+    """A task's worth of packages: whole documents, never slices of them."""
+    members: list                 # the slugs, in order
+    packs: list
+    chars: int                    # the complete-task budget it consumes
+    blocks: int
+    reason: str = ""              # why the batch broke where it did
+
+
+def plan_batches(packs: list[Pack], *, batch_chars: int, instruction_chars: int = 2_000,
+                 reserve_chars: int = 4_000) -> list[Batch]:
+    """Batches the packages by the complete task each one is: the package's own text, the
+    instruction that goes with every batch, the affected paths it names, and the room reserved
+    for the model's answer. A package is never split — a batch that cannot hold a document whole
+    says so, and the document stands as a batch of its own. The order is the order given."""
+    room = max(1, batch_chars - instruction_chars - reserve_chars)
+    batches: list[Batch] = []
+    current, held = [], 0
+
+    def close(reason: str):
+        nonlocal current, held
+        if current:
+            batches.append(Batch(members=[p.slug for p in current], packs=list(current),
+                                 chars=held + instruction_chars + reserve_chars,
+                                 blocks=sum(p.blocks for p in current), reason=reason))
+        current, held = [], 0
+
+    for pack in packs:
+        alone = pack.chars > room
+        if alone:
+            close("文档差异超出批次预算，单独成批")  # never truncated, never split
+            batches.append(Batch(members=[pack.slug], packs=[pack], chars=pack.chars + instruction_chars
+                                 + reserve_chars, blocks=pack.blocks,
+                                 reason="超出常规预算，整文档单独成批"))
+            continue
+        if held and held + pack.chars > room:
+            close("预算已满")
+        current.append(pack)
+        held += pack.chars
+    close("尾批")
+    return batches
+
+
+def write_packages(packs: list[Pack], changes_dir: Path) -> dict:
+    """Writes each package as `changes/<slug>.diff`, and returns the slugs by their file — the
+    pipeline's parts map back to these, whatever the batching sliced."""
+    changes_dir.mkdir(parents=True, exist_ok=True)
+    written = {}
+    for pack in packs:
+        path = changes_dir / (pack.slug + ".diff")
+        path.write_text(pack.text, encoding="utf-8", newline="\n")
+        written[pack.slug] = path
+    return written
+
+
+__all__ = ["Batch", "Pack", "original_of", "package", "plan_batches", "write_packages"]

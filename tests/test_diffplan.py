@@ -99,3 +99,61 @@ def test_the_expected_paths_name_the_pages_the_change_touches(tmp_path):
     (wiki / "other.md").write_text("- 无关事实。[source: doc-b]\n", encoding="utf-8")
     record = the_one(a_change(BIG, BIG + "\n小改。\n", tmp_path))
     assert record["expected_paths"] == ["entities/acme.md"]  # the entity that cites the document
+
+
+# --- the package a difference travels in ---------------------------------------------------------------
+
+from kwiki.diffpack import Batch, Pack, original_of, package, plan_batches, write_packages
+
+
+def a_record(slug="doc-a", verify=()):
+    return {"slug": slug, "old_hash": "a" * 24, "new_hash": "b" * 24, "verify": list(verify)}
+
+
+def test_the_package_carries_its_facts_and_its_context(tmp_path):
+    old = "\n".join(f"line {n}" for n in range(1, 60))
+    new = old.replace("line 12", "line 12 changed").replace("line 48", "line 48 changed")
+    record = a_record(verify=["否定", "契约"])
+    pack = package(record, old, new, ["entities/acme.md"])
+    assert pack.slug == "doc-a" and pack.blocks == 2
+    assert "old-hash: " + "a" * 24 in pack.text and "new-hash: " + "b" * 24 in pack.text
+    assert "affected: entities/acme.md" in pack.text
+    assert "verify: 否定, 契约" in pack.text
+    assert "@@" in pack.text and "line 12 changed" in pack.text
+    # five lines of context around each block, the difference's own header included
+    assert sum(1 for line in pack.text.splitlines() if line.startswith("@@")) == 2
+    assert "line 9" in pack.text and "line 15" in pack.text  # the context around the change
+
+    written = write_packages([pack], tmp_path / "changes")
+    assert (tmp_path / "changes" / "doc-a.diff").read_text(encoding="utf-8") == pack.text
+    assert written["doc-a"].name == "doc-a.diff"
+
+
+def test_the_batch_counts_the_whole_task_and_never_splits_a_document():
+    def sized(slug, chars, blocks=1):
+        return Pack(slug=slug, text="x" * chars, chars=chars, blocks=blocks,
+                    old_hash="a", new_hash="b", affected=[])
+
+    smalls = [sized("doc-a", 800), sized("doc-b", 900), sized("doc-c", 700)]
+    batches = plan_batches(smalls, batch_chars=6_000, instruction_chars=1_000, reserve_chars=1_000)
+    # the room is 6,000 - 1,000 - 1,000 = 4,000: a+b fit (1,700), c follows
+    assert [b.members for b in batches] in ([["doc-a", "doc-b", "doc-c"]], [["doc-a", "doc-b"], ["doc-c"]])
+    first = batches[0]
+    assert first.chars == sum(p.chars for p in first.packs) + 1_000 + 1_000  # the whole task
+    assert all(b.reason for b in batches)  # every break says why
+
+    # a document too large for any batch stands alone, whole — never truncated
+    huge = sized("doc-huge", 9_000, blocks=7)
+    batches = plan_batches([sized("doc-a", 800), huge, sized("doc-c", 700)],
+                           batch_chars=6_000, instruction_chars=1_000, reserve_chars=1_000)
+    alone = [b for b in batches if b.members == ["doc-huge"]]
+    (solo,) = alone
+    assert solo.blocks == 7 and "单独成批" in solo.reason
+    assert huge.text in [p.text for b in batches for p in b.packs if b.members == ["doc-huge"]]
+
+
+def test_the_part_slices_map_back_to_their_documents():
+    assert original_of("doc-a.part2") == "doc-a"
+    assert original_of("doc-a.part12") == "doc-a"
+    assert original_of("doc-a") == "doc-a"
+    assert original_of("doc-a.part2.txt") == "doc-a.part2.txt"  # only the tail counts

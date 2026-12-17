@@ -260,6 +260,12 @@ class Builds:
             if previous is None and job["mode"] == "incremental" and changes["added"]:
                 job["mode"] = "full"
             if job["mode"] == "full":
+                # the guide is the maintainers' own: saved before the clearing, for the index to
+                # take back when it is rebuilt over the pages that come
+                from . import index as the_index
+                guide = the_index.guide_of(staged.wiki_dir)
+                if guide:
+                    (staged.workspace / "index_guide.txt").write_text(guide, encoding="utf-8", newline="\n")
                 for path in staged.wiki_dir.rglob("*.md"):
                     path.unlink()
             job["prepared"] = True

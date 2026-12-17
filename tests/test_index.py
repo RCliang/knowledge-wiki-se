@@ -317,3 +317,40 @@ def test_a_gone_issue_that_lived_only_in_the_index_is_a_migration_not_an_elimina
     assert after["delta"]["index_migrated"] == ["the-index-copy"]
     assert not after["delta"]["removed"] and not after["delta"]["missing"]  # not an elimination
     assert "the-index-copy" in after["gone"]  # gone from the record, identity kept
+
+
+# --- too many pages to hold: the review walks them in groups ------------------------------------------
+
+from kwiki.incremental import REVIEW_ROOM, review_plan
+
+
+def pages_for(wiki, count, conflict_from=None):
+    """Synthetic entity pages that link to each other, a few quarrelling or renamed."""
+    for n in range(count):
+        text = (f"---\nname: page-{n}\ndescription: 页面 {n}\n---\n- 事实 {n}。"
+                f"[source: doc-{n % 3}]\n- 详见 [[page-{(n + 1) % count}]]。\n")
+        if conflict_from is not None and n == conflict_from:
+            text += f"- CONFLICT: 两种说法。[source: doc-0] [source: doc-1]\\n"
+        (wiki / "entities" / f"page-{n}.md").write_text(text, encoding="utf-8")
+
+
+def test_the_pages_are_grouped_by_what_they_share_the_urgent_first(wiki):
+    pages_for(wiki, 30, conflict_from=7)
+    (wiki / "entities" / "page-7.md").write_text(
+        "MOVED TO [[order-service]]\n", encoding="utf-8")  # a rename left a stub
+    affected = sorted(p.relative_to(wiki).as_posix() for p in
+                      (wiki / "entities").glob("page-*.md"))
+    plan = review_plan(affected, wiki, frozenset({"doc-0"}), citations={"page-3": ["doc-0"]})
+    flat = [path for group in plan for path in group]
+    assert sorted(flat) == sorted(affected)  # nothing dropped, whatever the room
+    assert all(len(group) <= REVIEW_ROOM for group in plan)
+    # the urgent pages — the conflict, the stub, the pages a deleted document reached — come first
+    heads = flat[:6]
+    assert "entities/page-7.md" in heads and "entities/page-3.md" in heads
+
+
+def test_a_handful_of_pages_needs_no_groups(wiki):
+    pages_for(wiki, 5)
+    affected = [f"entities/page-{n}.md" for n in range(5)]
+    plan = review_plan(affected, wiki)
+    assert [path for group in plan for path in group] == affected  # plain and whole

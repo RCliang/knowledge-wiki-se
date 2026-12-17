@@ -37,8 +37,8 @@ async def test_query_keeps_its_revision_through_sync_and_deletion(tmp_path):
                     _tc("write_file", {"path": "wiki/entities/service.md", "content": body}),
                     _tc("write_file", {"path": "wiki/metrics/fs-doca.md", "content": metric}, "c2")])
             if "全局整理 Agent" in system and not results:
-                return _resp(tool_calls=[_tc("write_file", {"path": "wiki/_index.md",
-                                                  "content": "Empty" if source.deleted else "[[service]]"})])
+                # the index is the generator's now: the organizer has nothing to write for it
+                return _resp("{}")
             return _resp("{}")
 
     from types import SimpleNamespace

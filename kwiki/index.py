@@ -113,22 +113,38 @@ def _zone_and_guide(text: str) -> tuple[str, str, str]:
     return head, middle, tail
 
 
-def rebuild_index(wiki_dir: Path, entity_types: dict[str, str]) -> dict:
+def guide_of(wiki_dir: Path) -> str:
+    """The index's guide — everything the anchors stand above — as it stands now: from a zoned
+    index its guide, from a legacy index its reading guide, from nothing at all, nothing."""
+    path = wiki_dir / INDEX
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8")
+    if START in text or END in text:
+        return _zone_and_guide(text)[0]
+    return _guide_of_legacy(text)
+
+
+def rebuild_index(wiki_dir: Path, entity_types: dict[str, str], guide: str | None = None) -> dict:
     """Rebuilds the generated zone of the index over the pages as they stand. The guide above the
     anchors and anything below them are left exactly as written; the zone itself is the same for
-    the same library, and is not written at all when it already says the same. Returns what the
-    build wants to know: whether it wrote, the entries by path, the guide it kept, and the state
-    of the anchors it found — a first build on an anchorless index takes the guide as it stood
-    and raises nothing."""
+    the same library, and is not written at all when it already says the same. A guide handed in
+    — the one saved before a full build cleared the wiki — stands in when no index does. Returns
+    what the build wants to know: whether it wrote, the entries by path, the guide it kept, the
+    sections of a legacy index that did not carry over, and the state of the anchors it found —
+    a first build on an anchorless index takes the guide as it stood and raises nothing."""
     pages = _pages(wiki_dir)
     path = wiki_dir / INDEX
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    guide = ""
-    if text:
-        if START in text or END in text:
-            guide, _, _ = _zone_and_guide(text)  # broken anchors raise here, file left alone
-        else:
-            guide = _guide_of_legacy(text)
+    leftover = []
+    if guide is None:
+        guide = ""
+        if text:
+            if START in text or END in text:
+                guide, _, _ = _zone_and_guide(text)  # broken anchors raise here, file left alone
+            else:
+                guide = _guide_of_legacy(text)
+                leftover = [h for h in re.findall(r"^## .*", text, re.M) if h != "## 阅读指引"]
     zone = _auto_index(pages, entity_types)
     written = f"{guide}\n\n{START}\n{zone}{END}\n" if guide else f"{START}\n{zone}{END}\n"
     already = text == written
@@ -142,7 +158,8 @@ def rebuild_index(wiki_dir: Path, entity_types: dict[str, str]) -> dict:
         for slug, page in _by_document(pages, folder).items():
             counted[page] = f"{folder}/{slug}"
     return {"written": not already, "entries": counted, "guide": guide,
-            "pages": len(pages), "migrated": bool(text and START not in text and END not in text)}
+            "pages": len(pages), "leftover": leftover,
+            "migrated": bool(text and START not in text and END not in text)}
 
 
 def _guide_of_legacy(text: str) -> str:
@@ -165,4 +182,4 @@ def _guide_of_legacy(text: str) -> str:
     return "\n".join(kept)
 
 
-__all__ = ["END", "INDEX", "START", "rebuild_index"]
+__all__ = ["END", "INDEX", "START", "guide_of", "rebuild_index"]

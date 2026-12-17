@@ -119,6 +119,10 @@ class Pipeline:
     def _allowed_entity_types(self) -> frozenset[str] | None:
         return frozenset(self.cfg.entity_type_names) if self.cfg.strict_entity_types else None
 
+    def _entity_types_as_dict(self) -> dict[str, str]:
+        """The types the index groups by, with their descriptions as the group headings say them."""
+        return dict(self.cfg.entity_types)
+
     def _client_for(self, role: str):
         m = self.cfg.model_for(role)
         key = (m.base_url, m.api_key)

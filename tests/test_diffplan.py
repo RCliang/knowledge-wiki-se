@@ -291,3 +291,109 @@ def test_an_old_value_still_standing_as_current_is_the_refusal_it_deserves(tmp_p
     kept = {"entities/acme.md": "- 超时 15s was 超时 30s until 2026-12-16。[source: doc-a]"}
     report = checked(tmp_path, a_good_answer(), pages=kept)
     assert report["ok"]  # kept as history, as the plan asks: not a current fact
+
+
+# --- the batches as transactions: either order, the same current facts ---------------------------------
+
+from kwiki.diffpack import Pack
+from kwiki.difftx import commit_overlay, discard, run_serial
+
+
+def ab_batches():
+    def one(slug):
+        pack = Pack(slug=slug, text="x", chars=1, blocks=1, old_hash="a", new_hash="b",
+                    affected=["entities/acme.md"])
+        return Batch(members=[slug], packs=[pack], chars=1, blocks=1)
+    return one("doc-a"), one("doc-b")
+
+
+def a_scripted_patch(changes, wiki):
+    """The task as a scripted model runs it: reads the page as it stands (the prior batch's
+    verified result included — that is the transaction's own guarantee), rewrites its own value,
+    keeps everyone else's, the old value kept as history in the was-until form."""
+
+    def execute(batch, overlay):
+        page = (wiki / "entities" / "acme.md").read_text(encoding="utf-8")
+        for slug in batch.members:
+            old, new = changes[slug]
+            page = page.replace(f"{old} [source: {slug}]",
+                                f"{new} was {old} until 2026-12-16 [source: {slug}]")
+        (overlay / "entities").mkdir(parents=True, exist_ok=True)
+        (overlay / "entities" / "acme.md").write_text(page, encoding="utf-8")
+        return {"documents": [{"slug": slug, "status": "patched", "changes": [], "writes": [],
+                               "needs_full_extract": False} for slug in batch.members]}
+
+    return execute
+
+
+def always_valid(answer, batch):
+    return {"ok": True, "problems": []}
+
+
+def refusing(answer, batch):
+    return {"ok": False, "problems": ["旧值仍列为现行事实"]}
+
+
+THE_WIKI = {}
+
+
+def build_ab(tmp_path):
+    wiki = tmp_path / "wiki"
+    (wiki / "entities").mkdir(parents=True)
+    (wiki / "entities" / "acme.md").write_text(
+        "- A 为 30s [source: doc-a]\n- B 为 50s [source: doc-b]\n", encoding="utf-8")
+    THE_WIKI.clear()
+    THE_WIKI["entities/acme.md"] = (wiki / "entities" / "acme.md").read_text(encoding="utf-8")
+    return wiki
+
+
+def run_ab(wiki, order, changes, validate=always_valid, work=None):
+    first, second = ab_batches()
+    batches = {"doc-a": first, "doc-b": second}
+    picked = [batches[slug] for slug in order]
+    return run_serial(picked, wiki=wiki, work=work or (wiki.parent / "tx"),
+                      execute=a_scripted_patch(changes, wiki), validate=validate)
+
+
+AB = {"doc-a": ("A 为 30s", "A 为 15s"), "doc-b": ("B 为 50s", "B 为 10s")}
+
+
+def test_two_batches_in_either_order_leave_the_same_current_facts(tmp_path):
+    for order in (("doc-a", "doc-b"), ("doc-b", "doc-a")):
+        wiki = build_ab(tmp_path / ("-".join(order)))
+        outcomes = run_ab(wiki, order, AB, work=tmp_path / f"tx-{'-'.join(order)}")
+        page = (wiki / "entities" / "acme.md").read_text(encoding="utf-8")
+        # the current facts, either way: A 15s and B 10s — and nothing of the old bare values
+        assert "A 为 15s" in page and "B 为 10s" in page
+        assert "A 为 30s [source: doc-a]" not in page and "B 为 50s [source: doc-b]" not in page
+        # the old values appear only as history, in the was-until form, with their sources
+        assert "A 为 15s was A 为 30s until 2026-12-16 [source: doc-a]" in page
+        assert "B 为 10s was B 为 50s until 2026-12-16 [source: doc-b]" in page
+        assert all(not o.full_text for o in outcomes)
+        assert all(o.committed == ["entities/acme.md"] for o in outcomes)
+
+
+def test_a_failed_batch_rolls_back_whole_and_goes_to_the_full_text(tmp_path):
+    wiki = build_ab(tmp_path)
+    outcomes = run_ab(wiki, ("doc-a", "doc-b"), AB, validate=refusing,
+                      work=tmp_path / "tx")
+    assert all(o.full_text for o in outcomes)
+    assert (wiki / "entities" / "acme.md").read_text(encoding="utf-8") == THE_WIKI["entities/acme.md"]
+    # the wiki stands exactly as it did: the overlays were discarded whole
+    assert not any((tmp_path / "tx").glob("overlay-*"))
+
+
+def test_an_overlay_commits_whole_and_deletes_only_what_is_named(tmp_path):
+    wiki = tmp_path / "wiki"
+    (wiki / "entities").mkdir(parents=True)
+    (wiki / "entities" / "kept.md").write_text("kept\n", encoding="utf-8")
+    (wiki / "metrics" / "gone.md").write_text("gone\n") if (wiki / "metrics").mkdir() is None else None
+    overlay = tmp_path / "overlay"
+    (overlay / "entities").mkdir(parents=True)
+    (overlay / "entities" / "kept.md").write_text("kept anew\n", encoding="utf-8")
+    written, deleted = commit_overlay(wiki, overlay, deletions=["metrics/gone.md"])
+    assert written == ["entities/kept.md"] and deleted == ["metrics/gone.md"]
+    assert (wiki / "entities" / "kept.md").read_text(encoding="utf-8") == "kept anew\n"
+    assert not (wiki / "metrics" / "gone.md").exists()  # deleted by name, whole
+    # a file absent from the overlay is untouched: absence is not deletion
+    discard(overlay)

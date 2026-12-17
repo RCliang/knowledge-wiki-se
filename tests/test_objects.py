@@ -188,3 +188,89 @@ def test_the_sweep_takes_only_what_no_reference_names(tmp_path):
     assert (objects / (digest_of("内容甲") + ".txt")).exists()  # named by a reference: untouched
     # nothing to take, or nowhere to take it from: the sweep says so and does nothing
     assert sweep(tmp_path / "empty-objects", keep) == {"removed": [], "kept": 0}
+
+
+# --- the acceptance of the store: what it saves, what survives the sweep --------------------------------
+
+import os
+from pathlib import Path
+
+
+def place_runs(tmp_path, count, shared, changing):
+    """`count` runs whose corpora share most of their content, each with one document of its own:
+    the shape of a daily-modified library. Each run's corpus placed through the store."""
+    objects = tmp_path / "objects"
+    runs = []
+    for n in range(count):
+        room = docs(tmp_path / f"room-{n}", **{"shared": shared, "own": f"{changing} {n}"})
+        entries = manifest(room, objects)
+        run = tmp_path / "runs" / f"run-{n:02d}"
+        write_manifest(run, entries)
+        materialize(entries, objects, run / "stage" / "data_room" / "docs")
+        runs.append(run)
+    return objects, runs
+
+
+def total_size(folder):
+    return sum(p.stat().st_size for p in Path(folder).rglob("*") if p.is_file())
+
+
+def test_many_runs_of_mostly_the_same_words_store_them_once(tmp_path):
+    shared, changing = "同一段被许多运行共享的内容。" * 200, "每次改一点的部分"
+    objects, runs = place_runs(tmp_path, 5, shared, changing)
+    corpus = len(shared.encode()) + len(changing.encode())
+    legacy = 5 * corpus  # five full snapshots, as the runs were kept before the store
+    stored = total_size(objects) + 5 * len("每次改一点的部分 0".encode())  # the store + each run's own
+    assert stored < legacy / 2  # less than half the space, measured on the same words
+    # and every run's corpus reads whole, at the path it always had
+    for run in runs:
+        assert "同一段被许多运行共享的内容。" in (run / "stage" / "data_room" / "docs" / "shared.txt").read_text(encoding="utf-8")
+
+
+def test_a_rollback_survives_the_sweep_of_old_runs(tmp_path):
+    shared = "回滚版本引用的内容。"
+    objects, runs = place_runs(tmp_path, 4, shared, "各自的改动")
+    (rollback, (recent, *_)) = runs[0], runs[1:]
+
+    # the old run is the rollback target: its references are named before anything is taken
+    keep = referenced(recent, tmp_path / "runs", retention=1, extra=hashes_of_run(rollback))
+    sweep(objects, keep)
+    # its corpus reads whole after the sweep, through its manifest and the surviving objects
+    check_placed(rollback / "stage" / "data_room" / "docs", read_manifest(rollback)) == []
+    assert "回滚版本引用的内容。" in (rollback / "stage" / "data_room" / "docs" / "shared.txt").read_text(encoding="utf-8")
+
+
+def test_a_link_that_falls_back_to_a_copy_is_recoverable_whole(tmp_path, monkeypatch):
+    import kwiki.objects as the_objects
+
+    room = docs(tmp_path, **{"doc-a": "内容甲", "doc-b": "内容乙"})
+    objects = tmp_path / "objects"
+    entries = manifest(room, objects)
+
+    def refused(source, placed):
+        raise OSError("hard links not supported here")
+    monkeypatch.setattr(the_objects.os, "link", refused)
+    target = tmp_path / "docs"
+    report = materialize(entries, objects, target)
+    assert report["copied"] == ["doc-a", "doc-b"]  # the fallback, whole and readable
+    assert check_placed(target, entries) == []
+
+    # a materialization interrupted halfway: what landed is whole, what didn't is named
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "doc-a.txt").write_text("内容甲", encoding="utf-8")
+    problems = check_placed(partial, entries)
+    assert any("doc-b" in p and "缺失" in p for p in problems)
+    materialize(entries, objects, partial)  # re-run: the recovery is the same operation
+    assert check_placed(partial, entries) == []
+
+
+def test_a_legacy_snapshot_is_untouched_by_the_store_and_its_sweeps(tmp_path):
+    legacy, _ = a_legacy_run(tmp_path, "run-old", **{"doc-b": "旧快照的内容"})
+    stood = {p: p.read_bytes() for p in (legacy / "stage" / "data_room" / "docs").glob("*.txt")}
+
+    objects, runs = place_runs(tmp_path, 3, "新内容", "新改动")
+    keep = referenced(runs[0], tmp_path / "runs", retention=1, resumable=[legacy])
+    sweep(objects, keep)
+    # the old run's snapshot: byte for byte as it stood, whatever the store did around it
+    assert {p: p.read_bytes() for p in (legacy / "stage" / "data_room" / "docs").glob("*.txt")} == stood

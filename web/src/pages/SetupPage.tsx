@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from '@astryxdesign/core/Layout';
+import { Layout, LayoutContent, LayoutHeader } from '@astryxdesign/core/Layout';
 import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
@@ -157,9 +157,23 @@ export function SetupPage({ onOpenSettings, onOpenRun, onBrowse }: {
     <Layout height="fill" contentWidth={720} defaultHasDividers
       header={<LayoutHeader padding={4}>
         <VStack gap={3}>
-          <HStack hAlign="between" vAlign="center">
+          <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
             <Heading level={2}>{status?.built ? '调整知识结构' : '创建知识库'}</Heading>
-            <Button label={status?.built ? "浏览已有知识" : "浏览示例知识库"} variant="ghost" onClick={onBrowse} />
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Button label={status?.built ? "浏览已有知识" : "浏览示例知识库"} variant="ghost" onClick={onBrowse} />
+              <Button label="上一步" variant="secondary" isDisabled={busy || discovering || step === 0} onClick={() => setStep(step - 1)} />
+              <Button label={step === 3 ? '确认并构建' : '继续'} variant="primary" isLoading={busy}
+                isDisabled={discovering || (step === 2 && docs.length === 0) || (step === 3 && (!preview || !estimateConfirmed || !!preview.blockers.length))}
+                onClick={() => action(async () => {
+                  if (step === 0) setStep(1);
+                  if (step === 1) await choose();
+                  if (step === 2) setStep(3);
+                  if (step === 3 && draft && preview) {
+                    const result = await api.applyProfile(draft, preview);
+                    onOpenRun(result.run_id);
+                  }
+                })} />
+            </HStack>
           </HStack>
           <Stepper activeStep={step} onStepClick={(index) => { if (index < step && !busy && !discovering) setStep(index); }}>
             {STEPS.map((label, index) => <Step key={label} step={index} label={label} isDisabled={index > step} />)}
@@ -266,22 +280,6 @@ export function SetupPage({ onOpenSettings, onOpenRun, onBrowse }: {
           </>}
         </VStack>
       </LayoutContent>}
-      footer={<LayoutFooter padding={3}>
-        <HStack hAlign="between" vAlign="center">
-          <Button label="上一步" variant="secondary" isDisabled={busy || discovering || step === 0} onClick={() => setStep(step - 1)} />
-          <Button label={step === 3 ? '确认并构建' : '继续'} isLoading={busy}
-            isDisabled={discovering || (step === 2 && docs.length === 0) || (step === 3 && (!preview || !estimateConfirmed || !!preview.blockers.length))}
-            onClick={() => action(async () => {
-              if (step === 0) setStep(1);
-              if (step === 1) await choose();
-              if (step === 2) setStep(3);
-              if (step === 3 && draft && preview) {
-                const result = await api.applyProfile(draft, preview);
-                onOpenRun(result.run_id);
-              }
-            })} />
-        </HStack>
-      </LayoutFooter>}
     />
   );
 }

@@ -418,7 +418,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             return {"text": "failed", "tools": "unknown", "error": "模型检测超时"}
 
     @api.post("/api/profile/drafts")
-    async def create_profile_draft(body: DraftCreate, actor=Depends(maintainer)):
+    async def create_profile_draft(body: DraftCreate):
         cfg = config()
         if body.base_commit and body.base_commit != browse.revision(cfg.wiki_dir):
             raise HTTPException(409, "knowledge base changed; reload")
@@ -429,7 +429,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return get_draft(config(), draft_id)
 
     @api.put("/api/profile/drafts/{draft_id}")
-    async def edit_profile_draft(draft_id: str, body: DraftEdit, actor=Depends(maintainer)):
+    async def edit_profile_draft(draft_id: str, body: DraftEdit):
         cfg = config()
         draft = get_draft(cfg, draft_id, body.revision)
         if setup.draft_in_use(cfg, draft, active_run()):
@@ -437,7 +437,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return setup.update_draft(cfg, draft, body.profile.payload())
 
     @api.post("/api/profile/drafts/{draft_id}/discover", status_code=202)
-    async def discover_profile(draft_id: str, body: DiscoveryRequest, actor=Depends(maintainer)):
+    async def discover_profile(draft_id: str, body: DiscoveryRequest):
         import uuid
 
         cfg = config()
@@ -504,7 +504,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return {"job_id": job_id, "draft_id": draft_id, "status": "running"}
 
     @api.post("/api/profile/drafts/{draft_id}/discover/cancel")
-    async def cancel_discovery(draft_id: str, body: DraftRevision, actor=Depends(maintainer)):
+    async def cancel_discovery(draft_id: str, body: DraftRevision):
         cfg = config()
         draft = get_draft(cfg, draft_id, body.revision)
         pending = discovery_tasks.get(draft_id)
@@ -519,7 +519,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return draft
 
     @api.post("/api/profile/drafts/{draft_id}/discover/reset")
-    async def reset_discovery(draft_id: str, body: DraftRevision, actor=Depends(maintainer)):
+    async def reset_discovery(draft_id: str, body: DraftRevision):
         cfg = config()
         draft = get_draft(cfg, draft_id, body.revision)
         if setup.draft_in_use(cfg, draft, active_run()) or draft_id in discovery_tasks:
@@ -533,7 +533,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return setup.preview_draft(cfg, draft)
 
     @api.post("/api/profile/drafts/{draft_id}/apply", status_code=202)
-    async def apply_profile(draft_id: str, body: DraftApply, actor=Depends(maintainer)):
+    async def apply_profile(draft_id: str, body: DraftApply):
         cfg = config()
         draft = get_draft(cfg, draft_id, body.revision)
         applied = draft.get("applied")

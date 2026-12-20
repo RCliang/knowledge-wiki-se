@@ -59,11 +59,10 @@ export function SetupPage({ onOpenSettings, onOpenRun, onBrowse }: {
     setEstimateConfirmed(false);
   };
   useEffect(() => {
-    Promise.all([api.profiles(), api.profileStatus(), api.getSetupModel(), refreshDocs()])
-      .then(([list, current, model]) => {
+    Promise.all([api.profiles(), api.profileStatus(), refreshDocs()])
+      .then(([list, current]) => {
         setCatalog(list);
         setStatus(current);
-        setEndpoint(model.base_url); setModelName(model.model);
         if (current.draft) {
           useDraft(current.draft);
           setStep(current.draft.discovery?.status === 'running' ? 3 : 2);
@@ -71,6 +70,9 @@ export function SetupPage({ onOpenSettings, onOpenRun, onBrowse }: {
           setSelected((current.active ?? current.configured)!.id);
         }
       })
+      .catch((reason: unknown) => setError(String(reason)));
+    api.getSetupModel()
+      .then((model) => { setEndpoint(model.base_url); setModelName(model.model); })
       .catch((reason: unknown) => setError(String(reason)));
   }, []);
 

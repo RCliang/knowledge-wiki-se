@@ -116,6 +116,12 @@ class Config:
     # Protocol. A request brings one of these as a bearer token. Without either the endpoint stays closed.
     mcp_token: str = ""  # asks, reads and looks
     mcp_operate_token: str = ""  # the same, and starts builds and syncs
+    # Diff-only: a small change to a large document may be applied from its difference alone.
+    # Off by default; the standard incremental path reads the whole document, as it always has.
+    incremental_diff_only: bool = False
+    diff_only_min_doc_chars: int = 6000  # the document must be at least this long to qualify
+    diff_only_max_chars: int = 4000  # added and removed content, together, at most this much
+    diff_only_max_ratio: float = 0.15  # and at most this share of the new document
     # corpus-specific wording and custom prompt/entity settings
     profile: str = ""  # absent means legacy engineering behavior
     profile_version: int = 1
@@ -131,6 +137,8 @@ class Config:
     limits: RunnerLimits = field(default_factory=RunnerLimits)
     models: dict[str, ModelConfig] = field(default_factory=lambda: {r: ModelConfig() for r in ROLES})
     sync: dict = field(default_factory=dict)
+    channels: dict = field(default_factory=dict)  # channel settings, as channels.settings reads them
+    notifications: dict = field(default_factory=dict)  # notification targets, as notify.settings reads them
 
     @property
     def entity_type_names(self) -> tuple[str, ...]:
@@ -180,7 +188,7 @@ class Config:
 
 # --- loading ---------------------------------------------------------------------------------------
 
-_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync", "profile_spec", "profile_overrides", "profile_error", "prompt_snapshot"}
+_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync", "channels", "notifications", "profile_spec", "profile_overrides", "profile_error", "prompt_snapshot"}
 
 
 def _coerce(value: str, like):
@@ -284,4 +292,5 @@ def load_config(path: str | Path | None = None, env: dict | None = None, *, allo
             m = replace(m, base_url=env[f"KW_BASE_URL_{role.upper()}"])
         models[role] = m
 
-    return replace(cfg, limits=limits, models=models, sync=data.get("sync", {}))
+    return replace(cfg, limits=limits, models=models, sync=data.get("sync", {}),
+                   channels=data.get("channels") or {}, notifications=data.get("notifications") or {})

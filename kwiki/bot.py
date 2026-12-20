@@ -151,9 +151,12 @@ def _took(seconds) -> str:
 
 
 def answered(question: str, answer: str, sources: list, pages: list, public_url: str = "",
-             seconds=None, steps: int = 0) -> dict:
+             seconds=None, steps: int = 0, conflicts: tuple = (), decisions: tuple = (),
+             pages_note: str = "") -> dict:
     """The card an answer leaves: the answer with its citations numbered, the documents cited, and the
-    pages it names that the web pages can open."""
+    pages it names that the web pages can open. `conflicts` and `decisions` are lines, already said
+    as a reader may take them, of what the answer stands among; `pages_note` names what the page
+    links open, when they open the wiki as it now stands rather than the version answered from."""
     public_url = public_url.rstrip("/")
     if len(answer) > ANSWER_ROOM:
         answer = answer[:ANSWER_ROOM] + "\n\n（回答太长，卡片里只放得下前面这一部分。）"
@@ -174,7 +177,12 @@ def answered(question: str, answer: str, sources: list, pages: list, public_url:
     if pages:
         named = [f"[{Path(path).stem}]({public_url}/#/wiki/{quote(path)})" if public_url else Path(path).stem
                  for path in pages]
-        elements += [DIVIDER, _line("**提到的页面**\n" + " · ".join(named))]
+        heading = "**提到的页面**" + (f"（{pages_note}）" if pages_note else "")
+        elements += [DIVIDER, _line(heading + "\n" + " · ".join(named))]
+    if conflicts:
+        elements += [DIVIDER, _line("**未决冲突**\n" + "\n".join(conflicts))]
+    if decisions:
+        elements += [DIVIDER, _line("**已裁决**\n" + "\n".join(decisions))]
     footer = " · ".join(part for part in (_took(seconds), f"{steps} 步" if steps else "",
                                          f"[在网页里提问]({public_url}/#/query)" if public_url else "") if part)
     if footer:

@@ -10,7 +10,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import browse, publication, worktree
+from . import audit, browse, publication, worktree
 from .profiles import ProfileSpec
 from .config import Config
 from .incremental import IncrementalPipeline, doc_changes
@@ -62,8 +62,10 @@ def recency(folder: Path, job: dict) -> float:
 
 
 class Builds:
-    def __init__(self, client_factory=default_client_factory):
+    def __init__(self, client_factory=default_client_factory, *, on_published=None, on_failed=None):
         self.client_factory = client_factory
+        self._on_published = on_published  # (cfg, job, before, snap, history, commit) after the switch
+        self._on_failed = on_failed        # (cfg, job) when a run ends failed and unpublished
         self.view_lock = threading.RLock()
         self.writer = asyncio.Lock()
         self.active = None
@@ -98,7 +100,10 @@ class Builds:
                 job["profile_choice"] = profile.payload()
             if approval is not None:
                 job["approval"] = approval
-            job.update(status="running", error=None, started_at=_now())
+            # a resumed run keeps its run id; each attempt of it takes the next number, kept
+            # with the run — a failure is told per attempt, and never twice for one
+            job.update(status="running", error=None, started_at=_now(),
+                       attempt=(job.get("attempt") or 0) + 1)
             write_json(folder / "job.json", job)
         except BaseException:
             self.writer.release()
@@ -112,6 +117,13 @@ class Builds:
                 job.update(status="cancelled" if self._cancel_requested else "interrupted")
             except Exception as exc:
                 job.update(status="failed", error=str(exc))
+                if self._on_failed is not None:
+                    try:  # a telling that would not be made never changes what the build was
+                        self._on_failed(cfg, job)
+                    except Exception as telling:
+                        with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
+                            stream.write(json.dumps({"t": time.time(), "type": "notify_failed",
+                                                     "error": str(telling)}) + "\n")
             else:
                 job.update(status="completed")
                 await asyncio.to_thread(self._tidy, cfg, folder)
@@ -213,11 +225,13 @@ class Builds:
         if approval and not job.get("base") and browse.revision(wiki) != approval["base"]:
             raise ValueError("approved wiki revision changed; preview again")
         with self.view_lock:
-            head = worktree.initialize(wiki)
+            head = audit.initialize(cfg)
         # The run may have published before its terminal status was recorded.
         committed_change = worktree.git(wiki, "show", "-s", "--format=%(trailers:key=Kwiki-Change,valueonly)", head)
         if worktree.corpus_id(wiki) == run_id or committed_change == run_id:
             job["commit"] = head
+            report = read_json(folder / "report.json", {})
+            write_json(folder / "report.json", {**report, **audit.report_for(audit.current(cfg))})
             checkout = folder / "stage/wiki"
             if (checkout / ".git").exists():
                 worktree.git(wiki, "worktree", "remove", str(checkout.resolve()))
@@ -290,6 +304,12 @@ class Builds:
             if previous is None and job["mode"] == "incremental" and changes["added"]:
                 job["mode"] = "full"
             if job["mode"] == "full":
+                # the guide is the maintainers' own: saved before the clearing, for the index to
+                # take back when it is rebuilt over the pages that come
+                from . import index as the_index
+                guide = the_index.guide_of(staged.wiki_dir)
+                if guide:
+                    (staged.workspace / "index_guide.txt").write_text(guide, encoding="utf-8", newline="\n")
                 for path in staged.wiki_dir.rglob("*.md"):
                     path.unlink()
             job["prepared"] = True
@@ -333,10 +353,24 @@ class Builds:
         worktree.git(staged.wiki_dir, "commit", "--allow-empty", "-m", f"{job['label']}: {job['mode']} ({counts})",
                      "-m", f"Kwiki-Run: {corpus_run}\nKwiki-Change: {run_id}")
         commit = worktree.git(staged.wiki_dir, "rev-parse", "HEAD")
+        # Index the candidate by immutable commit before publishing. Readers follow HEAD only.
+        before = audit.current(cfg) if previous_id or any(wiki.rglob("*.md")) else None
+        snap = audit.prepare(cfg, before, "git:" + commit, staged.wiki_dir, staged.docs_dir.parent, corpus_run)
         with self.view_lock:
             worktree.publish(wiki, head, commit)
+            # the decision history as it stands at the switch: fixed here, read after, so the
+            # telling of what changed is made against what the switch itself saw
+            history = audit.events(cfg) if self._on_published is not None else None
         job["commit"] = commit
+        write_json(folder / "report.json", {**report, **audit.report_for(snap)})
         event({"type": "published", "commit": commit})
+        if self._on_published is not None:
+            try:  # a telling that would not be made never breaks a publication
+                self._on_published(cfg, job, before, snap, history, commit)
+            except Exception as telling:
+                with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"t": time.time(), "type": "notify_failed",
+                                             "error": str(telling)}) + "\n")
         worktree.git(wiki, "worktree", "remove", str(staged.wiki_dir.resolve()))
 
 

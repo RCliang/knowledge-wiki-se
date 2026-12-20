@@ -282,6 +282,8 @@ export default function App() {
         )}
         {opened.has('conflicts') && (
           <ConflictsPage
+            selection={tab === 'conflicts' ? route.param : undefined}
+            select={(param) => go({tab: 'conflicts', param})}
             isHidden={tab !== 'conflicts'}
             onJumpToPath={selectWikiPath}
             onJumpToSlug={jumpToSlug}

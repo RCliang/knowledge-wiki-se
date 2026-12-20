@@ -3,7 +3,7 @@ name: _schema
 description: 知识库结构与写作规范，写入前完整阅读，禁止修改
 ---
 每个实体节点采用 Markdown + YAML frontmatter，使用 [[slug]] 关联。
-_index.md 是总目录，顶部为 ## 阅读指引；escalations.md 记录需关注事项；
+_index.md 是总目录，顶部 ## 阅读指引由维护者维护，其余索引由程序生成。Agent 不写入该文件。escalations.md 记录需关注事项；
 SKILL.md 是问答使用说明；_schema.md 是本规范。
 所有 slug 由小写 ASCII 字母、数字、单连字符组成。先搜索 slug、别名、身份再新建。同名对象若缺少同一身份的依据则分别记录。
 entities/<slug>.md:

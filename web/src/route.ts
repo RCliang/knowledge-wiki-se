@@ -12,7 +12,7 @@ export interface Route {
 export const TABS: TabKey[] = ['wiki', 'query', 'conflicts', 'runs', 'history', 'settings', 'setup', 'overview', 'demo'];
 
 /** The pages that have something to select. The others show all they have. */
-const SELECTABLE: Partial<Record<TabKey, true>> = { wiki: true, runs: true, history: true, demo: true };
+const SELECTABLE: Partial<Record<TabKey, true>> = { wiki: true, runs: true, history: true, demo: true, conflicts: true };
 
 export const DEFAULT_WIKI_PATH = '_index.md';
 export const DEFAULT_ROUTE: Route = { tab: 'wiki', param: DEFAULT_WIKI_PATH };

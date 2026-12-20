@@ -6,11 +6,14 @@ import argparse
 import asyncio
 import json
 import logging
+import tempfile
 from dataclasses import replace
+from uuid import uuid4
 import sys
 from pathlib import Path
 
-from . import lint, preprocess, prompts, publication, query, search
+from . import audit, browse, lint, preprocess, prompts, publication, query, search
+from .storage import read_json, write_json
 from .config import load_config
 from .pipeline import Pipeline, PipelineAborted, default_client_factory
 from .vision import Vision
@@ -70,7 +73,6 @@ def main(argv: list[str] | None = None) -> int:
         from . import setup
         from .profiles import ProfileSpec, load_profile
         from .builds import Builds
-        from .storage import read_json
 
         cfg.workspace.mkdir(parents=True, exist_ok=True)
         try:
@@ -142,7 +144,6 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             from filelock import FileLock, Timeout
             from .builds import Builds
-            from .storage import read_json
             cfg.workspace.mkdir(parents=True, exist_ok=True)
             async def run_published():
                 builds = Builds()
@@ -158,28 +159,39 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             print(json.dumps(report if job["status"] == "completed" else job, ensure_ascii=False, indent=2))
             return 0 if job["status"] == "completed" else 2
+        before = (read_json(cfg.runs_dir / args.resume / "audit-base.json") if args.resume
+                  else audit.current(cfg) if any(cfg.wiki_dir.rglob("*.md")) else None)
+        engine = Pipeline(cfg)
+        run_id = args.resume
+        if not run_id:
+            run_id = uuid4().hex
+            write_json(cfg.runs_dir / run_id / "audit-base.json", before)
         try:
             report = asyncio.run(
-                Pipeline(cfg).run(resume_run_id=args.resume, prepare_batches=not args.skip_batching)
+                engine.run(resume_run_id=args.resume, prepare_batches=not args.skip_batching, run_id=run_id)
             )
         except PipelineAborted as exc:
             print(f"ABORTED: {exc}", file=sys.stderr)
             return 2
+        if report.get("organized") and not report.get("lint_blocking"):
+            snap = audit.prepare(cfg, before, browse.revision(cfg.wiki_dir), cfg.wiki_dir, cfg.docs_dir.parent)
+            report.update(audit.report_for(snap))
+            write_json(cfg.runs_dir / run_id / "report.json", report)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 1 if report.get("lint_blocking") else 0
 
     if args.cmd == "query":
-        def ask(snapshot):
-            leads = search.Retrieval().for_dir(snapshot.wiki_dir, args.question) if snapshot.qa_retrieve and snapshot.wiki_dir.is_dir() else None
-            return asyncio.run(query.ask(args.question, snapshot, leads=leads)), leads
-
-        if cfg.profile or publication.active_state(cfg.wiki_dir):
-            import tempfile
-            with tempfile.TemporaryDirectory() as temporary:
-                snapshot, _ = publication.pin_wiki(cfg, Path(temporary))
-                res, leads = ask(snapshot)
-        else:
-            res, leads = ask(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            if cfg.profile or publication.active_state(cfg.wiki_dir):
+                pinned, revision = publication.pin_wiki(cfg, Path(tmp))
+                view = audit.pin_view(cfg, pinned.wiki_dir, pages=lint.load_wiki(pinned.wiki_dir),
+                                      revision="git:" + revision if revision else None)
+                pages, version = view.pages, view.version
+            else:
+                pinned = replace(cfg, workspace=Path(tmp))
+                pages, version = audit.pin(cfg, pinned.wiki_dir)
+            leads = search.Retrieval().hits(version, pages, args.question) if cfg.qa_retrieve else None
+            res = asyncio.run(query.ask(args.question, pinned, leads=leads))
         if args.json:
             print(json.dumps({
                 "status": res.status,

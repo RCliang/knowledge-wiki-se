@@ -2,14 +2,17 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
-[![OpenAI Compatible](https://img.shields.io/badge/LLM-vLLM%20%7C%20SGLang%20%7C%20Ollama-purple.svg)](#快速开始)
-[![UI: Astryx Butter](https://img.shields.io/badge/Web%20UI-Astryx%20Butter-f5c542.svg)](#web-工作台预览)
+[![OpenAI Compatible](https://img.shields.io/badge/LLM-vLLM%20%7C%20SGLang%20%7C%20Ollama-purple.svg)](#接入自己的语料与自部署模型)
 
 > **把散落的文档、笔记、论文与会议记录整理成有出处、有联系、可持续更新的本地知识库。**
 
-本项目是 Anthropic 官方开源 [`claude-quickstarts/managed-agents/knowledge-wiki`](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki) 的**自部署全栈改造版（Self-hosted Edition）**：彻底剥离对 Anthropic Managed Agents（Beta）、云端 Memory Store 与 Dynamic Workflow 的绑定，采用 **本地目录 + Git 快照 + 确定性 `asyncio` 5 阶段流水线 + 任意 OpenAI 兼容自部署模型 + 飞书在线文档增量同步 + Astryx Butter 主题 Web 工作台**，让研发团队在内网也能开箱即用。
+[快速开始](#快速开始) · [冲突审计与决策演进](#跨文档冲突审计与决策演进) · [接入自己的知识库](#接入自己的语料与自部署模型) · [团队部署](#裁决权限与备份) · [MCP](#7-用-mcp-接入)
 
----
+新 PRD 把下单接口的 `idempotency_key` 写成了选填。技术方案第 9 行却要求必传。把草稿放进 **文档冲突体检（Diff Audit）**，就能在评审前把这两句话摆到一起，带着出处讨论是否要改接口。
+
+![示例体检报告。左侧草稿写选填，右侧技术方案要求必传。下方另列关单时间争议和符合评审决议的缓存方案。](assets/screenshot-diff-audit.png)
+
+同一份草稿里还有两句话。把关单时间定为 **20 分钟**，会给已有的 30 分钟与 15 分钟之争引入第三种取值。采用 **Redis Cluster（16 分片）** 则符合架构评审决议。点选任一行，就能查看对应的原文依据。
 
 ## 创建适合自己资料的知识库
 
@@ -37,71 +40,148 @@ python -m kwiki -c config.yaml profile apply --preview-id <预览ID>
 
 领域选择和生效 Prompt 摘要随 Wiki Git 版本保存。详见[通用化方案](docs/通用化改造方案.md)和[实施进度](docs/通用化/实施进度.md)。实体首页编辑、人工保护及多空间仍属于后续阶段。
 
----
+## 快速开始
 
-## 为什么不用普通向量 RAG？
+内置电商示例包含 PRD、技术方案、评审纪要和预构建 Wiki。**查看示例报告、对照原文和试用裁决无需 GPU 或模型密钥。** 实时判断自己的草稿、问答和构建需要配置模型。
 
-| 对比维度 | 传统向量分块 RAG | `knowledge-wiki-se` |
-| :--- | :--- | :--- |
-| **跨文档口径冲突** | 检索回两段矛盾切块，模型常随机“和稀泥”或盲选其一 | 显式标注 `CONFLICT:` 并进入**冲突与风险中心**，问答强制同时呈现双方口径与出处 |
-| **方案演进与历史** | 新旧版本混杂，容易把已废弃初版当现行方案 | 自动记录 `was X until <date>, per <source>`，保留决策上下文与被否决方案 |
-| **溯源与可审查性** | 切片来源碎片化，难以整体审查知识质量 | 纯 Markdown + YAML + `[[wikilink]]` + **Git 阶段快照**，支持逐行 Diff 与一键回滚 |
-| **在线文档增量更新** | 全量重建索引或残留已删文档脏数据 | 支持**飞书文档/知识库增量同步** + `git worktree` 读写隔离，后台更新零中断线上问答 |
-| **数据隐私与成本** | 常依赖云端 API，每次问答重读长原文 | **全链路本地闭环**，支持 vLLM/SGLang/Ollama，按角色大小模型分层路由 |
+```bash
+git clone -b feat/team-daily-kb https://github.com/RCliang/knowledge-wiki-se.git
+cd knowledge-wiki-se
+```
 
----
+**使用 Docker Compose**
+
+```bash
+# 新克隆的仓库先为 Compose 准备配置挂载文件。已有 config.yaml 时跳过复制。
+cp config.example.yaml config.yaml
+docker compose up --build
+```
+
+<details>
+<summary>或在本机运行（Python 3.11+、Node.js 22.13+、pnpm、Git）</summary>
+
+```bash
+python -m pip install -r requirements.txt
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web run build
+python -m kwiki serve --demo --port 8080
+```
+
+首次构建前端后，日常启动只需最后一条命令。
+
+</details>
+
+服务启动后，按下面的顺序体验一次评审。
+
+1. 打开 [文档冲突体检](http://127.0.0.1:8080/#/conflicts/preview)，点击「试用示例 PRD」。上图为固定示例回放，修改草稿会清除回放结果。
+2. 打开 [冲突与风险中心](http://127.0.0.1:8080/#/conflicts)，点击关单时限，核对 PRD 第 9 行与技术方案第 15 行。
+3. 点击「采用 A 方案」，写明依据，保存裁决。回到清单，展开「已裁决」即可查看记录或重新打开。Demo 裁决仅在当前浏览器会话和服务进程内保留。
+
+## 跨文档冲突审计与决策演进
+
+### 评审前，检查一份草稿
+
+从冲突中心点击「检查一份新文档」，粘贴文字或选择 Markdown、TXT 文件。草稿在内存中分段，**不会进入正式语料、Wiki 或构建轨迹**。检查结束后可复制带文件名和行号的评审意见。
+
+| 操作 | 适用场景 | 数据如何处理 |
+| --- | --- | --- |
+| 试用示例 PRD | 初次体验 | 仅在内置 Demo 中回放固定报告，并读取示例原文 |
+| 仅检索证据 | 自己判断差异 | 在已发布知识库中检索，返回候选原文，不调用模型 |
+| 实时检查 | 评审自己的草稿 | 将待审片段和候选证据发送给配置的 QA 模型，单次体检最多发起一次判断请求 |
+
+建议每条规则单独一行。输入上限为 3 万字，检查前 12 个非标题片段，每段最多 600 字。**请核对报告中的「未判断」数量**。超长片段、证据不足或模型不可用都会影响覆盖范围。未发现冲突不能证明全文一致。
+
+### 发布后，只看这次发生的变化
+
+首次发布建立基线。后续可在构建报告里点击变化数字，回到对应版本的清单，也可以在冲突中心组合筛选实体类型、来源文档和处理状态。
+
+下图用示例语料构造了前后两个 Git 版本。上一版已有支付重试争议，本次新增关单时限争议。两条争议各在实体页和风险清单中出现一次，所以 **4 处引用对应 2 个议题，点「本次新增」只剩 1 项**。默认 Demo 只有初始基线。
+
+![发布差异示例。已选择本次新增 1，筛选后仅显示未支付订单的关单时限争议。](assets/screenshot-conflicts.png)
+
+| 发布变化 | 如何理解 |
+| --- | --- |
+| 本次新增 | 上次发布时还没有出现过的议题 |
+| 证据变化 | 同一议题的主张有变动，或回滚后需要重新核对 |
+| 再次出现 | 先前消失的争议重新出现，或由回滚带回 |
+| 已消除 | 冲突行消失，且各来源都明确给出同一配置键和一致数值 |
+| 本版未检出 | 冲突行消失，但证据不足以确认原文已经统一。可在处理新议题时手动关联旧记录 |
+
+### 并排核对原文，记录团队裁决
+
+PRD 要求下单后 **30 分钟** 未支付才关单，技术方案的 `order.close_timeout_sec=900` 相当于 **15 分钟**。两侧可以独立搜索和滚动。页面会标出精确引文、数值匹配或关键词近似匹配，便于复核。超过两份来源时可切换对照对象。
+
+![关单时限对照。左侧 PRD 第 9 行写明 30 分钟，右侧技术方案第 15 行配置为 900 秒。顶部显示评审结论与待同步的差异。](assets/screenshot-conflict-review.png)
+
+**「已裁决」记录团队决定，「已消除」记录原文是否统一。** 在这个例子中，团队决定按 30 分钟执行，但技术方案还写着 900 秒。保存裁决会折叠该议题，原始文档保持原样。
+
+- **待处理 → 已确认**，记录谁已接手以及需要核对的问题。
+- **保存裁决**，采用一方或自定义结论，填写依据，可补充适用范围。可以直接裁决，也可以重新打开或更新裁决。
+- **查看决策演进**，按时间追溯发布变化、裁决人、理由和当时的证据。
+
+![决策演进时间线。关单时限在本次发布中首次出现，维护者随后决定采用 30 分钟，并记录配置需要更新。](assets/screenshot-decision-history.png)
+
+### 下一次问答就能读取裁决
+
+保存后无需重建。可直接提问「未支付订单现在多久关单？技术方案同步了吗？」问答会读取附有当前有效裁决的只读副本。按上面的示例，回答应先说明评审决定采用 30 分钟，再指出技术方案仍为 15 分钟，并列出依据和出处。
+
+证据变化、冲突重新出现或版本回滚时，旧结论会留在时间线中，等待复核。旧式自由文本被改写后可能识别为新议题，系统不会仅凭相似度继承旧裁决。使用自定义 Prompt 的部署请同步 [冲突证据规则](prompts/steering.md) 和 [问答规则](prompts/qa_system.md)。
+
+### 裁决权限与备份
+
+- 本机直接通过回环地址访问时，可在未配置令牌的情况下提交正式裁决。团队部署请在服务进程环境变量 `KW_AUDIT_TOKENS` 中设置 JSON 对象，键为维护者姓名，值为每人独立的随机令牌。设置后在裁决表单输入自己的令牌。
+- 该令牌仅保护裁决写入。通过 HTTPS 和受控反向代理保护其余 Web 管理接口。Docker Compose 会传入该环境变量，默认仍启动 Demo。使用正式库时按 [Compose 配置](docker-compose.yml) 中的注释切换启动命令。默认挂载的 `config.yaml` 为只读。
+- 备份正式库时，请将 `workspace/audit/decisions.sqlite3`（处理记录）、`workspace/audit/revisions/`（版本索引）与 Wiki、语料快照一起备份。历史原文可用性取决于 `runs_retention`。
+
+<details>
+<summary>HTTP 接口与兼容性</summary>
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/wiki/conflicts` | `issues`、`issue_count` 表示去重议题，`summary`、`conflict_delta` 表示发布变化。原始行仍在 `count`、`items` |
+| `POST /api/audits/preview` | 传入 `{"text":"未支付订单 20 分钟后自动关单","retrieve_only":true}` 可仅检索证据 |
+| `POST /api/wiki/conflicts/{issue_id}/events` | 提交处理状态、结论和依据。服务端校验 `revision`、`evidence_hash` 和 `seq`，并发冲突返回 409 |
+
+详见[设计与验收方案](docs/跨文档冲突审计与决策演进方案.md)。
+
+</details>
 
 ## 整体架构
 
+本项目基于 Anthropic 开源的 [knowledge-wiki](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki) 改造。Python 通过五阶段流水线把本地文件和飞书文档整理为 Markdown Wiki，用 Git 管理版本。检索按问题用词定位候选句，问答模型再读页面核实事实与出处。可接入提供 OpenAI 兼容接口的 vLLM、SGLang 或 Ollama 服务。
+
 ![knowledge-wiki-se 整体架构](assets/architecture.png)
-
----
-
-## 1 分钟零 GPU 体验（内置 Demo）
-
-无需准备本地 GPU 或语料，clone 后即可用内置电商研发中台示例库（含 PRD/方案设计口径冲突、Redis 架构演进与风险清单）体验完整 Web 工作台：
-
-### 方式 A：本地单命令启动
-
-```bash
-git clone https://github.com/RCliang/knowledge-wiki-se.git
-cd knowledge-wiki-se
-pip install -r requirements.txt fastapi "uvicorn[standard]" httpx pydantic python-multipart
-
-# 首次构建前端静态产物（需 Node 22+ & pnpm）
-cd web && pnpm install && pnpm run build && cd ..
-
-# 单命令启动（同时托管前端与 API）
-python -m kwiki serve --demo --port 8080
-# 浏览器打开 http://127.0.0.1:8080
-```
-
-### 方式 B：Docker 一键启动
-
-```bash
-docker compose up --build
-# 浏览器打开 http://127.0.0.1:8080
-```
-
-在「配置与 Prompt」页改配置时留意挂载方式：默认的 Demo 模式改的是容器里的文件，容器重建后会丢；换成自己的配置后，`docker-compose.yml` 里的配置文件是只读挂载的（`:ro`），页面上的「保存配置」会失败，要用这个功能得去掉 `:ro`。
-
----
 
 ## Web 工作台预览
 
-前端基于 **React + Vite + Astryx（Butter 主题）** 构建，包含 6 大工作台：
-- **知识库与图谱**：按 `entity_type` 筛选；检索框边输入边搜（多个关键词都要出现），结果按页面列出命中行，点一下打开该页、高亮并滚到那一行；`[[wikilink]]` 跳转、`CONFLICT:` 高亮；右侧 1/2 跳局部关系图谱，全屏图谱可按别名、描述、slug 搜索节点，只显示它周边至多 60 个节点（1/2/3 跳可切换）。目录只加载一次，构建发布、回滚或切回这个页面后自动核对更新；看过的页面再次打开不用重新请求；还没有构建时显示引导而不是报错；
-- **溯源只读问答**：提问时先按问题的用词在知识库里检索一遍，命中的原句作为候选交给 Agent；SSE 流式展示 Agent 检索轨迹（`wiki_search`/`list_dir`/`read_file`/`grep_search`），回答边生成边显示，支持追问；对话保存在当前浏览器；点击 `[source:]` 滑出原文抽屉，自动定位并高亮与这句 Wiki 原文最接近的段落（找不到时按关键词高亮，可全文搜索），或直达飞书原文档；配置后也可以在飞书里私聊机器人提问；
-- **冲突与风险中心**：全库自动聚合所有 `CONFLICT:` 口径冲突与 `escalations.md` 优先级风险清单；
-- **飞书同步与构建台**：本地文档可以多选或拖拽上传，也可以删除（中文文件名的文档各归各的，清单里显示原文件名）；飞书变更预览（Dry Run）、同步并增量构建。上传或删除后不会自动构建，页面顶部提示「知识库还没有跟着语料更新」，点一下就增量构建。构建历史按时间排列，每次运行都显示五个阶段的进度、每一批的用时和结果、工具调用的明细；运行中取消、失败一键 `Resume`、丢弃残留运行与运行告警；
-- **版本历史与 Diff**：基于 Git 快照的逐行 `markdown diff` 审查与一键回滚；
-- **配置与 Prompt 管理**：`config.yaml` 按文件原文编辑，注释和排版都会保留（见「在页面上改配置」），以及按文件覆盖自定义 Prompt。
+| 工作台 | 常用操作 |
+| --- | --- |
+| 知识库与图谱 | 搜索并跳到命中行，查看前后引用和局部关系图 |
+| 溯源问答 | 提问和追问，查看检索过程，点击出处打开并定位原文 |
+| 冲突与风险 | 体检草稿，查看发布变化，对照原文并记录裁决，展开风险清单 |
+| 飞书同步与构建 | 上传或删除本地文件，预览飞书变更，发起增量构建，取消或恢复任务 |
+| 版本历史与 Diff | 查看 Git 提交和 Markdown 逐行差异，回滚到指定版本 |
+| 配置与 Prompt | 编辑配置，按文件覆盖提示词 |
 
-每个 Wiki 页面、每次构建、每个提交都有可以直接分享的网址，例如 `#/wiki/entities/order-service.md`、`#/runs/<run_id>`、`#/history/<提交号>`；浏览器的前进、后退和刷新都回到原处。团队自己的机器人、智能体或 AI 助手也可以通过 MCP 用这份知识库，见「用 MCP 接入」。
+可分享页面地址，例如 `#/wiki/entities/order-service.md`、`#/conflicts/preview`、`#/runs/<run_id>` 和 `#/history/<提交号>`。
 
-![冲突与风险中心（Astryx Butter 主题）](assets/screenshot-conflicts.png)
+## 规模、耗时与成本参考
 
----
+日常增量构建（`IncrementalPipeline`）按文档内容差异只对变动文档分批，**编译开销主要取决于单次变动量，而非总库文档数**。构建在独立的 `git worktree` 中异步执行，期间线上问答与浏览不中断。
+
+> 以下为基于默认参数（`batch_tokens: 22000`、`max_concurrency: 3`、文档均长约 4,500 中文字、开启 Prefix Caching、非思考强指令模型如 Qwen3-32B / DeepSeek-V3）的**参考测算区间**；实际耗时与 Token 会随单篇长度、扫描件/图片多模态转写比例与推理吞吐浮动。
+
+| 典型场景 | 参与编译批次数 | 预计耗时（3 并发） | Token 消耗估算 | 云端 API 参考成本（含缓存） / 自部署建议 | 线上问答影响 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **小型团队冷启动**（100 篇全量，约 45 万字） | 10 ~ 12 批 | 15 ~ 25 分钟 | 4M ~ 6M | ¥4 ~ ¥10 / 次；单卡 24G~48G（如 4090 / L40S）可顺畅运行 | 首次构建 |
+| **中型团队冷启动**（1,000 篇全量，约 450 万字） | 100 ~ 110 批 | 2.5 ~ 4 小时 | 40M ~ 60M | ¥40 ~ ¥100 / 次；建议夜间一次性跑完（支持取消与断点续传） | 首次构建 |
+| **千篇库日常增量**（1,000 篇总库，单次新增/修改 30 篇） | **3 ~ 4 批** | **7 ~ 10 分钟** | **1M ~ 2M** | **¥1 ~ ¥3 / 次**；内网自部署边际成本接近 0 | **零中断**（`git worktree` 隔离） |
+| **千篇库高频增量**（1,000 篇总库，单次新增/修改 50 篇） | **5 ~ 6 批** | **10 ~ 15 分钟** | **2M ~ 3M** | **¥2 ~ ¥5 / 次**；建议配合 `debounce_seconds` 合并定时构建 | **零中断**（`git worktree` 隔离） |
+
+**适用边界与持续优化**：
+- **最适合**：**50 ~ 3,000 篇**高价值、强关联、存在跨文档口径冲突与决策演进的研发/业务文档库（PRD、技术方案、ADR、接口契约、评审纪要等）。
+- **不适合**：十万篇级低密度归档检索（此类场景更适合全文检索或向量 RAG）。
+- **千篇级增量优化**：针对千页级 `_index.md` 膨胀与大文档局部修改重读全文的问题，优先推进确定性索引生成与小改动 Diff-only 轻量增量路径，详见 [大规模文档增量编译优化方案](docs/大规模文档增量编译优化方案.md)。
 
 ## 接入自己的语料与自部署模型
 
@@ -191,7 +271,7 @@ qa_stream: true
 # 同时回答的问题数。超出的请求按到达顺序排队，页面显示「排队中，前面还有 N 个问题」。
 qa_concurrency: 4
 # 追问时带上最近几轮问答，让模型理解「它」「第二个」这类指代；总量超过 qa_history_chars 时从最早的一轮开始丢弃。
-# 历史只存在浏览器里，随请求带上，服务端不存储；事实仍以 wiki/ 当前内容为准。
+# 历史只存在浏览器里，随请求带上，服务端不存储；提问时固定 Wiki 和当时有效的人工裁决。
 qa_history_turns: 5
 qa_history_chars: 20000
 # 提问前先按问题的用词在 wiki/ 里检索，把最相关的几行原句（路径和行号）作为候选附在问题下面，问答 Agent 从候选附近读起、
@@ -213,7 +293,7 @@ qa_retrieve: true
 
 ### 6. 飞书问答机器人
 
-团队成员在飞书里私聊机器人提问，回答的方式和网页里一样：带出处，口径不一的时候两边都摆出来，可以追问。服务用长连接主动连到飞书收消息，不需要公网地址，也不用配回调地址。
+团队成员在飞书里私聊机器人提问，回答的方式和网页里一样：未裁决时列出双方口径和出处，已裁决时先说明结论和依据，可以追问。服务用长连接主动连到飞书收消息，不需要公网地址，也不用配回调地址。
 
 **在飞书开放平台上要做的事**（应用要已经是「企业自建应用」）：
 
@@ -266,8 +346,8 @@ mcp_operate_token: "…"  # 还能发起构建和同步，和上面不能相同
 | `ask_question` | 向知识库提一个问题，立刻返回问询号（`question_id`） |
 | `get_answer` | 用问询号取回答；没答完时最多等 50 秒，也可以稍后再取 |
 | `search_wiki` | 按关键词找页面和命中的行 |
-| `read_wiki_page` | 读一页的正文、出处和冲突 |
-| `list_conflicts` | 口径冲突和高优风险清单 |
+| `read_wiki_page` | 读一页的正文、出处、冲突和裁决状态 |
+| `list_conflicts` | 去重议题、发布差异、裁决历史、原始冲突行和高优风险清单 |
 | `get_wiki_status` | 有没有构建、当前版本、语料里还没进入知识库的变动、最近一次构建 |
 | `list_runs`、`get_run` | 构建历史，一次构建的进度、失败原因和报告 |
 | `start_build` | 发起构建；全量重建要同时传 `confirm_full=true`（需要操作令牌） |
@@ -275,7 +355,7 @@ mcp_operate_token: "…"  # 还能发起构建和同步，和上面不能相同
 
 **怎么表现的**：
 
-- 回答和网页、飞书机器人用同一个问答核心：带出处，口径不一的时候两边都摆出来。排队也共用 `qa_concurrency`，提问前的检索（`qa_retrieve`）也是同一套。
+- 回答和网页、飞书机器人用同一个问答核心：未裁决时列出双方口径和出处，已裁决时先说明结论和依据。排队也共用 `qa_concurrency`，提问前的检索（`qa_retrieve`）也是同一套。
 - 一次问答通常要几十秒到几分钟，而 MCP 客户端等一次调用常在 60 秒左右就超时，所以提问分两步：`ask_question` 立刻返回，`get_answer` 最多等 50 秒，没好就返回当前状态（排队中第几个，或者正在查），再取一次。回答在服务的内存里保留一小时，服务重启就没了。
 - 追问时把此前几轮问答放进 `ask_question` 的 `history`，规则和网页一样（`qa_history_turns`、`qa_history_chars`）。
 - `get_answer` 返回里的 `unanswered` 为 `true`，表示回答以「知识库中未收录」开头：知识库里没有这部分内容。
@@ -322,6 +402,8 @@ knowledge-wiki-se/
 │   ├── server.py          # FastAPI + SSE + 静态前端托管
 │   ├── pipeline.py        # 5 阶段 asyncio 状态机、并发限流、重试与断点续传
 │   ├── incremental.py     # 增量更新（Added / Modified / Deleted + Scoped Organize）
+│   ├── audit.py           # 冲突去重、版本差异、裁决历史与问答快照
+│   ├── preview.py         # 草稿体检、原文召回与示例回放
 │   ├── worktree.py        # git worktree 读写隔离与原子发布
 │   ├── sync/              # 飞书文档/知识库连接器、manifest 与轮询/Debounce 调度
 │   ├── tools.py           # 本地沙箱 5 工具、CoW Overlay 与写入即时校验
@@ -353,16 +435,20 @@ knowledge-wiki-se/
 python -m pytest -v
 
 # 前端单元测试（网址、SSE 解析、出处定位、图谱与搜索、构建时间线与进度的逻辑，不需要浏览器）
-cd web && pnpm test
+pnpm --dir web test
 
 # 前端类型检查、打包与 Astryx 合规体检
-cd web && pnpm run build && pnpm exec astryx doctor --built dist
+pnpm --dir web run build
+pnpm --dir web exec astryx doctor --built dist
 ```
 
 ---
 
 ## 文档与致谢
 
+- [跨文档冲突审计与决策演进方案](docs/跨文档冲突审计与决策演进方案.md)
+- [大规模文档增量编译优化方案](docs/大规模文档增量编译优化方案.md)
+- [MCP 与知识库事件通知集成方案](docs/渠道与集成架构设计方案.md)
 - 改造方案设计：[knowledge-wiki自部署模型改造方案.md](knowledge-wiki自部署模型改造方案.md)
 - 分阶段改造计划：[docs/改造计划.md](docs/改造计划.md)
 - 前端与飞书在线文档增量更新设计：[docs/前端与飞书在线文档增量更新设计方案.md](docs/前端与飞书在线文档增量更新设计方案.md)

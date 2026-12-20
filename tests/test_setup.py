@@ -14,7 +14,7 @@ async def test_stale_preview_is_rejected(tmp_path):
     (docs / "a.txt").write_text("A")
     app = create_app(config)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         profiles = await api.get("/api/profiles")
         assert profiles.status_code == 200
         assert len(profiles.json()) == 4
@@ -37,7 +37,7 @@ async def test_empty_setup_has_no_build(tmp_path):
     config.write_text(f"workspace: {tmp_path}/ws\n")
     app = create_app(config)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         assert (await api.get("/api/profile")).json()["built"] is False
         draft = (await api.post("/api/profile/drafts", json={"profile_id": "general", "version": 1})).json()
         preview = (await api.post(f"/api/profile/drafts/{draft['draft_id']}/preview",
@@ -50,7 +50,7 @@ async def test_model_setup_preserves_other_yaml(tmp_path):
     config.write_text(f"workspace: {tmp_path}/ws\n# keep this\ndefault_model:\n  api_key: SECRET\n  model: old # model comment\n")
     app = create_app(config)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         res = await api.post("/api/setup/model", json={"base_url": "http://localhost:8000/v1", "model": "new"})
         assert res.is_success, res.text
         content = config.read_text()
@@ -83,7 +83,7 @@ async def test_apply_twice_creates_one_run(tmp_path):
     (docs / "a.txt").write_text("Evidence")
     app = create_app(config, client_factory=lambda _: SimpleNamespace(chat=SimpleNamespace(completions=Model())))
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         draft = (await api.post("/api/profile/drafts", json={"profile_id": "personal"})).json()
         url = f"/api/profile/drafts/{draft['draft_id']}"
         preview = (await api.post(url + "/preview", json={"revision": 1})).json()
@@ -124,7 +124,7 @@ async def test_discovery_job_is_refreshable_and_stale_evidence_blocks_preview(tm
     (docs / "a.txt").write_text("Lin wrote a book.")
     app = create_app(config, client_factory=lambda _: SimpleNamespace(chat=SimpleNamespace(completions=Model())))
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         draft = (await api.post("/api/profile/drafts", json={"profile_id": "general"})).json()
         url = f"/api/profile/drafts/{draft['draft_id']}"
         started = await api.post(url + "/discover", json={"revision": 1, "selected_docs": ["a"]})
@@ -153,7 +153,7 @@ async def test_demo_is_read_only_and_independent_from_workspace(tmp_path):
     config.write_text(f"workspace: {workspace}\n")
     app = create_app(config)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         demo = (await api.get("/api/demo/wiki/tree")).json()
         assert demo["count"] > 0
         assert (await api.get("/api/demo/wiki/page/entities/order-service.md")).is_success
@@ -166,9 +166,18 @@ async def test_demo_is_read_only_and_independent_from_workspace(tmp_path):
 
 @pytest.mark.asyncio
 async def test_published_prompt_remains_readable_with_invalid_requested_profile(tmp_path):
+    from types import SimpleNamespace
     from kwiki.config import load_config
     from kwiki.profiles import load_profile
     from kwiki.publication import build_profile, publish_state
+    from test_pipeline_e2e import _resp
+    from test_question_answering import frames
+
+    class Model:
+        async def create(self, messages, **kwargs):
+            assert "个人心得" in messages[0]["content"]
+            assert "研发技术知识库" not in messages[0]["content"]
+            return _resp("Personal")
 
     config = tmp_path / "config.yaml"
     workspace = tmp_path / "ws"
@@ -179,9 +188,9 @@ async def test_published_prompt_remains_readable_with_invalid_requested_profile(
     _, state = build_profile(cfg, load_profile("personal"))
     publish_state(cfg.wiki_dir, state)
     config.write_text(f"workspace: {workspace}\nprofile: unknown-profile\n")
-    app = create_app(config)
+    app = create_app(config, client_factory=lambda _: SimpleNamespace(chat=SimpleNamespace(completions=Model())))
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         profile = (await api.get("/api/profile")).json()
         assert profile["active"]["id"] == "personal"
         assert profile["configured"] is None
@@ -190,6 +199,11 @@ async def test_published_prompt_remains_readable_with_invalid_requested_profile(
         assert "个人心得" in prompt["builtin"]
         assert "研发技术知识库" not in prompt["content"]
         assert (await api.get("/api/wiki/tree")).is_success
+        response = await api.post("/api/query", json={"question": "What's in my notes?"})
+        answer = next(event for event in frames(response.text) if event["type"] == "answer")
+        assert answer["text"] == "Personal"
+        assert answer["knowledge_revision"] == profile["revision"]
+        assert "verification_status" in answer
 
 
 @pytest.mark.asyncio
@@ -216,7 +230,7 @@ async def test_late_discovery_does_not_overwrite_manual_edits(tmp_path):
     (docs / "a.txt").write_text("Lin wrote a book.")
     app = create_app(config, client_factory=lambda _: SimpleNamespace(chat=SimpleNamespace(completions=Model())))
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         draft = (await api.post("/api/profile/drafts", json={"profile_id": "general"})).json()
         url = f"/api/profile/drafts/{draft['draft_id']}"
         response = await api.post(url + "/discover", json={"revision": 1, "selected_docs": ["a"]})
@@ -253,7 +267,7 @@ async def test_cancel_discovery_keeps_the_original_structure(tmp_path):
     (docs / "a.txt").write_text("Text")
     app = create_app(config, client_factory=lambda _: SimpleNamespace(chat=SimpleNamespace(completions=Model())))
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
         draft = (await api.post("/api/profile/drafts", json={"profile_id": "personal"})).json()
         url = f"/api/profile/drafts/{draft['draft_id']}"
         assert (await api.post(url + "/discover", json={"revision": 1})).status_code == 202

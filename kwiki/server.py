@@ -387,7 +387,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
         async def run():
             try:
-                proposal = await asyncio.wait_for(discovery.propose(cfg, original, sample, client_factory), timeout=90)
+                proposal = await asyncio.wait_for(discovery.propose(cfg, original, sample, client_factory), timeout=180)
                 latest = current()
                 if latest is None:
                     return
@@ -405,6 +405,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             except asyncio.CancelledError:
                 finish("cancelled")
                 raise
+            except discovery.DiscoveryResponseError as exc:
+                finish("failed", f"结构推荐失败：{exc}。可重试或使用领域配置")
             except Exception as exc:
                 finish("failed", f"结构推荐失败（{type(exc).__name__}），可重试或使用领域配置")
             finally:

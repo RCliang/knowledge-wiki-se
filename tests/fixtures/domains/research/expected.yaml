@@ -1,0 +1,2 @@
+entities: [study, person]
+must_preserve: [研究对象, 样本数, 观察周期, 勘误]

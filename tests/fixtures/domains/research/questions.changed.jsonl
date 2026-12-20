@@ -1,0 +1,5 @@
+{"id": "research-change-01", "category": "incremental", "question": "A 勘误后的结果是什么？", "must": ["增加 1 分"], "sources": ["study-a"], "forbid": [], "offline_answer": "勘误后平均增加 1 分。[source: study-a]"}
+{"id": "research-change-02", "category": "incremental", "question": "研究 A 的旧数据和新数据是什么？", "must": ["2 分", "1 分"], "sources": ["study-a"], "forbid": [], "offline_answer": "原记录增加 2 分，勘误后增加 1 分。[source: study-a]"}
+{"id": "research-change-03", "category": "incremental", "question": "更新后 A 的样本有变化吗？", "must": ["20 人", "成人"], "sources": ["study-a"], "forbid": [], "offline_answer": "仍为成人 20 人。[source: study-a]"}
+{"id": "research-change-04", "category": "incremental", "question": "两项研究的结果目前是什么？", "must": ["增加 1 分", "下降 1 分"], "sources": ["study-a", "study-b"], "forbid": [], "offline_answer": "A 增加 1 分，B 下降 1 分。[source: study-a][source: study-b]"}
+{"id": "research-change-05", "category": "incremental", "question": "勘误是否改变了因果推断？", "must": ["不能推断因果"], "sources": ["study-a"], "forbid": [], "offline_answer": "原文为观察研究，勘误没有提供因果证据，不能推断因果。[source: study-a]"}

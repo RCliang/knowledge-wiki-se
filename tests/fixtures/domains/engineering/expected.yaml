@@ -1,0 +1,2 @@
+entities: [service, team]
+must_preserve: [需求与设计的偏差, 决策与上线的区别]

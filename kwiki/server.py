@@ -19,7 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
 from pydantic import BaseModel, Field, ValidationError
 
-from . import browse, lint, preprocess, prompts, query, worktree
+from . import browse, discovery, lint, preprocess, prompts, publication, query, setup, worktree
+from .profiles import ProfileSpec, catalog
 from .bot import FeishuBot
 from .builds import Builds, recency
 from .config import load_config
@@ -137,7 +138,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         return text
 
     def config():
-        cfg = load_config(path)
+        cfg = load_config(path, allow_invalid_profile=True)
         return replace(cfg, prompts_dir=cfg.prompts_dir or cfg.workspace / "prompts")
 
     def settings():
@@ -145,8 +146,12 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     builds = Builds(client_factory)
     questions = Gate()
+    discovery_tasks: dict[str, asyncio.Task] = {}
 
-    async def sync(dry_run=False):
+    def active_run():
+        return builds.run_id if builds.active and not builds.active.done() else None
+
+    async def sync(dry_run=False, stage_only=False):
         if builds.writer.locked():
             raise HTTPException(409, "another write operation is running")
         await builds.writer.acquire()
@@ -158,7 +163,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             async with httpx.AsyncClient(base_url="https://open.feishu.cn/open-apis/", timeout=60) as http:
                 changes = await synchronize(cfg.docs_dir.parent, connector_factory(options, http), dry_run)
             result = {"dry_run": dry_run, **changes}
-            if not dry_run:
+            if not dry_run and not stage_only:
                 handed_off = True
                 result.update(builds.start_locked(cfg, "incremental", label="sync: feishu"))
             return result
@@ -167,6 +172,9 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 builds.writer.release()
 
     async def scheduled(mode):
+        cfg = config()
+        if not (cfg.wiki_dir / "_index.md").exists() and (cfg.profile or setup.latest_draft(cfg, active_run())):
+            return
         if mode == "organize":
             await builds.start(config(), mode)
         else:
@@ -197,6 +205,11 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 async with mcp.open():
                     yield
             finally:
+                # Recommendation jobs are local to the service; a canceled job never changes the draft.
+                tasks = list(discovery_tasks.values())
+                for pending in tasks:
+                    pending.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 bot.stop()  # no question comes in while the rest is put away
                 await mcp.questions.close()
                 task.cancel()
@@ -235,6 +248,276 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             if rid:
                 return cfg.runs_dir / rid / "stage/data_room"
         return cfg.docs_dir.parent
+
+    class DraftCreate(BaseModel):
+        profile_id: str = "general"
+        version: int = 1
+        base_commit: str | None = None
+
+    class DraftRevision(BaseModel):
+        revision: int = Field(ge=1)
+
+    class DraftEdit(DraftRevision):
+        profile: ProfileSpec
+
+    class DiscoveryRequest(DraftRevision):
+        selected_docs: list[str] | None = Field(default=None, max_length=1000)
+
+    class DraftApply(DraftRevision):
+        preview_id: str
+        idempotency_key: str = Field(min_length=1, max_length=100)
+        archive_removed_types: bool = False
+
+    def get_draft(cfg, draft_id, revision=None):
+        try:
+            draft = setup.get_draft(cfg, draft_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if draft.get("discovery", {}).get("status") == "running" and draft_id not in discovery_tasks:
+            draft["discovery"]["status"] = "interrupted"
+            draft["discovery"]["error"] = "服务已重启，请重新推荐"
+            setup.save_draft(cfg, draft)
+        if revision is not None and draft["revision"] != revision:
+            raise HTTPException(409, "draft revision changed; reload")
+        return draft
+
+    @api.get("/api/profiles")
+    def profiles():
+        return catalog()
+
+    @api.get("/api/profile")
+    def profile_status():
+        cfg = config()
+        with builds.view_lock:
+            state = publication.active_state(cfg.wiki_dir)
+            return {"built": (cfg.wiki_dir / "_index.md").exists(), "active": state["profile"] if state else None,
+                    "configured": cfg.profile_spec.payload() if cfg.profile_spec else None,
+                    "configuration_error": cfg.profile_error or None,
+                    "draft": setup.latest_draft(cfg, active_run()), "revision": browse.revision(cfg.wiki_dir),
+                    "read_only_config": path.exists() and not os.access(path, os.W_OK)}
+
+    class SetupModel(BaseModel):
+        base_url: str = Field(min_length=1, max_length=2000)
+        model: str = Field(min_length=1, max_length=200)
+        api_key: str | None = Field(default=None, max_length=4000)
+
+    def model_settings():
+        model = config().model_for("extract")
+        return {"base_url": model.base_url, "model": model.model}
+
+    @api.get("/api/setup/model")
+    def get_setup_model():
+        return model_settings()
+
+    @api.post("/api/setup/model")
+    async def save_setup_model(body: SetupModel):
+        from urllib.parse import urlsplit
+        url = urlsplit(body.base_url)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password:
+            raise HTTPException(422, "model endpoint must be an HTTP(S) URL without credentials")
+        values = body.model_dump(exclude_none=True)
+        try:
+            text = setup.edit_model_yaml(raw_text(), values)
+            await save_config(ConfigFile(text=text))
+        except OSError as exc:
+            raise HTTPException(409, "configuration is read-only; modify it at deployment") from exc
+        return model_settings()
+
+    @api.post("/api/setup/check")
+    async def check_setup():
+        try:
+            return await asyncio.wait_for(setup.check_model(config(), client_factory), timeout=45)
+        except asyncio.TimeoutError:
+            return {"text": "failed", "tools": "unknown", "error": "模型检测超时"}
+
+    @api.post("/api/profile/drafts")
+    async def create_profile_draft(body: DraftCreate):
+        cfg = config()
+        if body.base_commit and body.base_commit != browse.revision(cfg.wiki_dir):
+            raise HTTPException(409, "knowledge base changed; reload")
+        return setup.create_draft(cfg, body.profile_id, body.version)
+
+    @api.get("/api/profile/drafts/{draft_id}")
+    def profile_draft(draft_id: str):
+        return get_draft(config(), draft_id)
+
+    @api.put("/api/profile/drafts/{draft_id}")
+    async def edit_profile_draft(draft_id: str, body: DraftEdit):
+        cfg = config()
+        draft = get_draft(cfg, draft_id, body.revision)
+        if setup.draft_in_use(cfg, draft, active_run()):
+            raise HTTPException(409, "draft already applied")
+        return setup.update_draft(cfg, draft, body.profile.payload())
+
+    @api.post("/api/profile/drafts/{draft_id}/discover", status_code=202)
+    async def discover_profile(draft_id: str, body: DiscoveryRequest):
+        import uuid
+
+        cfg = config()
+        draft = get_draft(cfg, draft_id, body.revision)
+        if setup.draft_in_use(cfg, draft, active_run()):
+            raise HTTPException(409, "draft already applied")
+        if draft_id in discovery_tasks or builds.writer.locked():
+            raise HTTPException(409, "another operation is running")
+        async with builds.writer:
+            corpus = publication.corpus_digest(cfg)
+            base = browse.revision(cfg.wiki_dir)
+            runtime = publication.runtime_digest(cfg)
+            sample = await asyncio.to_thread(discovery.sample_documents, cfg.docs_dir, body.selected_docs)
+            if not sample:
+                raise HTTPException(422, "no readable documents selected")
+            draft = get_draft(cfg, draft_id, body.revision)
+            original = setup.without_suggestions(draft)
+            job_id = uuid.uuid4().hex
+            draft["discovery"] = {"job_id": job_id, "status": "running"}
+
+        def current():
+            latest = setup.get_draft(cfg, draft_id)
+            if latest["revision"] == body.revision and latest.get("discovery", {}).get("job_id") == job_id:
+                return latest
+            return None
+
+        def finish(status, error=None):
+            latest = current()
+            if latest is not None:
+                latest["discovery"] = {"job_id": job_id, "status": status}
+                if error:
+                    latest["discovery"]["error"] = error
+                setup.save_draft(cfg, latest)
+
+        async def run():
+            try:
+                proposal = await asyncio.wait_for(discovery.propose(cfg, original, sample, client_factory), timeout=90)
+                latest = current()
+                if latest is None:
+                    return
+                if (setup.draft_in_use(cfg, latest, active_run()) or corpus != publication.corpus_digest(cfg)
+                        or base != browse.revision(cfg.wiki_dir) or runtime != publication.runtime_digest(config())):
+                    finish("stale", "资料或配置已变化，请重新推荐")
+                    return
+                updated = setup.revised_draft(cfg, latest, proposal["profile"])
+                updated["proposal"] = {"evidence": proposal["evidence"], "usage": proposal["usage"],
+                                       "sampled": [doc.doc_slug for doc in sample], "corpus_digest": corpus,
+                                       "base": base, "runtime_digest": runtime,
+                                       "base_profile": original.payload(), "recommended_profile": proposal["profile"]}
+                updated["discovery"] = {"job_id": job_id, "status": "completed"}
+                setup.save_draft(cfg, updated)
+            except asyncio.CancelledError:
+                finish("cancelled")
+                raise
+            except Exception as exc:
+                finish("failed", f"结构推荐失败（{type(exc).__name__}），可重试或使用领域配置")
+            finally:
+                discovery_tasks.pop(draft_id, None)
+
+        discovery_tasks[draft_id] = asyncio.create_task(run(), name=f"discovery-{job_id}")
+        setup.save_draft(cfg, draft)
+        return {"job_id": job_id, "draft_id": draft_id, "status": "running"}
+
+    @api.post("/api/profile/drafts/{draft_id}/discover/cancel")
+    async def cancel_discovery(draft_id: str, body: DraftRevision):
+        cfg = config()
+        draft = get_draft(cfg, draft_id, body.revision)
+        pending = discovery_tasks.get(draft_id)
+        if pending:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            discovery_tasks.pop(draft_id, None)
+            draft = setup.get_draft(cfg, draft_id)
+            if draft.get("discovery", {}).get("status") == "running":
+                draft["discovery"]["status"] = "cancelled"
+                setup.save_draft(cfg, draft)
+        return draft
+
+    @api.post("/api/profile/drafts/{draft_id}/discover/reset")
+    async def reset_discovery(draft_id: str, body: DraftRevision):
+        cfg = config()
+        draft = get_draft(cfg, draft_id, body.revision)
+        if setup.draft_in_use(cfg, draft, active_run()) or draft_id in discovery_tasks:
+            raise HTTPException(409, "another operation is running")
+        return setup.reset_suggestions(cfg, draft)
+
+    @api.post("/api/profile/drafts/{draft_id}/preview")
+    async def preview_profile(draft_id: str, body: DraftRevision):
+        cfg = config()
+        draft = get_draft(cfg, draft_id, body.revision)
+        return setup.preview_draft(cfg, draft)
+
+    @api.post("/api/profile/drafts/{draft_id}/apply", status_code=202)
+    async def apply_profile(draft_id: str, body: DraftApply):
+        cfg = config()
+        draft = get_draft(cfg, draft_id, body.revision)
+        applied = draft.get("applied")
+        if applied:
+            if applied["key"] == body.idempotency_key and applied["preview_id"] != body.preview_id:
+                raise HTTPException(409, "idempotency key belongs to another preview")
+            if (applied["key"] == body.idempotency_key and applied["preview_id"] == body.preview_id
+                    and (cfg.runs_dir / applied["run_id"] / "job.json").is_file()):
+                return {"run_id": applied["run_id"]}
+            if setup.draft_in_use(cfg, draft, active_run()):
+                raise HTTPException(409, "draft already applied")
+        if builds.writer.locked():
+            raise HTTPException(409, "another write operation is running")
+        await builds.writer.acquire()
+        handed_off = False
+        try:
+            current = setup.preview_draft(cfg, draft)
+            if current["preview_id"] != body.preview_id:
+                raise HTTPException(409, "inputs changed; preview again")
+            if current["blockers"]:
+                raise HTTPException(422, "; ".join(current["blockers"]))
+            if current["removed_types"] and not body.archive_removed_types:
+                raise HTTPException(422, "confirm archiving removed types in the previous Git revision")
+            spec = ProfileSpec.model_validate(draft["profile"])
+            mode = "full" if current["mode"] == "full" else "incremental"
+            run_id, approval = setup.prepare_application(cfg, draft, current, body.idempotency_key)
+            handed_off = True
+            return builds.start_locked(cfg, mode, label=f"profile: {spec.id}", profile=spec,
+                                       approval=approval, requested_run_id=run_id)
+        finally:
+            if not handed_off:
+                builds.writer.release()
+
+    @api.get("/api/overview")
+    def get_overview():
+        cfg = config()
+        with builds.view_lock:
+            return setup.overview(cfg)
+
+    demo_room = Path(__file__).resolve().parent.parent / "examples" / "demo_workspace"
+    demo_wiki = demo_room / "wiki"
+
+    @api.get("/api/demo/wiki/tree")
+    def demo_tree():
+        return {**browse.tree(lint.load_wiki(demo_wiki)), "revision": browse.revision(demo_wiki)}
+
+    @api.get("/api/demo/wiki/revision")
+    def demo_revision():
+        return {"revision": browse.revision(demo_wiki)}
+
+    @api.get("/api/demo/wiki/page/{path:path}")
+    def demo_page(path: str):
+        files = lint.load_wiki(demo_wiki)
+        if path not in files:
+            raise HTTPException(404, "demo page not found")
+        return browse.page(files, path, references(demo_room / "data_room"))
+
+    @api.get("/api/demo/wiki/graph")
+    def demo_graph(entity_type: str | None = None, center: str | None = None, hops: int = Query(1, ge=0, le=10)):
+        return browse.graph(lint.load_wiki(demo_wiki), center, hops, entity_type)
+
+    @api.get("/api/demo/wiki/search")
+    def demo_search(q: str = Query(min_length=1)):
+        return browse.search(lint.load_wiki(demo_wiki), q)
+
+    @api.get("/api/demo/docs/{slug}")
+    def demo_source(slug: str):
+        if not lint.SLUG_RULE.fullmatch(slug):
+            raise HTTPException(404)
+        source = demo_room / "data_room/docs" / f"{slug}.txt"
+        if not source.is_file():
+            raise HTTPException(404)
+        return {"doc_slug": slug, "text": source.read_text(encoding="utf-8")}
 
     @api.get("/api/wiki/tree")
     def tree():
@@ -329,14 +612,20 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 snapshot = replace(cfg, workspace=Path(tmp))
                 def pin():
                     with builds.view_lock:
+                        pinned_cfg = replace(publication.published_config(cfg), workspace=Path(tmp))
+                        pinned_prompts = prompts.resolve_prompts(pinned_cfg, names={"qa_system", "qa_history"})
                         snapshot.wiki_dir.mkdir()
                         pages = lint.load_wiki(cfg.wiki_dir)
                         for name, value in pages.items():
                             write_text(snapshot.wiki_dir / name, value)
                         room = published_room(cfg)
                         rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return references(room), rid, pages, browse.revision(cfg.wiki_dir)
-                refs, rid, pages, version = await asyncio.to_thread(pin)
+                        return references(room), rid, pages, browse.revision(cfg.wiki_dir), pinned_cfg, pinned_prompts
+                try:
+                    refs, rid, pages, version, snapshot, pinned_prompts = await asyncio.to_thread(pin)
+                except ValueError as exc:
+                    yield {"type": "error", "error": str(exc)}
+                    return
                 # The question's words are looked up in the wiki before the model is asked, off this
                 # loop. The index is kept from question to question, and built again only when what
                 # is published has changed.
@@ -355,7 +644,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                             event["pages"] = pages_of(event["text"])
                         queue.put_nowait(event)
                     try:
-                        await query.ask(question, snapshot, client_factory=client_factory, on_event=emit,
+                        await query.ask(question, snapshot, client_factory=client_factory, prompts_dir=pinned_prompts, on_event=emit,
                                         history=history, stream=cfg.qa_stream, leads=leads)
                     except Exception as exc:
                         emit({"type": "error", "error": str(exc)})
@@ -465,7 +754,12 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                     await asyncio.to_thread(shutil.copyfileobj, file.file, out)
                 try:
                     # The writer is held, so nothing else is using the model endpoint right now.
-                    vision = Vision.from_config(cfg, client_factory, cfg.prompts_dir)
+                    if not (cfg.wiki_dir / "_index.md").exists() and setup.latest_draft(cfg, active_run()):
+                        from .profiles import effective_config, load_profile
+                        vision_cfg = effective_config(cfg, load_profile("general"))
+                    else:
+                        vision_cfg = publication.published_config(cfg)
+                    vision = Vision.from_config(vision_cfg, client_factory, cfg.prompts_dir)
                     text = (await asyncio.to_thread(preprocess.stamped, source, vision)).strip()
                 except Exception as exc:
                     raise HTTPException(422, f"conversion failed: {exc}") from exc
@@ -514,8 +808,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             return {"doc_slug": slug, "text": f.read_text(encoding="utf-8")}
 
     @api.post("/api/sync/feishu")
-    async def sync_feishu(dry_run: bool = False):
-        return await sync(dry_run)
+    async def sync_feishu(dry_run: bool = False, stage_only: bool = False):
+        return await sync(dry_run, stage_only)
 
     @api.post("/api/webhooks/feishu")
     async def webhook(payload: dict):
@@ -645,8 +939,18 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if name not in prompt_names():
             raise HTTPException(404)
         directory = config().prompts_dir
-        return {"name": name, "content": prompts.load(name, directory), "builtin": prompts.load(name),
-                "overridden": (directory / (name+".md")).exists()}
+        cfg = config()
+        active = publication.active_state(cfg.wiki_dir)
+        # Editing follows the domain in use until a different profile is explicitly published.
+        effective = publication.published_config(cfg) if active else cfg
+        editable = replace(effective, prompt_snapshot=None)
+        resolved = prompts.resolve_prompts(editable, names={name})
+        builtin = prompts.resolve_prompts(replace(editable, prompts_dir=None), names={name})
+        published = active["prompts"].get(name) if active else None
+        from .profiles import digest
+        return {"name": name, "content": resolved.load(name), "builtin": builtin.load(name),
+                "overridden": (directory / (name+".md")).exists(), "origin": resolved.origins[name],
+                "pending": bool(published and published["digest"] != digest(resolved.load(name)))}
 
     @api.put("/api/prompts/{name}")
     async def save_prompt(name: str, body: Prompt):

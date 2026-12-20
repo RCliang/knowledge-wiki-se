@@ -112,7 +112,7 @@ class Pipeline:
         self.cfg = cfg
         self.on_event = on_event
         self.client_factory = client_factory
-        self.prompts_dir = prompts_dir if prompts_dir is not None else (cfg.prompts_dir or prompts.PROMPTS_DIR)
+        self.prompts_dir = prompts_dir if isinstance(prompts_dir, prompts.PromptSet) else prompts.resolve_prompts(cfg, prompts_dir)
         self._clients: dict[tuple[str, str], Any] = {}
 
     @property
@@ -310,7 +310,7 @@ class Pipeline:
 
         system = prompts.fill(
             prompts.load("resolver_system", self.prompts_dir),
-            domain_context=self.cfg.domain_context,
+            domain_context=self.cfg.domain_context + ("\n" + prompts.rules_text(self.cfg.profile_spec) if self.cfg.profile_spec else ""),
             resolve_limit=self.cfg.resolve_limit,
             workspace=prompts.workspace_block(writable=True, concurrent=False, tool_names=WRITER_TOOLS, prompts_dir=self.prompts_dir),
             top_gaps=gaps_block,

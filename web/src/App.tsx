@@ -18,7 +18,7 @@ import {
   ClockIcon,
   Cog6ToothIcon,
 } from '@heroicons/react/24/outline';
-import type { SourceRef } from './api';
+import { api, demoWiki, type SourceRef, type ProfileStatus } from './api';
 import {
   DEFAULT_ROUTE,
   DEFAULT_WIKI_PATH,
@@ -35,6 +35,8 @@ import { ConflictsPage } from './pages/ConflictsPage';
 import { RunsPage } from './pages/RunsPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SetupPage } from './pages/SetupPage';
+import { OverviewPage } from './pages/OverviewPage';
 
 const UI_KEY = 'kwiki.ui';
 
@@ -53,6 +55,9 @@ function lastView(): LastView {
 
 export default function App() {
   const [saved] = useState(lastView);
+  const [bareAddress] = useState(() => !parseRoute(window.location.hash));
+  const [profile, setProfile] = useState<ProfileStatus | null>(null);
+  const [setupRun, setSetupRun] = useState<string | null>(null);
   // Opening the app with no route in its address brings it back where it was left.
   const reopen: Route =
     TABS.includes(saved.tab as TabKey) && saved.tab !== 'wiki'
@@ -150,6 +155,42 @@ export default function App() {
     [go],
   );
   const wikiChanged = useCallback(() => setWikiVersion((version) => version + 1), []);
+  useEffect(() => {
+    let disposed = false;
+    void api.profileStatus().then((current) => {
+      if (disposed) return;
+      setProfile(current);
+      if (wikiVersion === 0 && bareAddress && !current.built) go({ tab: 'setup' }, true);
+      else if (wikiVersion === 0 && bareAddress && current.active && !saved.tab) go({ tab: 'overview' }, true);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, [wikiVersion, bareAddress, go, saved.tab]);
+
+
+  useEffect(() => {
+    if (!setupRun) return;
+    let disposed = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const detail = await api.getRunDetail(setupRun);
+        if (disposed) return;
+        if (detail.status === 'completed') {
+          setSetupRun(null);
+          wikiChanged();
+          if (route.tab === 'runs' && route.param === setupRun) go({ tab: 'overview' });
+          return;
+        }
+        if (['failed', 'cancelled', 'interrupted'].includes(detail.status)) {
+          setSetupRun(null);
+          return;
+        }
+      } catch { /* retry on transient errors */ }
+      if (!disposed) timer = window.setTimeout(poll, 500);
+    };
+    void poll();
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [setupRun, route.tab, route.param, go, wikiChanged]);
 
   return (
     <>
@@ -162,7 +203,7 @@ export default function App() {
             header={
               <SideNavHeading
                 heading="knowledge-wiki"
-                subheading="自部署研发知识库 · Butter"
+                subheading={profile?.active?.title ?? '自托管知识库'}
                 icon={<NavIcon icon={<Icon icon={BookOpenIcon} size="sm" />} />}
               />
             }
@@ -177,6 +218,9 @@ export default function App() {
               </SideNavSection>
             }>
             <SideNavSection title="知识工作台">
+              <SideNavItem label="知识空间" icon={BookOpenIcon} isSelected={tab === 'overview'} onClick={() => selectTab('overview')} />
+              <SideNavItem label={profile?.built ? "领域与结构" : "创建知识库"} icon={SparklesIcon}
+                isSelected={tab === 'setup'} onClick={() => selectTab('setup')} />
               <SideNavItem
                 label="知识库与图谱"
                 icon={BookOpenIcon}
@@ -200,7 +244,7 @@ export default function App() {
             <Divider />
             <SideNavSection title="同步与演进">
               <SideNavItem
-                label="飞书同步与构建"
+                label="语料与构建"
                 icon={CpuChipIcon}
                 isSelected={tab === 'runs'}
                 onClick={() => selectTab('runs')}
@@ -214,6 +258,15 @@ export default function App() {
             </SideNavSection>
           </SideNav>
         }>
+        {tab === 'setup' && <SetupPage onOpenSettings={() => selectTab('settings')}
+          onBrowse={() => profile?.built ? selectTab('wiki') : go({ tab: 'demo', param: DEFAULT_WIKI_PATH })} onOpenRun={(id) => { setSetupRun(id); selectRun(id); }} />}
+        {tab === 'overview' && <OverviewPage version={wikiVersion} onOpen={selectWikiPath}
+          onSetup={() => selectTab('setup')} onBrowse={() => selectTab('wiki')}
+          onConflicts={() => selectTab('conflicts')} />}
+        {tab === 'demo' && <WikiPage library={demoWiki} isDemo selectedPath={route.param ?? DEFAULT_WIKI_PATH}
+          onSelectPath={(path, replace) => go({ tab: 'demo', param: path }, replace)}
+          onOpenSource={(source) => setActiveSource({ ...source, demo: true })}
+          onGoToBuilds={() => selectTab('setup')} wikiVersion={0} />}
         {opened.has('wiki') && (
           <WikiPage
             isHidden={tab !== 'wiki'}

@@ -1,0 +1,20 @@
+schema_version: 1
+id: general
+version: 1
+title: 通用知识
+entity_types:
+  topic: 主题、概念或问题
+  person: 人物
+  organization: 机构或团体
+  work: 作品或资料
+  event: 事件
+  place: 地点
+relations:
+  related_to: {from: [topic], to: [topic, work, event]}
+  created_by: {from: [work], to: [person, organization]}
+rules:
+  - 区分事实、观点、假设与转述，保留陈述者及适用范围。
+  - 没有证据时留空；资料发布日期不能充当事件或生效日期。
+examples:
+  - 哪些资料讨论同一个主题？
+  - 有哪些结论仍缺少证据？

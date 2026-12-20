@@ -65,7 +65,7 @@ async def ask(
     model = cfg.model_for("qa")
     runner = AgentRunner(client_factory(model), model, cfg.limits, transcript_dir=transcript_dir)
     sandbox = Sandbox.of(Mount("wiki", cfg.wiki_dir, writable=False))
-    pdir = prompts_dir if prompts_dir is not None else (cfg.prompts_dir or prompts.PROMPTS_DIR)
+    pdir = prompts_dir if isinstance(prompts_dir, prompts.PromptSet) else prompts.resolve_prompts(cfg, prompts_dir, names={"qa_system", "qa_history"})
     system = prompts.load("qa_system", pdir)
     note = prompts.load_optional("qa_history", pdir) if history else ""
     if note:  # a qa_history.md of one's own, even an empty one, replaces the built-in note

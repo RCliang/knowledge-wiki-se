@@ -11,6 +11,10 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal
 
+import yaml
+
+from .profiles import ProfileSpec, UniqueKeys, load_profile, with_types
+
 ROLES = ("extract", "resolve", "analyze", "organize", "qa", "vision")
 Role = Literal["extract", "resolve", "analyze", "organize", "qa"]
 
@@ -113,6 +117,12 @@ class Config:
     mcp_token: str = ""  # asks, reads and looks
     mcp_operate_token: str = ""  # the same, and starts builds and syncs
     # corpus-specific wording and custom prompt/entity settings
+    profile: str = ""  # absent means legacy engineering behavior
+    profile_version: int = 1
+    profile_spec: ProfileSpec | None = None
+    profile_overrides: dict = field(default_factory=dict)
+    profile_error: str = ""
+    prompt_snapshot: dict | None = None
     prompts_dir: Path | None = None  # optional override dir; missing files fall back to built-in prompts/
     domain_context: str = ""  # e.g. "，面向研发团队的技术文档（PRD/方案设计/接口文档）与会议纪要"
     entity_types: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ENTITY_TYPES))
@@ -170,7 +180,7 @@ class Config:
 
 # --- loading ---------------------------------------------------------------------------------------
 
-_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync"}
+_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync", "profile_spec", "profile_overrides", "profile_error", "prompt_snapshot"}
 
 
 def _coerce(value: str, like):
@@ -185,7 +195,7 @@ def _coerce(value: str, like):
     return value
 
 
-def load_config(path: str | Path | None = None, env: dict | None = None) -> Config:
+def load_config(path: str | Path | None = None, env: dict | None = None, *, allow_invalid_profile=False) -> Config:
     """Build a Config from an optional YAML file and KW_* environment variables.
 
     YAML shape (all keys optional):
@@ -211,11 +221,11 @@ def load_config(path: str | Path | None = None, env: dict | None = None) -> Conf
         pass
 
     data: dict = {}
+    raw_config = ""
     path = path or env.get("KW_CONFIG")
     if path and Path(path).exists():
-        import yaml
-
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        raw_config = Path(path).read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_config) or {}
 
     cfg = Config()
     scalars = {k: v for k, v in data.items() if k in _SCALARS}
@@ -225,10 +235,34 @@ def load_config(path: str | Path | None = None, env: dict | None = None) -> Conf
     for name in _SCALARS:
         env_val = env.get(f"KW_{name.upper()}")
         if env_val is not None:
-            scalars[name] = _coerce(env_val, getattr(cfg, name))
+            if name == "profile_version":
+                # Version validity belongs to the domain parser, including its read-only recovery.
+                scalars[name] = int(env_val) if str(env_val).isdigit() else env_val
+            else:
+                scalars[name] = _coerce(env_val, getattr(cfg, name))
     raw_et = env.get("KW_ENTITY_TYPES") if env.get("KW_ENTITY_TYPES") is not None else data.get("entity_types")
-    if raw_et is not None:
-        scalars["entity_types"] = parse_entity_types(raw_et)
+    try:
+        if scalars.get("profile") and raw_config:
+            yaml.load(raw_config, Loader=UniqueKeys)
+        overrides = {}
+        if raw_et is not None:
+            overrides["entity_types"] = parse_entity_types(raw_et)
+        if "domain_context" in scalars:
+            overrides["domain_context"] = scalars["domain_context"]
+        scalars["profile_overrides"] = overrides
+        if scalars.get("profile"):
+            spec = load_profile(scalars["profile"], scalars.get("profile_version", 1))
+            types = overrides.get("entity_types", spec.entity_types)
+            context = overrides.get("domain_context", spec.domain_context)
+            scalars.update(entity_types=types, domain_context=context, profile_spec=with_types(spec, types, context))
+        elif raw_et is not None:
+            scalars["entity_types"] = overrides["entity_types"]
+    except (ValueError, TypeError, OSError, yaml.YAMLError) as exc:
+        if not allow_invalid_profile:
+            raise
+        scalars["profile_error"] = str(exc)
+        # Keep unrelated settings available so an existing published Wiki can still be read.
+        scalars["profile_version"] = 1
     cfg = replace(cfg, **scalars)
 
     limits = replace(cfg.limits, **(data.get("limits") or {}))

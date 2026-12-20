@@ -73,6 +73,8 @@ export function WikiPage({
   onOpenSource,
   onGoToBuilds,
   wikiVersion,
+  library = api,
+  isDemo = false,
 }: {
   /** Shown as hidden rather than unmounted when another page is open, so nothing here is lost. */
   isHidden?: boolean;
@@ -83,6 +85,8 @@ export function WikiPage({
   onGoToBuilds: () => void;
   /** Changes whenever this app saw the wiki published or rolled back. */
   wikiVersion: number;
+  library?: Pick<typeof api, 'getWikiTree' | 'getWikiRevision' | 'getWikiPage' | 'getWikiGraph' | 'searchWiki'>;
+  isDemo?: boolean;
 }) {
   const showToast = useToast();
   const [tree, setTree] = useState<WikiTree | null>(null);
@@ -109,7 +113,7 @@ export function WikiPage({
   // page as it was, and the page on show is then asked for again only by the new table of contents.
   const loadTree = useCallback(async () => {
     try {
-      const next = await api.getWikiTree();
+      const next = await library.getWikiTree();
       cache.current.pages.clear();
       cache.current.graphs.clear();
       setTreeError(null);
@@ -132,7 +136,7 @@ export function WikiPage({
 
   const checkRevision = useCallback(async () => {
     try {
-      const { revision } = await api.getWikiRevision();
+      const { revision } = await library.getWikiRevision();
       // Once per change: a second signal that arrives while the new wiki is still loading changes nothing.
       if (shownRevision.current !== null && shownRevision.current !== revision && loadingRevision.current !== revision) {
         loadingRevision.current = revision;
@@ -169,7 +173,7 @@ export function WikiPage({
     const now = cache.current;
     if (!now.pages.has(selectedPath)) {
       setFailed(null);
-      api
+      library
         .getWikiPage(selectedPath)
         .then((data) => {
           if (cancelled) return;
@@ -183,7 +187,7 @@ export function WikiPage({
     }
     if (!now.graphs.has(`${selectedPath}|${hops}`)) {
       setGraphPending(true);
-      api
+      library
         .getWikiGraph({ center: selectedPath, hops })
         .then((data) => {
           if (cancelled) return;
@@ -259,7 +263,7 @@ export function WikiPage({
       return;
     }
     try {
-      const result = await api.searchWiki(query);
+      const result = await library.searchWiki(query);
       if (serial === searchSerial.current) setSearch({ query, result });
     } catch (err) {
       if (serial === searchSerial.current)
@@ -347,7 +351,7 @@ export function WikiPage({
   useEffect(() => {
     if (!fullGraphOpen) return;
     let cancelled = false;
-    api
+    library
       .getWikiGraph({ entity_type: entityFilter || undefined })
       .then((g) => {
         if (!cancelled) setFullGraph(g);
@@ -393,7 +397,7 @@ export function WikiPage({
         <LayoutHeader padding={3} hasDivider>
           <HStack hAlign="between" vAlign="center" gap={3}>
             <HStack gap={2} vAlign="center">
-              <Heading level={2}>知识库浏览与图谱</Heading>
+              <Heading level={2}>{isDemo ? "示例知识库 · 只读" : "知识库浏览与图谱"}</Heading>
               {tree && <Badge label={`${tree.count} 页`} variant="yellow" />}
             </HStack>
             <HStack gap={2} vAlign="center">
@@ -609,6 +613,9 @@ export function WikiPage({
       content={
         <LayoutContent padding={5} ref={contentRef}>
           <VStack gap={4} maxWidth={860}>
+            {isDemo && <Banner status="info" title="预构建的研发示例"
+              description="可以直接检索、阅读和查看原文，无需连接模型。"
+              endContent={<Button label="创建自己的知识库" onClick={onGoToBuilds} />} />}
             {treeError && <Banner status="error" title="目录加载失败" description={treeError} />}
             {failed && failed.path === selectedPath && (
               <Banner status="error" title="页面加载失败" description={failed.message} />

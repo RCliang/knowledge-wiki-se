@@ -223,6 +223,7 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                 <Text size="sm" color="secondary">
                   修改并保存后将写入工作区的自定义 prompts 目录，不会破坏项目内置默认模板。
                 </Text>
+                {promptDetail.pending && <Banner status="warning" title="改动待发布" description="当前已发布知识库仍使用对应版本的规则。请在领域与结构中预览并确认变更。" />}
                 <TextArea
                   label={`编辑 ${promptDetail.name}.md`}
                   isLabelHidden

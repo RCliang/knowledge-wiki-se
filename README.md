@@ -5,9 +5,37 @@
 [![OpenAI Compatible](https://img.shields.io/badge/LLM-vLLM%20%7C%20SGLang%20%7C%20Ollama-purple.svg)](#快速开始)
 [![UI: Astryx Butter](https://img.shields.io/badge/Web%20UI-Astryx%20Butter-f5c542.svg)](#web-工作台预览)
 
-> **把杂乱的文档库、PRD、方案设计与会议纪要，一次蒸馏成带出处、留冲突、可追踪演进的本地结构化知识库。**
+> **把散落的文档、笔记、论文与会议记录整理成有出处、有联系、可持续更新的本地知识库。**
 
 本项目是 Anthropic 官方开源 [`claude-quickstarts/managed-agents/knowledge-wiki`](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki) 的**自部署全栈改造版（Self-hosted Edition）**：彻底剥离对 Anthropic Managed Agents（Beta）、云端 Memory Store 与 Dynamic Workflow 的绑定，采用 **本地目录 + Git 快照 + 确定性 `asyncio` 5 阶段流水线 + 任意 OpenAI 兼容自部署模型 + 飞书在线文档增量同步 + Astryx Butter 主题 Web 工作台**，让研发团队在内网也能开箱即用。
+
+---
+
+## 创建适合自己资料的知识库
+
+当前通用化版本提供四种内置领域配置。
+
+| 领域 | 资料和阅读入口 |
+|---|---|
+| 通用知识 | 主题、人物、机构、作品、事件、地点 |
+| 个人阅读 | 作品、作者、评论、笔记 |
+| 学术研究 | 论文、研究者、方法、数据集、研究 |
+| 技术研发 | 系统、服务、接口、决策、团队等 |
+
+使用新的 `config.example.yaml` 时默认选择通用领域。打开真实工作区的 Web 工作台后，可以检测模型、选择领域、上传或同步资料、查看 AI 推荐的类型、关系及依据、调整结构并预览构建。构建成功后可从「知识空间」浏览主要实体，再深入完整知识。创建向导内可直接浏览只读研发 Demo、检索和查看原文。实时问答需要连接模型。
+
+CLI 用户可以在配置中指定 `profile: personal`（或 `general`、`research`、`engineering`）与 `profile_version: 1`，使用原有命令预处理、构建和问答。研发配置示例见 [examples/engineering_config.yaml](examples/engineering_config.yaml)。
+
+已有库未选择领域时保持原有行为。调整已有库的领域或抽取规则需要先预览，再确认发布。
+
+```bash
+python -m kwiki -c config.yaml profile preview --profile research
+python -m kwiki -c config.yaml profile apply --preview-id <预览ID>
+```
+
+若预览列出要移除的旧类型，需先审查影响，再以 `--archive-removed-types` 确认旧页保存在历史 Git 版本中。
+
+领域选择和生效 Prompt 摘要随 Wiki Git 版本保存。详见[通用化方案](docs/通用化改造方案.md)和[实施进度](docs/通用化/实施进度.md)。实体首页编辑、人工保护及多空间仍属于后续阶段。
 
 ---
 

@@ -1,0 +1,19 @@
+schema_version: 1
+id: personal
+version: 1
+title: 个人阅读
+domain_context: "，面向个人阅读、收藏与笔记"
+entity_types:
+  topic: 主题或概念
+  person: 作者、评论者或笔记作者
+  work: 独立作品
+  note: 独立笔记
+relations:
+  comments_on: {from: [note], to: [work, topic]}
+  created_by: {from: [work, note], to: [person]}
+rules:
+  - 区分原作者主张、评论者评价和个人心得，保留发言人。
+  - 未明确修订时并列保留不同日期的记录。
+examples:
+  - 哪几份资料讨论了同一主题？
+  - 作者的观点和我的笔记有什么不同？

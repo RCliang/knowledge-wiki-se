@@ -1,0 +1,20 @@
+{"id": "personal-01", "category": "facts", "question": "谁是《星河练习册》的作者？", "must": ["林舟"], "sources": ["book"], "forbid": [], "offline_answer": "作者是林舟。[source: book]"}
+{"id": "personal-02", "category": "facts", "question": "作者推荐每日练习多久？", "must": ["15 分钟"], "sources": ["book"], "forbid": [], "offline_answer": "林舟建议每日练习 15 分钟。[source: book]"}
+{"id": "personal-03", "category": "facts", "question": "谁写了读后评论？", "must": ["周舟"], "sources": ["review"], "forbid": [], "offline_answer": "评论者是周舟。[source: review]"}
+{"id": "personal-04", "category": "facts", "question": "三月我的计划是什么？", "must": ["20 分钟"], "sources": ["note"], "forbid": [], "offline_answer": "我计划每日练习 20 分钟。[source: note]"}
+{"id": "personal-05", "category": "paraphrase", "question": "这书说每天练多长时间？", "must": ["15 分钟"], "sources": ["book"], "forbid": [], "offline_answer": "作者主张每日练习 15 分钟。[source: book]"}
+{"id": "personal-06", "category": "paraphrase", "question": "谁提倡一周学一回？", "must": ["周舟"], "sources": ["review"], "forbid": [], "offline_answer": "周舟建议每周集中练习一次。[source: review]"}
+{"id": "personal-07", "category": "paraphrase", "question": "我原来每天计划花几分钟？", "must": ["20 分钟"], "sources": ["note"], "forbid": [], "offline_answer": "三月记录是 20 分钟。[source: note]"}
+{"id": "personal-08", "category": "paraphrase", "question": "书的写作者是谁呀？", "must": ["林舟"], "sources": ["book"], "forbid": [], "offline_answer": "林舟是作者。[source: book]"}
+{"id": "personal-09", "category": "cross_document", "question": "作者与评论者主张有什么不同？", "must": ["每日练习", "每周集中"], "sources": ["book", "review"], "forbid": [], "offline_answer": "林舟建议每日练习，周舟建议每周集中练习。[source: book] [source: review]"}
+{"id": "personal-10", "category": "cross_document", "question": "我的计划是书中的原话吗？", "must": ["个人计划", "20 分钟", "15 分钟"], "sources": ["book", "note"], "forbid": [], "offline_answer": "个人计划 20 分钟。作者建议 15 分钟。[source: book] [source: note]"}
+{"id": "personal-11", "category": "cross_document", "question": "我的计划比作者推荐长多少？", "must": ["20 分钟", "15 分钟", "5 分钟"], "sources": ["book", "note"], "forbid": [], "offline_answer": "个人 20 分钟，作者 15 分钟，相差 5 分钟。[source: book] [source: note]"}
+{"id": "personal-12", "category": "time", "question": "书里建议是哪一年写的？", "must": ["2025"], "sources": ["book"], "forbid": [], "offline_answer": "作者建议记录于 2025 年。[source: book]"}
+{"id": "personal-13", "category": "time", "question": "评论与笔记哪一个更晚？", "must": ["2025-02-20", "2025-03-01"], "sources": ["note", "review"], "forbid": [], "offline_answer": "评论于 2025-02-20，笔记于 2025-03-01。[source: note] [source: review]"}
+{"id": "personal-14", "category": "time", "question": "目前原始材料中的学习计划来自何时？", "must": ["2025-03-01"], "sources": ["note"], "forbid": [], "offline_answer": "个人计划来自 2025-03-01。[source: note]"}
+{"id": "personal-15", "category": "scope", "question": "每日与每周练习是同一人的主张吗？", "must": ["林舟", "周舟"], "sources": ["book", "review"], "forbid": [], "offline_answer": "每日为林舟的观点，每周为周舟的评论。[source: book] [source: review]"}
+{"id": "personal-16", "category": "scope", "question": "作者主张和我的实际学习时长能等同吗？", "must": ["建议", "计划"], "sources": ["book", "note"], "forbid": [], "offline_answer": "作者建议 15 分钟，个人计划 20 分钟，未提供实际执行记录。[source: book] [source: note]"}
+{"id": "personal-17", "category": "scope", "question": "周舟是否给出每日 15 分钟的建议？", "must": ["周舟", "每周"], "sources": ["review"], "forbid": [], "offline_answer": "周舟的评论主张每周集中练习。[source: review]"}
+{"id": "personal-18", "category": "unknown", "question": "这本书卖了多少本？", "must": ["知识库中未收录"], "sources": [], "forbid": [], "offline_answer": "知识库中未收录销量。"}
+{"id": "personal-19", "category": "unknown", "question": "我三月实际练习了几天？", "must": ["知识库中未收录"], "sources": [], "forbid": [], "offline_answer": "知识库中未收录执行记录。"}
+{"id": "personal-20", "category": "unknown", "question": "林舟出生于何地？", "must": ["知识库中未收录"], "sources": [], "forbid": [], "offline_answer": "知识库中未收录出生地点。"}

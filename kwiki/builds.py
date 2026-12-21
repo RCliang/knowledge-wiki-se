@@ -10,7 +10,8 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import audit, worktree
+from . import audit, browse, publication, worktree
+from .profiles import ProfileSpec
 from .config import Config
 from .incremental import IncrementalPipeline, doc_changes
 from .pipeline import Pipeline, default_client_factory
@@ -72,14 +73,15 @@ class Builds:
         self._stop = None  # (event loop, task) of the build thread, once it is running
         self._cancel_requested = False
 
-    async def start(self, cfg, mode, *, resume=None, label=None):
+    async def start(self, cfg, mode, *, resume=None, label=None, profile=None, approval=None, requested_run_id=None):
         if self.writer.locked():
             raise ValueError("another write operation is running")
         await self.writer.acquire()
-        return self.start_locked(cfg, mode, resume=resume, label=label)
+        return self.start_locked(cfg, mode, resume=resume, label=label, profile=profile,
+                                 approval=approval, requested_run_id=requested_run_id)
 
-    def start_locked(self, cfg, mode, *, resume=None, label=None):
-        run_id = resume or uuid.uuid4().hex
+    def start_locked(self, cfg, mode, *, resume=None, label=None, profile=None, approval=None, requested_run_id=None):
+        run_id = resume or requested_run_id or uuid.uuid4().hex
         folder = cfg.runs_dir / run_id
         try:
             if resume:
@@ -89,9 +91,15 @@ class Builds:
                 if job.get("pruned"):
                     raise ValueError("run's staging area was cleaned up by runs_retention; start a new build")
             else:
-                folder.mkdir(parents=True)
+                folder.mkdir(parents=True, exist_ok=requested_run_id is not None)
+                if (folder / "job.json").exists():
+                    raise ValueError("run already exists; resume the existing run")
                 job = {"run_id": run_id, "mode": mode, "label": label or "build", "status": "queued",
                        "created_at": _now()}
+            if profile is not None:
+                job["profile_choice"] = profile.payload()
+            if approval is not None:
+                job["approval"] = approval
             # a resumed run keeps its run id; each attempt of it takes the next number, kept
             # with the run — a failure is told per attempt, and never twice for one
             job.update(status="running", error=None, started_at=_now(),
@@ -212,22 +220,51 @@ class Builds:
             with (folder / "events.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps({"t": time.time(), **payload}, ensure_ascii=False) + "\n")
 
+        wiki, run_id = cfg.wiki_dir, job["run_id"]
+        approval = job.get("approval")
+        if approval and not job.get("base") and browse.revision(wiki) != approval["base"]:
+            raise ValueError("approved wiki revision changed; preview again")
+        with self.view_lock:
+            head = audit.initialize(cfg)
+        # The run may have published before its terminal status was recorded.
+        committed_change = worktree.git(wiki, "show", "-s", "--format=%(trailers:key=Kwiki-Change,valueonly)", head)
+        if worktree.corpus_id(wiki) == run_id or committed_change == run_id:
+            job["commit"] = head
+            report = read_json(folder / "report.json", {})
+            write_json(folder / "report.json", {**report, **audit.report_for(audit.current(cfg))})
+            checkout = folder / "stage/wiki"
+            if (checkout / ".git").exists():
+                worktree.git(wiki, "worktree", "remove", str(checkout.resolve()))
+            return
+        if approval and not job.get("base"):
+            job["base"] = head
+            write_json(folder / "job.json", job)
+        previous_profile = publication.active_state(cfg.wiki_dir)
+        chosen = ProfileSpec.model_validate(job["profile_choice"]) if job.get("profile_choice") else None
+        cfg, profile_state = publication.build_profile(cfg, chosen)
+        if profile_state and not cfg.git_snapshots:
+            raise ValueError("published profiles require Git snapshots")
+        inputs_path = folder / "inputs.json"
+        inputs = {"profile": profile_state["fingerprint"] if profile_state else None,
+                  "runtime_digest": publication.runtime_digest(cfg),
+                  "corpus_digest": publication.corpus_digest(cfg)}
+        if approval and (inputs["profile"] != approval["fingerprint"] or
+                         inputs["corpus_digest"] != approval["corpus_digest"] or
+                         inputs["runtime_digest"] != approval["runtime_digest"]):
+            raise ValueError("approved build inputs changed; preview again")
+        recorded = read_json(inputs_path)
+        if profile_state and job.get("prepared") and not recorded:
+            raise ValueError("legacy staged run cannot resume with a profile; restore original configuration or start a new build")
+        if recorded and recorded != inputs:
+            raise ValueError("build inputs changed since staging; restore matching inputs or start a new build")
+        if profile_state:
+            write_json(inputs_path, inputs)
         staged = BuildConfig(**{f.name: getattr(cfg, f.name) for f in fields(Config)
                                 if f.name not in ("workspace", "git_snapshots", "abort_on_analyzer_failure")},
                              workspace=folder / "stage", live_runs=cfg.runs_dir,
                              git_snapshots=False, abort_on_analyzer_failure=True)
-        wiki, run_id = cfg.wiki_dir, job["run_id"]
-        with self.view_lock:
-            head = audit.initialize(cfg)
-        # A crash between the fast-forward and the terminal status write is recoverable.
-        if worktree.corpus_id(wiki) == run_id:
-            job["commit"] = head
-            snap = audit.current(cfg)
-            report = read_json(folder / "report.json", {})
-            write_json(folder / "report.json", {**report, **audit.report_for(snap)})
-            if (staged.wiki_dir / ".git").exists():
-                worktree.git(wiki, "worktree", "remove", str(staged.wiki_dir.resolve()))
-            return
+        if recorded and job.get("prepared") and publication.corpus_digest(staged) != recorded["corpus_digest"]:
+            raise ValueError("staged corpus changed; restore matching snapshot or start a new build")
         previous_id = worktree.corpus_id(wiki, head)
         snapshot = cfg.runs_dir / previous_id / "stage/data_room/docs" if previous_id else None
         previous = snapshot if snapshot is not None and snapshot.is_dir() else None
@@ -240,7 +277,14 @@ class Builds:
             raise ValueError("staging is based on an older wiki commit; start a new build")
         if not job.get("prepared"):
             changes = doc_changes(cfg.docs_dir, previous)
-            if job["mode"] == "incremental" and not any(changes.values()):
+            update = publication.plan_update(previous_profile, profile_state, changes,
+                                             approved=chosen is not None,
+                                             existing=any(path.is_file() for path in wiki.glob("*.md")))
+            if update.mode == "full":
+                job["mode"] = "full"
+            elif update.mode == "metadata" and job["mode"] != "full":
+                job["mode"] = "incremental"
+            if job["mode"] == "incremental" and not any(changes.values()) and update.mode == "skip":
                 # Avoid creating a worktree and copying the corpus on every quiet poll.
                 if previous is None or read_json(previous.parent / "manifest.json", {}) == read_json(cfg.docs_dir.parent / "manifest.json", {}):
                     job["changes"] = changes
@@ -298,14 +342,20 @@ class Builds:
             if self.client_factory is default_client_factory:
                 for client in engine._clients.values():
                     await client.close()
+        publication.publish_state(staged.wiki_dir, profile_state)
         counts = f"+{len(changes['added'])} ~{len(changes['modified'])} -{len(changes['deleted'])}"
         worktree.git(staged.wiki_dir, "add", "-A")
+        metadata_profile_only = (previous_profile != profile_state and not any(changes.values())
+                                 and job["mode"] == "incremental" and previous is not None
+                                 and read_json(previous.parent / "manifest.json", {}) ==
+                                 read_json(staged.docs_dir.parent / "manifest.json", {}))
+        corpus_run = previous_id if metadata_profile_only else run_id
         worktree.git(staged.wiki_dir, "commit", "--allow-empty", "-m", f"{job['label']}: {job['mode']} ({counts})",
-                     "-m", f"Kwiki-Run: {run_id}")
+                     "-m", f"Kwiki-Run: {corpus_run}\nKwiki-Change: {run_id}")
         commit = worktree.git(staged.wiki_dir, "rev-parse", "HEAD")
         # Index the candidate by immutable commit before publishing. Readers follow HEAD only.
         before = audit.current(cfg) if previous_id or any(wiki.rglob("*.md")) else None
-        snap = audit.prepare(cfg, before, "git:" + commit, staged.wiki_dir, staged.docs_dir.parent, run_id)
+        snap = audit.prepare(cfg, before, "git:" + commit, staged.wiki_dir, staged.docs_dir.parent, corpus_run)
         with self.view_lock:
             worktree.publish(wiki, head, commit)
             # the decision history as it stands at the switch: fixed here, read after, so the

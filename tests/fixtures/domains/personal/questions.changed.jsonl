@@ -1,0 +1,5 @@
+{"id": "personal-change-01", "category": "incremental", "question": "我现在每日计划练习多久？", "must": ["10 分钟"], "sources": ["note"], "forbid": [], "offline_answer": "新计划每日 10 分钟。[source: note]"}
+{"id": "personal-change-02", "category": "incremental", "question": "新计划替代的是哪次计划？", "must": ["2025", "三月"], "sources": ["note"], "forbid": [], "offline_answer": "2025 年的新计划替代三月记录。[source: note]"}
+{"id": "personal-change-03", "category": "incremental", "question": "学习计划从多少分钟改了成多少分钟？", "must": ["20 分钟", "10 分钟"], "sources": ["note"], "forbid": [], "offline_answer": "三月 20 分钟，四月更新为 10 分钟。[source: note]"}
+{"id": "personal-change-04", "category": "incremental", "question": "书的原作者也修改建议了吗？", "must": ["15 分钟", "个人"], "sources": ["book", "note"], "forbid": [], "offline_answer": "原作者建议 15 分钟，个人计划发生变化。[source: book][source: note]"}
+{"id": "personal-change-05", "category": "incremental", "question": "评论者的集中练习建议改变了吗？", "must": ["每周", "周舟"], "sources": ["review"], "forbid": [], "offline_answer": "周舟仍主张每周集中练习。[source: review]"}

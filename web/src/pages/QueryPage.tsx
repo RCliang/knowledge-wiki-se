@@ -118,9 +118,9 @@ const STATUS_LABELS: Record<Status, string> = {
 };
 
 const STARTER_PROMPTS = [
-  '当前知识库里有哪些核心系统、服务和关键冲突（CONFLICT）？',
-  'escalations.md 中优先级最高的风险项有哪些？',
-  '请汇总目前还未解决的待澄清问题（open_questions）。',
+  '这份知识库覆盖哪些主要主题？',
+  '哪些资料存在不同说法？',
+  '目前有哪些问题仍缺少依据？',
 ];
 
 export function QueryPage({
@@ -144,6 +144,13 @@ export function QueryPage({
   const [ready, setReady] = useState(false);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const [starterPrompts, setStarterPrompts] = useState(STARTER_PROMPTS);
+  useEffect(() => {
+    if (!isHidden) void api.profileStatus().then((status) => {
+      const examples = status.active?.examples ?? status.configured?.examples;
+      setStarterPrompts(examples?.length ? examples : STARTER_PROMPTS);
+    }).catch(() => {});
+  }, [isHidden]);
   const key = useRef('kwiki.qa.default');
   // True when the Feishu bot is answering: the same questions can be asked there.
   const [fromFeishu, setFromFeishu] = useState(false);
@@ -356,7 +363,7 @@ export function QueryPage({
                   description={`提问时先按问题的用词在知识库里检索，命中的原句作为候选；问答 Agent 仅使用 list_dir / read_file / grep_search 在本地稳定快照里阅读核实，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。可以追问，对话会保存在本浏览器中。${fromFeishu ? '也可以在飞书里私聊机器人提问。' : ''}`}
                 />
                 <HStack gap={2} wrap="wrap" hAlign="center">
-                  {STARTER_PROMPTS.map((sp) => (
+                  {starterPrompts.map((sp) => (
                     <Button key={sp} label={sp} variant="secondary" size="sm" onClick={() => ask(sp)} />
                   ))}
                 </HStack>
@@ -563,7 +570,7 @@ export function QueryPage({
               <TextArea
                 label="输入问题"
                 isLabelHidden
-                placeholder="输入你的技术问题，可以追问（例如：订单服务的幂等策略和关单超时是否存在冲突？）"
+                placeholder="输入关于资料的问题，可以继续追问"
                 value={input}
                 onChange={setInput}
                 rows={2}

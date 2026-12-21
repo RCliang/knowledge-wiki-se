@@ -1,0 +1,2 @@
+entities: [work, person, note]
+must_preserve: [作者观点, 评论者观点, 个人计划]

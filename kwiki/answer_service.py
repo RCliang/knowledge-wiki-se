@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Literal
 
-from . import audit, browse, query
+from . import audit, browse, prompts, publication, query
 from .builds import Builds
 from .config import Config
 from .pipeline import default_client_factory
@@ -112,11 +112,17 @@ class AnswerService:
 
                 def pin():
                     with self._builds.view_lock:
+                        pinned_cfg = replace(publication.published_config(cfg), workspace=Path(tmp))
+                        pinned_prompts = prompts.resolve_prompts(pinned_cfg, names={"qa_system", "qa_history"})
                         pinned = audit.pin_view(cfg, snapshot.wiki_dir, self._decisions(cfg, request))
                         room = self._published_room(cfg)
                         rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                        return self._references(room), rid, pinned
-                refs, rid, pinned = await asyncio.to_thread(pin)
+                        return self._references(room), rid, pinned, pinned_cfg, pinned_prompts
+                try:
+                    refs, rid, pinned, snapshot, pinned_prompts = await asyncio.to_thread(pin)
+                except ValueError as exc:
+                    yield {"type": "error", "error": str(exc)}
+                    return
                 # The question's words are looked up in the wiki before the model is asked, off this
                 # loop. The index is kept from question to question, and built again only when what
                 # is published has changed.
@@ -151,7 +157,7 @@ class AnswerService:
                             event["decisions"] = [d for d in pinned.decisions if on.intersection(d["paths"])]
                         queue.put_nowait(event)
                     try:
-                        await query.ask(question, snapshot, client_factory=self._client_factory, on_event=emit,
+                        await query.ask(question, snapshot, client_factory=self._client_factory, prompts_dir=pinned_prompts, on_event=emit,
                                         history=history, stream=cfg.qa_stream, leads=leads)
                     except Exception as exc:
                         emit({"type": "error", "error": str(exc)})

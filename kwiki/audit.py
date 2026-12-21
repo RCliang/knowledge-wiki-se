@@ -219,12 +219,12 @@ def index_path(cfg, revision):
     return cfg.workspace / "audit/revisions" / (digest(revision) + ".json")
 
 
-def current(cfg, files=None, room=None):
-    revision = browse.revision(cfg.wiki_dir)
+def current(cfg, files=None, room=None, *, revision=None):
+    revision = revision or browse.revision(cfg.wiki_dir)
     cached = read_json(index_path(cfg, revision))
     if cached:
         return cached
-    rid = worktree.corpus_id(cfg.wiki_dir) if revision.startswith("git:") else None
+    rid = worktree.corpus_id(cfg.wiki_dir, revision[4:]) if revision.startswith("git:") else None
     room = room or room_for(cfg, rid)
     files = files if files is not None else lint.load_wiki(cfg.wiki_dir)
     previous, rollback = None, False
@@ -389,13 +389,13 @@ def _carried(issue) -> dict:
     return carried
 
 
-def pin_view(cfg, destination, history=None) -> Pinned:
+def pin_view(cfg, destination, history=None, *, pages=None, revision=None) -> Pinned:
     """Pins the wiki as one answer will see it: the pages written out with the settled decisions
     applied, and the versions and issues that went with them."""
     if not cfg.wiki_dir.is_dir():
         raise FileNotFoundError(f"wiki directory does not exist: {cfg.wiki_dir}")
-    pages = lint.load_wiki(cfg.wiki_dir)
-    snap = current(cfg, pages)
+    pages = lint.load_wiki(cfg.wiki_dir) if pages is None else pages
+    snap = current(cfg, pages, revision=revision)
     state = view(snap, events(cfg) if history is None else history)
     pages = annotate(pages, state)
     destination.mkdir(parents=True, exist_ok=True)

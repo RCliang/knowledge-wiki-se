@@ -1,0 +1,23 @@
+schema_version: 1
+id: research
+version: 1
+title: 学术研究
+domain_context: "，面向论文、研究报告与实验记录"
+entity_types:
+  topic: 研究主题或理论
+  paper: 论文或研究报告
+  person: 研究者
+  method: 研究方法
+  dataset: 数据集
+  study: 独立研究
+relations:
+  authored_by: {from: [paper, study], to: [person]}
+  uses_method: {from: [paper, study], to: [method]}
+  uses_dataset: {from: [paper, study], to: [dataset]}
+rules:
+  - 保留样本、方法、观察周期、指标、原单位、不确定性和局限。
+  - 区分不同研究条件与真正矛盾，不能把相关性推断为因果。
+  - 同名作者需要身份依据，明确勘误才能替代原值。
+examples:
+  - 这些研究采用了哪些方法？
+  - 两项研究的结论是否可以直接比较？

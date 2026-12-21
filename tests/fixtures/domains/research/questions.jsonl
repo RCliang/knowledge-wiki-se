@@ -1,0 +1,20 @@
+{"id": "research-01", "category": "facts", "question": "研究 A 有多少受试者？", "must": ["20 人"], "sources": ["study-a"], "forbid": [], "offline_answer": "研究 A 有成人 20 人。[source: study-a]"}
+{"id": "research-02", "category": "facts", "question": "研究 B 的样本量？", "must": ["40 人"], "sources": ["study-b"], "forbid": [], "offline_answer": "研究 B 有儿童 40 人。[source: study-b]"}
+{"id": "research-03", "category": "facts", "question": "研究 A 的观察周期？", "must": ["4 周"], "sources": ["study-a"], "forbid": [], "offline_answer": "观察周期 4 周。[source: study-a]"}
+{"id": "research-04", "category": "facts", "question": "研究 B 观察的结果？", "must": ["下降 1 分"], "sources": ["study-b"], "forbid": [], "offline_answer": "测验得分平均下降 1 分。[source: study-b]"}
+{"id": "research-05", "category": "paraphrase", "question": "哪篇看的是小朋友？", "must": ["儿童"], "sources": ["study-b"], "forbid": [], "offline_answer": "研究 B 观察儿童。[source: study-b]"}
+{"id": "research-06", "category": "paraphrase", "question": "成人那组多久？", "must": ["4 周"], "sources": ["study-a"], "forbid": [], "offline_answer": "成人组观察 4 周。[source: study-a]"}
+{"id": "research-07", "category": "paraphrase", "question": "东校那位做了哪个研究？", "must": ["研究 A"], "sources": ["study-a"], "forbid": [], "offline_answer": "东校陈一进行了研究 A。[source: study-a]"}
+{"id": "research-08", "category": "paraphrase", "question": "哪篇分数上升？", "must": ["增加 2 分"], "sources": ["study-a"], "forbid": [], "offline_answer": "研究 A 平均增加 2 分。[source: study-a]"}
+{"id": "research-09", "category": "cross_document", "question": "比较两篇样本规模。", "must": ["20 人", "40 人"], "sources": ["study-a", "study-b"], "forbid": [], "offline_answer": "研究 A 20 人，研究 B 40 人。[source: study-a] [source: study-b]"}
+{"id": "research-10", "category": "cross_document", "question": "比较两篇观察周期。", "must": ["4 周", "8 周"], "sources": ["study-a", "study-b"], "forbid": [], "offline_answer": "研究 A 4 周，研究 B 8 周。[source: study-a] [source: study-b]"}
+{"id": "research-11", "category": "cross_document", "question": "两名陈一分别属于哪里？", "must": ["东校", "西校"], "sources": ["study-a", "study-b"], "forbid": [], "offline_answer": "A 作者陈一为东校，B 作者陈一为西校。[source: study-a] [source: study-b]"}
+{"id": "research-12", "category": "time", "question": "A 初始记录的结果是多少？", "must": ["增加 2 分"], "sources": ["study-a"], "forbid": [], "offline_answer": "初始记录为平均增加 2 分。[source: study-a]"}
+{"id": "research-13", "category": "time", "question": "第一组观察持续时间多长？", "must": ["4 周"], "sources": ["study-a"], "forbid": [], "offline_answer": "原文周期为 4 周。[source: study-a]"}
+{"id": "research-14", "category": "time", "question": "B 的观察有多长？", "must": ["8 周"], "sources": ["study-b"], "forbid": [], "offline_answer": "原文周期为 8 周。[source: study-b]"}
+{"id": "research-15", "category": "scope", "question": "研究结果能直接算成同一人群的冲突吗？", "must": ["成人", "儿童", "不同"], "sources": ["study-a", "study-b"], "forbid": [], "offline_answer": "成人与儿童属于不同人群。[source: study-a] [source: study-b]"}
+{"id": "research-16", "category": "scope", "question": "A 证明了因果关系吗？", "must": ["不能推断因果"], "sources": ["study-a"], "forbid": [], "offline_answer": "观察研究不能推断因果。[source: study-a]"}
+{"id": "research-17", "category": "scope", "question": "两个陈一可以直接合并成一人吗？", "must": ["东校", "西校"], "sources": ["study-a", "study-b"], "forbid": [], "offline_answer": "东校和西校的身份不同，缺少同一人的依据。[source: study-a] [source: study-b]"}
+{"id": "research-18", "category": "unknown", "question": "研究 A 发表在哪个期刊？", "must": ["知识库中未收录"], "sources": [], "forbid": [], "offline_answer": "知识库中未收录期刊。"}
+{"id": "research-19", "category": "unknown", "question": "儿童组使用了什么药物？", "must": ["知识库中未收录"], "sources": [], "forbid": [], "offline_answer": "知识库中未收录药物信息。"}
+{"id": "research-20", "category": "unknown", "question": "是否提供参与者的年龄均值？", "must": ["知识库中未收录"], "sources": [], "forbid": [], "offline_answer": "知识库中未收录年龄均值。"}

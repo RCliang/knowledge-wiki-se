@@ -91,7 +91,7 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
     setTyped(null);
     setCurrent(0);
     api
-      .getSourceDoc(opened.doc_slug, opened.run_id)
+      .getSourceDoc(opened.doc_slug, opened.run_id, opened.demo)
       .then((res) => {
         if (!cancelled) setText(res.text);
       })

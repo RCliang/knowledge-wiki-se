@@ -15,6 +15,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt fastapi uvicorn[standard] httpx pydantic python-multipart
 COPY kwiki/ ./kwiki/
 COPY prompts/ ./prompts/
+COPY profiles/ ./profiles/
 COPY examples/ ./examples/
 COPY config.example.yaml ./config.example.yaml
 COPY --from=web-builder /app/web/dist ./web/dist

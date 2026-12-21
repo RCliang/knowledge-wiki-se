@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
 [![OpenAI Compatible](https://img.shields.io/badge/LLM-vLLM%20%7C%20SGLang%20%7C%20Ollama-purple.svg)](#接入自己的语料与自部署模型)
 
-**自部署的研发知识库。评审前检查新文档，发布后追踪跨文档冲突，问答时查到团队最后的决定。**
+> **把散落的文档、笔记、论文与会议记录整理成有出处、有联系、可持续更新的本地知识库。**
 
 [快速开始](#快速开始) · [冲突审计与决策演进](#跨文档冲突审计与决策演进) · [接入自己的知识库](#接入自己的语料与自部署模型) · [团队部署](#裁决权限与备份) · [MCP](#7-用-mcp-接入)
 
@@ -13,6 +13,32 @@
 ![示例体检报告。左侧草稿写选填，右侧技术方案要求必传。下方另列关单时间争议和符合评审决议的缓存方案。](assets/screenshot-diff-audit.png)
 
 同一份草稿里还有两句话。把关单时间定为 **20 分钟**，会给已有的 30 分钟与 15 分钟之争引入第三种取值。采用 **Redis Cluster（16 分片）** 则符合架构评审决议。点选任一行，就能查看对应的原文依据。
+
+## 创建适合自己资料的知识库
+
+当前通用化版本提供四种内置领域配置。
+
+| 领域 | 资料和阅读入口 |
+|---|---|
+| 通用知识 | 主题、人物、机构、作品、事件、地点 |
+| 个人阅读 | 作品、作者、评论、笔记 |
+| 学术研究 | 论文、研究者、方法、数据集、研究 |
+| 技术研发 | 系统、服务、接口、决策、团队等 |
+
+使用新的 `config.example.yaml` 时默认选择通用领域。打开真实工作区的 Web 工作台后，可以检测模型、选择领域、上传或同步资料、查看 AI 推荐的类型、关系及依据、调整结构并预览构建。构建成功后可从「知识空间」浏览主要实体，再深入完整知识。创建向导内可直接浏览只读研发 Demo、检索和查看原文。实时问答需要连接模型。
+
+CLI 用户可以在配置中指定 `profile: personal`（或 `general`、`research`、`engineering`）与 `profile_version: 1`，使用原有命令预处理、构建和问答。研发配置示例见 [examples/engineering_config.yaml](examples/engineering_config.yaml)。
+
+已有库未选择领域时保持原有行为。调整已有库的领域或抽取规则需要先预览，再确认发布。
+
+```bash
+python -m kwiki -c config.yaml profile preview --profile research
+python -m kwiki -c config.yaml profile apply --preview-id <预览ID>
+```
+
+若预览列出要移除的旧类型，需先审查影响，再以 `--archive-removed-types` 确认旧页保存在历史 Git 版本中。
+
+领域选择和生效 Prompt 摘要随 Wiki Git 版本保存。详见[通用化方案](docs/通用化改造方案.md)和[实施进度](docs/通用化/实施进度.md)。实体首页编辑、人工保护及多空间仍属于后续阶段。
 
 ## 快速开始
 

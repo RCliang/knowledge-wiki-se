@@ -1,0 +1,45 @@
+schema_version: 1
+id: engineering
+version: 1
+title: 技术研发
+domain_context: ，面向研发团队的技术文档及会议纪要
+entity_types:
+  system: 完整业务系统或子平台
+  service: 独立部署的后端服务/微服务
+  module: 服务内部核心模块或组件
+  feature: 业务功能/需求特性
+  api: 对外或跨服务核心接口
+  data_model: 核心数据表、消息结构或领域模型
+  decision: 重要架构或方案决策（ADR）
+  team: 研发/产品/运维团队
+  person: 负责人/Owner
+  milestone: 关键版本或上线里程碑
+relations:
+  contains:
+    from:
+    - system
+    - service
+    to:
+    - service
+    - module
+    - feature
+  calls:
+    from:
+    - service
+    to:
+    - service
+    - api
+  maintained_by:
+    from:
+    - system
+    - service
+    - module
+    to:
+    - person
+    - team
+rules:
+- 保留接口路径、字段、错误码、配置、版本号和指标原单位。
+- 区分需求、草案、评审决策、实施与实际生产证据。
+examples:
+- 这个系统依赖哪些服务？
+- 哪些技术口径尚待确认？

@@ -35,6 +35,7 @@ export interface SourceRef {
   /** The sentence of the wiki that cites the document, when one was clicked: the viewer looks for the
    * passage it was written from. */
   quote?: string;
+  demo?: boolean;
   source_line?: number;
   approximate?: boolean;
   value?: string;
@@ -238,6 +239,7 @@ export interface RunDetail extends RunSummary {
 }
 
 export interface PromptDetail {
+  pending?: boolean;
   name: string;
   content: string;
   builtin: string;
@@ -420,7 +422,83 @@ async function consumeSSE(
   }
 }
 
+export interface DomainProfile {
+  schema_version: 1;
+  id: string;
+  version: number;
+  title: string;
+  domain_context: string;
+  entity_types: Record<string, string>;
+  relations: Record<string, { from: string[]; to: string[] }>;
+  rules: string[];
+  templates: Record<string, string>;
+  examples: string[];
+}
+export interface ProfileDraft {
+  draft_id: string;
+  revision: number;
+  profile: DomainProfile;
+  proposal?: { sampled: string[]; evidence: {kind: 'type' | 'relation'; id: string; name: string; doc_slug: string; quote: string}[] };
+  discovery?: { job_id: string; status: string; error?: string };
+}
+export interface ProfileStatus {
+  built: boolean;
+  active: DomainProfile | null;
+  configured: DomainProfile | null;
+  draft: ProfileDraft | null;
+  revision: string;
+  read_only_config: boolean;
+  configuration_error?: string | null;
+}
+export interface ProfilePreview {
+  preview_id: string;
+  documents: number;
+  estimated_input_tokens: number;
+  affected_pages: number;
+  removed_types: string[];
+  blockers: string[];
+  mode: string;
+}
+export interface SpaceOverview {
+  revision: string;
+  entries: WikiTreePage[];
+  groups: { type: string; count: number }[];
+  entity_count: number;
+  conflict_mentions: number;
+  open_questions: string[];
+  latest_change?: {sha: string; date: string; subject: string} | null;
+}
+const jsonBody = (method: string, body: unknown): RequestInit => ({
+  method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+});
+
 export const api = {
+  profiles: () => request<DomainProfile[]>('/api/profiles'),
+  profileStatus: () => request<ProfileStatus>('/api/profile'),
+  overview: () => request<SpaceOverview>('/api/overview'),
+  getSetupModel: () => request<{base_url: string; model: string}>('/api/setup/model'),
+  saveSetupModel: (base_url: string, model: string, api_key?: string) =>
+    request<{base_url: string; model: string}>('/api/setup/model', jsonBody('POST', {base_url, model, api_key})),
+  checkModel: () => request<{model?: string; text: string; tools: string; vision?: string; streaming?: string; error?: string}>(
+    '/api/setup/check', { method: 'POST' }),
+  createDraft: (profile_id: string, version: number) =>
+    request<ProfileDraft>('/api/profile/drafts', jsonBody('POST', {profile_id, version})),
+  updateDraft: (draft: ProfileDraft, profile: DomainProfile) =>
+    request<ProfileDraft>(`/api/profile/drafts/${draft.draft_id}`, jsonBody('PUT', {revision: draft.revision, profile})),
+  getDraft: (id: string) => request<ProfileDraft>(`/api/profile/drafts/${id}`),
+  discover: (draft: ProfileDraft, selected_docs: string[]) =>
+    request<{job_id: string; status: string}>(`/api/profile/drafts/${draft.draft_id}/discover`, jsonBody('POST', {revision: draft.revision, selected_docs})),
+  cancelDiscovery: (draft: ProfileDraft) =>
+    request<ProfileDraft>(`/api/profile/drafts/${draft.draft_id}/discover/cancel`, jsonBody('POST', {revision: draft.revision})),
+  resetDiscovery: (draft: ProfileDraft) =>
+    request<ProfileDraft>(`/api/profile/drafts/${draft.draft_id}/discover/reset`, jsonBody('POST', {revision: draft.revision})),
+  previewProfile: (draft: ProfileDraft) =>
+    request<ProfilePreview>(`/api/profile/drafts/${draft.draft_id}/preview`, jsonBody('POST', {revision: draft.revision})),
+  applyProfile: (draft: ProfileDraft, preview: ProfilePreview) =>
+    request<{run_id: string}>(`/api/profile/drafts/${draft.draft_id}/apply`, jsonBody('POST',
+      {revision: draft.revision, preview_id: preview.preview_id, idempotency_key: preview.preview_id, archive_removed_types: preview.removed_types.length > 0})),
+
+
   getWikiTree: () => request<WikiTree>('/api/wiki/tree'),
 
   getWikiRevision: () => request<{ revision: string }>('/api/wiki/revision'),
@@ -495,14 +573,14 @@ export const api = {
 
   getBot: () => request<BotState>('/api/bot'),
 
-  getSourceDoc: (slug: string, runId?: string | null) => {
+  getSourceDoc: (slug: string, runId?: string | null, demo = false) => {
     const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
-    return request<{ doc_slug: string; text: string }>(`/api/docs/${encodeURIComponent(slug)}${qs}`);
+    return request<{ doc_slug: string; text: string }>(`/api/${demo ? "demo/" : ""}docs/${encodeURIComponent(slug)}${qs}`);
   },
 
-  syncFeishu: (dryRun = false) =>
+  syncFeishu: (dryRun = false, stageOnly = false) =>
     request<{ dry_run: boolean; added?: string[]; modified?: string[]; deleted?: string[]; run_id?: string }>(
-      `/api/sync/feishu?dry_run=${dryRun ? 'true' : 'false'}`,
+      `/api/sync/feishu?dry_run=${dryRun ? 'true' : 'false'}&stage_only=${stageOnly}`,
       { method: 'POST' },
     ),
 
@@ -624,4 +702,19 @@ export const api = {
         body: JSON.stringify(form),
       },
     ),
+};
+
+
+export const demoWiki: Pick<typeof api, 'getWikiTree' | 'getWikiRevision' | 'getWikiPage' | 'getWikiGraph' | 'searchWiki'> = {
+  getWikiTree: () => request<WikiTree>('/api/demo/wiki/tree'),
+  getWikiRevision: () => request<{ revision: string }>('/api/demo/wiki/revision'),
+  getWikiPage: (path) => request<WikiPageData>(`/api/demo/wiki/page/${path.split('/').map(encodeURIComponent).join('/')}`),
+  getWikiGraph: (params) => {
+    const query = new URLSearchParams();
+    if (params?.entity_type) query.set('entity_type', params.entity_type);
+    if (params?.center) query.set('center', params.center);
+    if (params?.hops !== undefined) query.set('hops', String(params.hops));
+    return request<WikiGraph>(`/api/demo/wiki/graph?${query}`);
+  },
+  searchWiki: (q) => request<SearchResult>(`/api/demo/wiki/search?q=${encodeURIComponent(q)}`),
 };

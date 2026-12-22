@@ -1,44 +1,55 @@
 import type { RunSummary, StreamEvent } from './api';
+import { currentLocale, lookup, translate, type Locale } from './i18n/core';
+import { formatDuration } from './i18n/format';
 
-/** The stages a build goes through, in order: as the service names them, and as a reader knows them. */
-export const STAGES = [
-  { key: 'extract', name: '文档提取' },
-  { key: 'resolve', name: '缺口补全' },
-  { key: 'analyze', name: '核验分析' },
-  { key: 'organize', name: '全局整理' },
-  { key: 'finalize', name: '体检发布' },
-] as const;
+/** The stages a build goes through, in order: as the service names them. What a reader knows them
+ * by is a message under `build.stage`. */
+export const STAGES = ['extract', 'resolve', 'analyze', 'organize', 'finalize'] as const;
+export type StageKey = (typeof STAGES)[number];
 
-const stageNames: Record<string, string> = Object.fromEntries(STAGES.map((stage) => [stage.key, stage.name]));
+type StageMessage = `build.stage.${StageKey}`;
 
-export function stageName(stage: string): string {
-  return stageNames[stage] ?? stage;
+function isStage(stage: string): stage is StageKey {
+  return (STAGES as readonly string[]).includes(stage);
+}
+
+export function stageName(stage: string, locale: Locale = currentLocale()): string {
+  return isStage(stage) ? translate(locale, `build.stage.${stage}` as StageMessage) : stage;
+}
+
+/** The word for what a stage counts — batches, or tasks — in the number before it. */
+export function unitName(kind: 'batch' | 'task', count: number, locale: Locale = currentLocale()): string {
+  return lookup(locale, `build.unit.${kind}`, { n: count }) ?? kind;
 }
 
 /** A batch goes by its number, and the resolver and the organizer, each the one task of its stage, by
  * the stage's name. Anything else goes by what the service calls it. */
-export function taskName(stage: string, task: string): string {
+export function taskName(stage: string, task: string, locale: Locale = currentLocale()): string {
   const batch = /^(?:batch|b)[-_]?(\d+)$/i.exec(task);
-  if (batch) return `第 ${Number(batch[1])} 批`;
-  return task === 'resolver' || task === 'organizer' ? stageName(stage) : task;
+  if (batch) return translate(locale, 'build.task.batch', { n: Number(batch[1]) });
+  return task === 'resolver' || task === 'organizer' ? stageName(stage, locale) : task;
 }
 
 /** One line for a tool call: what it did, and where. */
-export function callText(tool: string, args: unknown): string {
+export function callText(tool: string, args: unknown, locale: Locale = currentLocale()): string {
   const named = (args ?? {}) as Record<string, unknown>;
   const path = typeof named.path === 'string' ? named.path : '';
-  if (args === null || args === undefined) return `${tool}（参数不是合法的 JSON）`;
+  if (args === null || args === undefined) return translate(locale, 'build.call.invalidArgs', { tool });
   switch (tool) {
     case 'read_file':
-      return `读 ${path}`;
+      return translate(locale, 'build.call.read', { path });
     case 'write_file':
-      return `写 ${path}`;
+      return translate(locale, 'build.call.write', { path });
     case 'patch_file':
-      return `改 ${path}`;
+      return translate(locale, 'build.call.patch', { path });
     case 'list_dir':
-      return `列出 ${path || '.'}`;
-    case 'grep_search':
-      return `搜「${String(named.pattern ?? '')}」${path ? `（${path}）` : ''}`;
+      return translate(locale, 'build.call.list', { path: path || '.' });
+    case 'grep_search': {
+      const pattern = String(named.pattern ?? '');
+      return path
+        ? translate(locale, 'build.call.grepIn', { pattern, path })
+        : translate(locale, 'build.call.grep', { pattern });
+    }
     default:
       return `${tool} ${path || JSON.stringify(named)}`;
   }
@@ -90,18 +101,10 @@ export interface Timeline {
 const pad = (value: number) => String(value).padStart(2, '0');
 
 /** A length of time as a reader would say it. */
-export function span(seconds: number): string {
-  const whole = Math.max(0, Math.round(seconds));
-  if (whole === 0) return '不到 1 秒';
-  if (whole < 60) return `${whole} 秒`;
-  const minutes = Math.floor(whole / 60);
-  const rest = whole % 60;
-  if (minutes < 60) return rest ? `${minutes} 分 ${pad(rest)} 秒` : `${minutes} 分`;
-  const hours = Math.floor(minutes / 60);
-  return minutes % 60 ? `${hours} 小时 ${minutes % 60} 分` : `${hours} 小时`;
-}
+export const span = (seconds: number, locale: Locale = currentLocale()): string => formatDuration(seconds, locale);
 
-export const LEFT_UNFINISHED = '运行结束时这一批还没有完成';
+/** What the tool-call step limit left: the text of a task that was still going when the run ended. */
+export const LEFT_UNFINISHED = translate('zh', 'build.unfinished');
 
 /** What a task did step by step. A long run writes more events than there is room for, and this is
  * what gives way first: which stage was reached and how each task ended stay, so the progress and
@@ -123,8 +126,8 @@ export function kept(
 /** The events of a run, put in order of stage and task: what each task did, how long it took, and
  * whether it counts. A task that is between attempts, or whose last attempt did not count, is `failed`
  * until an attempt of it ends well. A run that stops leaves the task it was on without an end: with
- * `ended`, that task is marked as not finished. */
-export function timeline(events: StreamEvent[], ended = false): Timeline {
+ * `ended`, that task is marked as not finished. What things are called is said in `locale`. */
+export function timeline(events: StreamEvent[], ended = false, locale: Locale = currentLocale()): Timeline {
   const stages: StageView[] = [];
   const byStage = new Map<string, StageView>();
   const tasks = new Map<string, TaskView>();
@@ -137,7 +140,7 @@ export function timeline(events: StreamEvent[], ended = false): Timeline {
     if (!key) return undefined;
     let stage = byStage.get(key);
     if (!stage) {
-      stage = { key, name: stageName(key), reached: false, tasks: [], done: 0, failed: 0 };
+      stage = { key, name: stageName(key, locale), reached: false, tasks: [], done: 0, failed: 0 };
       byStage.set(key, stage);
       stages.push(stage);
     }
@@ -149,7 +152,7 @@ export function timeline(events: StreamEvent[], ended = false): Timeline {
     const key = `${stage.key}/${String(event.task ?? '')}`;
     let task = tasks.get(key);
     if (!task) {
-      task = { key, stage: stage.key, name: taskName(stage.key, String(event.task ?? '')), status: 'running', attempts: 0, calls: [] };
+      task = { key, stage: stage.key, name: taskName(stage.key, String(event.task ?? ''), locale), status: 'running', attempts: 0, calls: [] };
       tasks.set(key, task);
       stage.tasks.push(task);
     }
@@ -180,12 +183,14 @@ export function timeline(events: StreamEvent[], ended = false): Timeline {
       }
       const failed = Boolean(event.reason) || (typeof event.status === 'string' && event.status !== 'ok');
       task.status = failed ? 'failed' : 'done';
-      task.error = failed ? String(event.reason || event.error || event.status || '没有完成') : undefined;
+      task.error = failed
+        ? String(event.reason || event.error || event.status || translate(locale, 'common.status.notDone'))
+        : undefined;
     } else if (event.type === 'tool_call') {
       const task = taskOf(event);
       if (!task) continue;
       const tool = String(event.tool ?? '');
-      task.calls.push({ step: Number(event.step), tool, text: callText(tool, event.args), args: event.args });
+      task.calls.push({ step: Number(event.step), tool, text: callText(tool, event.args, locale), args: event.args });
     } else if (event.type === 'tool_result') {
       const task = taskOf(event);
       if (!task) continue;
@@ -197,10 +202,11 @@ export function timeline(events: StreamEvent[], ended = false): Timeline {
     }
   }
   if (ended) {
+    const unfinished = translate(locale, 'build.unfinished');
     for (const task of tasks.values()) {
       if (task.status === 'running') {
         task.status = 'failed';
-        task.error = LEFT_UNFINISHED;
+        task.error = unfinished;
       }
     }
   }
@@ -230,64 +236,90 @@ export interface Progress {
   line: string;
 }
 
-const ENDED: Record<string, string> = { failed: '失败', cancelled: '已取消', interrupted: '已中断' };
+const endedWord = (status: string, locale: Locale): string | undefined => {
+  const key = `build.ended.${status}` as 'build.ended.failed' | 'build.ended.cancelled' | 'build.ended.interrupted';
+  return status === 'failed' || status === 'cancelled' || status === 'interrupted' ? translate(locale, key) : undefined;
+};
 
-export function progress(view: Timeline, batches: string[] | undefined, status: string): Progress {
+/** The statuses that end a run before it is done. */
+export const ENDED_STATUSES = ['failed', 'cancelled', 'interrupted'] as const;
+
+export function progress(view: Timeline, batches: string[] | undefined, status: string,
+                         locale: Locale = currentLocale()): Progress {
   const finished = view.stages.reduce((sum, stage) => sum + stage.done, 0);
-  const stage = view.current ? STAGES.findIndex((s) => s.key === view.current) : -1;
+  const stage = view.current ? STAGES.indexOf(view.current as StageKey) : -1;
   const expected = batches ? batches.length * 2 + 2 : null;
-  const ended = ENDED[status];
+  const ended = endedWord(status, locale);
   if (status === 'completed') {
     return {
       stage, finished, expected,
-      line: view.stages.length ? `${view.stages.length} 个阶段都已完成，共 ${finished} 个任务` : '已完成',
+      line: view.stages.length
+        ? translate(locale, 'build.progress.allDone', {
+            stages: translate(locale, 'build.progress.stageCount', { n: view.stages.length }),
+            tasks: translate(locale, 'build.progress.taskCount', { n: finished }),
+          })
+        : translate(locale, 'build.progress.completed'),
     };
   }
   if (stage < 0) {
-    return { stage, finished, expected, line: ended ? `还没有进入第一个阶段就${ended}` : '正在准备' };
+    return {
+      stage, finished, expected,
+      line: ended ? translate(locale, 'build.progress.endedBeforeFirstStage', { ended }) : translate(locale, 'build.progress.preparing'),
+    };
   }
   const here = view.stages.find((s) => s.key === view.current);
-  const count = expectedTasks(view.current ?? '', batches);
-  // The two stages that read the documents count batches, even when there is one of them.
-  const unit = count !== null && (view.current === 'extract' || view.current === 'analyze') ? '批' : '个任务';
-  let line = `${stageName(view.current ?? '')}：`;
-  if (count === null) line += `进行中，已完成 ${here?.done ?? 0} ${unit}`;
-  else if (count === 0) line += '检查知识库并发布';
-  else line += `${here?.done ?? 0} / ${count} ${unit}完成`;
-  if (here?.failed) line += `，${here.failed} ${unit}没有完成`;
-  return { stage, finished, expected, line: `第 ${stage + 1} / ${STAGES.length} 阶段 · ${line}${ended ? `（${ended}）` : ''}` };
+  const current = view.current ?? '';
+  const count = expectedTasks(current, batches);
+  // The two stages that read the documents count batches, even when there is one of them; until
+  // the run has cut them, what is counted are tasks.
+  const byBatch = count !== null && (current === 'extract' || current === 'analyze');
+  const unit = (n: number) => unitName(byBatch ? 'batch' : 'task', n, locale);
+  let line = translate(locale, 'build.progress.current', { stage: stageName(current, locale) });
+  const done = here?.done ?? 0;
+  if (count === null) line += translate(locale, 'build.progress.inProgress', { done, unit: unit(done) });
+  else if (count === 0) line += translate(locale, 'build.progress.checkingAndPublishing');
+  else line += translate(locale, 'build.progress.doneOfCount', { done, count, unit: unit(count) });
+  if (here?.failed) line += translate(locale, 'build.progress.someFailed', { failed: here.failed, unit: unit(here.failed) });
+  const said = translate(locale, 'build.progress.stageOf', { n: stage + 1, total: STAGES.length, line });
+  return { stage, finished, expected, line: ended ? translate(locale, 'build.progress.withEnded', { line: said, ended }) : said };
 }
 
 /** How a run was started, as a reader would say it. */
-export function kindOf(run: Pick<RunSummary, 'mode' | 'label'>): string {
-  if (run.mode === 'full') return '全量构建';
-  if (run.mode === 'organize') return '定时整理';
-  if (run.label?.startsWith('sync')) return '飞书同步';
-  return '增量构建';
+export function kindOf(run: Pick<RunSummary, 'mode' | 'label'>, locale: Locale = currentLocale()): string {
+  const kind = run.mode === 'full' ? 'full' : run.mode === 'organize' ? 'organize' : run.label?.startsWith('sync') ? 'sync' : 'incremental';
+  return translate(locale, `build.kind.${kind}` as 'build.kind.full' | 'build.kind.organize' | 'build.kind.sync' | 'build.kind.incremental');
 }
 
 /** When something happened: the time of day if it was today, else the day. */
-export function moment(iso: string, now = new Date()): string {
+export function moment(iso: string, now = new Date(), locale: Locale = currentLocale()): string {
   const at = new Date(iso);
   if (Number.isNaN(at.getTime())) return iso;
-  return at.toDateString() === now.toDateString()
-    ? `${pad(at.getHours())}:${pad(at.getMinutes())}`
-    : `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+  const tag = locale === 'zh' ? 'zh-CN' : 'en-US';
+  if (at.toDateString() === now.toDateString()) {
+    return locale === 'zh'
+      ? `${pad(at.getHours())}:${pad(at.getMinutes())}`
+      : at.toLocaleTimeString(tag, { hour: 'numeric', minute: '2-digit' });
+  }
+  return locale === 'zh'
+    ? `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`
+    : at.toLocaleDateString(tag, {
+        month: 'short', day: 'numeric', ...(at.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+      });
 }
 
 /** How long a run took, or has been going if it has not ended. */
-export function howLong(started?: string, finished?: string | null, now = Date.now()): string {
+export function howLong(started?: string, finished?: string | null, now = Date.now(), locale: Locale = currentLocale()): string {
   if (!started) return '';
   const from = new Date(started).getTime();
   const to = finished ? new Date(finished).getTime() : now;
   if (Number.isNaN(from) || Number.isNaN(to)) return '';
-  return span((to - from) / 1000);
+  return span((to - from) / 1000, locale);
 }
 
 /** What a run took in, changed and cleared, the way its commit message says it. */
-export function changeText(run: Pick<RunSummary, 'changes'>): string {
+export function changeText(run: Pick<RunSummary, 'changes'>, locale: Locale = currentLocale()): string {
   const { added = [], modified = [], deleted = [] } = run.changes ?? {};
-  if (!added.length && !modified.length && !deleted.length) return '无变动';
+  if (!added.length && !modified.length && !deleted.length) return translate(locale, 'build.change.none');
   return `+${added.length} ~${modified.length} -${deleted.length}`;
 }
 

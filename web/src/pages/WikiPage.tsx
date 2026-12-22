@@ -34,22 +34,17 @@ import {
   type SearchResult,
   type SourceRef,
   type WikiGraph,
+  type WikiLibrary,
   type WikiPageData,
   type WikiTree,
 } from '../api';
+import { DEMO_SAMPLES, type DemoSample } from '../route';
+import { useI18n } from '../i18n';
 import { WikiMarkdown, type PageFocus } from '../components/WikiMarkdown';
 import { MiniGraph } from '../components/MiniGraph';
 import { citationQuote } from '../locate';
 import { FULL_GRAPH_MAX, findPages, hub, neighbourhood } from '../graph';
 import { groupHits, markTerms, termsOf } from '../search';
-
-const GROUP_LABELS: Record<string, string> = {
-  root: '根目录导航',
-  entities: '核心实体 (entities)',
-  relations: '关系映射 (relations)',
-  metrics: '指标与基线 (metrics)',
-  open_questions: '待澄清问题 (open_questions)',
-};
 
 /** Pages opened before keep what was loaded for them, the most recent this many. */
 const KEPT_PAGES = 60;
@@ -75,6 +70,8 @@ export function WikiPage({
   wikiVersion,
   library = api,
   isDemo = false,
+  sample,
+  onOpenOtherSample,
 }: {
   /** Shown as hidden rather than unmounted when another page is open, so nothing here is lost. */
   isHidden?: boolean;
@@ -85,10 +82,18 @@ export function WikiPage({
   onGoToBuilds: () => void;
   /** Changes whenever this app saw the wiki published or rolled back. */
   wikiVersion: number;
-  library?: Pick<typeof api, 'getWikiTree' | 'getWikiRevision' | 'getWikiPage' | 'getWikiGraph' | 'searchWiki'>;
+  library?: WikiLibrary;
   isDemo?: boolean;
+  /** Which pre-built sample the demo page shows. */
+  sample?: DemoSample;
+  /** Given when another pre-built sample can be opened in place of this one. */
+  onOpenOtherSample?: (sample: DemoSample) => void;
 }) {
   const showToast = useToast();
+  const { t, locale, describeError } = useI18n();
+  // The sample the demo page offers instead of the one on show, when it can offer one.
+  const otherSample: DemoSample | null =
+    onOpenOtherSample && sample ? (DEMO_SAMPLES.find((one) => one !== sample) ?? null) : null;
   const [tree, setTree] = useState<WikiTree | null>(null);
   const [treeError, setTreeError] = useState<string | null>(null);
   const [page, setPage] = useState<WikiPageData | null>(null);
@@ -119,10 +124,10 @@ export function WikiPage({
       setTreeError(null);
       setTree(next);
     } catch (err) {
-      setTreeError(err instanceof Error ? err.message : String(err));
+      setTreeError(describeError(err));
       loadingRevision.current = null; // let the next check ask for the tree again
     }
-  }, []);
+  }, [describeError]);
 
   // Loaded once, and again on Refresh. It is also read again when the wiki turned out to have changed.
   useEffect(() => {
@@ -182,7 +187,7 @@ export function WikiPage({
           setPage(data);
         })
         .catch((err: Error) => {
-          if (!cancelled) setFailed({ path: selectedPath, message: err.message });
+          if (!cancelled) setFailed({ path: selectedPath, message: describeError(err) });
         });
     }
     if (!now.graphs.has(`${selectedPath}|${hops}`)) {
@@ -213,10 +218,10 @@ export function WikiPage({
     if (isHidden || !tree || paths.length === 0 || known) return;
     const preferred = paths.includes('_index.md') ? '_index.md' : paths[0];
     onSelectPath(preferred, true);
-    if (seenPage.current) showToast({ body: `「${selectedPath}」不在知识库里，已打开 ${preferred}` });
+    if (seenPage.current) showToast({ body: t('app.missingPage', { path: selectedPath, opened: preferred }) });
     // showToast only reports, and would re-run this on every render if it were listed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isHidden, tree, paths, known, selectedPath, onSelectPath]);
+  }, [isHidden, tree, paths, known, selectedPath, onSelectPath, t]);
 
   const cachedPage = known ? cache.current.pages.get(selectedPath) : undefined;
   const shown = cachedPage ?? page;
@@ -266,10 +271,9 @@ export function WikiPage({
       const result = await library.searchWiki(query);
       if (serial === searchSerial.current) setSearch({ query, result });
     } catch (err) {
-      if (serial === searchSerial.current)
-        setSearch({ query, error: err instanceof Error ? err.message : String(err) });
+      if (serial === searchSerial.current) setSearch({ query, error: describeError(err) });
     }
-  }, []);
+  }, [describeError]);
 
   // Searched as the reader types, after a short pause. Enter searches at once.
   useEffect(() => {
@@ -314,9 +318,14 @@ export function WikiPage({
         allPages.find((p) => p.path === entityPath) ??
         allPages.find((p) => p.slug === slug || p.path === slug || p.path === `${slug}.md`);
       if (match) onSelectPath(match.path);
-      else showToast({ body: `知识库里还没有「${slug}」这个页面` });
+      else
+        showToast({
+          body: t('wiki.toast.pageMissing', {
+            slug: `${t('common.misc.quoteOpen')}${slug}${t('common.misc.quoteClose')}`,
+          }),
+        });
     },
-    [allPages, onSelectPath],
+    [allPages, onSelectPath, t, locale],
   );
 
   const filteredGroups = useMemo(() => {
@@ -381,9 +390,21 @@ export function WikiPage({
   const pageMatches = findPages(allPages, graphQuery, 8);
 
   const openFixed = (path: string, label: string) => {
-    if (tree && !paths.includes(path)) showToast({ body: `${label}还没有生成` });
+    if (tree && !paths.includes(path)) showToast({ body: t('wiki.toast.notGenerated', { page: label }) });
     else onSelectPath(path);
   };
+
+  // The names the table of contents gives its groups, in the language on show.
+  const groupLabels = useMemo<Record<string, string>>(
+    () => ({
+      root: t('wiki.toc.group.root'),
+      entities: t('wiki.toc.group.entities'),
+      relations: t('wiki.toc.group.relations'),
+      metrics: t('wiki.toc.group.metrics'),
+      open_questions: t('wiki.toc.group.openQuestions'),
+    }),
+    [t, locale],
+  );
 
   const empty = tree !== null && tree.count === 0;
 
@@ -397,26 +418,28 @@ export function WikiPage({
         <LayoutHeader padding={3} hasDivider>
           <HStack hAlign="between" vAlign="center" gap={3}>
             <HStack gap={2} vAlign="center">
-              <Heading level={2}>{isDemo ? "示例知识库 · 只读" : "知识库浏览与图谱"}</Heading>
-              {tree && <Badge label={`${tree.count} 页`} variant="yellow" />}
+              <Heading level={2}>
+                {isDemo && sample ? t(`wiki.demo.title.${sample}`) : t('wiki.header.title')}
+              </Heading>
+              {tree && <Badge label={t('common.count.pages', { n: tree.count })} variant="yellow" />}
             </HStack>
             <HStack gap={2} vAlign="center">
               <Button
-                label="总目录 (_index)"
+                label={t('wiki.toc.indexButton')}
                 variant={selectedPath === '_index.md' ? 'primary' : 'secondary'}
                 size="sm"
                 icon={<Icon icon={BookOpenIcon} size="sm" />}
-                onClick={() => openFixed('_index.md', '总目录')}
+                onClick={() => openFixed('_index.md', t('wiki.toc.index'))}
               />
               <Button
-                label="风险清单 (escalations)"
+                label={t('wiki.toc.escalationsButton')}
                 variant={selectedPath === 'escalations.md' ? 'primary' : 'secondary'}
                 size="sm"
                 icon={<Icon icon={ExclamationTriangleIcon} size="sm" />}
-                onClick={() => openFixed('escalations.md', '风险清单')}
+                onClick={() => openFixed('escalations.md', t('wiki.toc.escalations'))}
               />
               <Button
-                label="刷新"
+                label={t('common.action.refresh')}
                 variant="ghost"
                 size="sm"
                 icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -427,12 +450,12 @@ export function WikiPage({
         </LayoutHeader>
       }
       start={
-        <LayoutPanel width={280} hasDivider padding={3} label="知识库目录">
+        <LayoutPanel width={280} hasDivider padding={3} label={t('wiki.toc.panelTitle')}>
           <VStack gap={3}>
             <TextInput
-              label="检索知识库"
+              label={t('wiki.search.label')}
               isLabelHidden
-              placeholder="按标题、别名或正文检索..."
+              placeholder={t('wiki.search.placeholder')}
               value={searchQuery}
               onChange={setSearchQuery}
               onEnter={() => {
@@ -447,27 +470,25 @@ export function WikiPage({
               <VStack gap={2}>
                 <HStack hAlign="between" vAlign="center">
                   <Text type="label" weight="semibold" size="sm">
-                    搜索结果
+                    {t('wiki.search.results')}
                   </Text>
                   {search.result && <Badge label={search.result.pages.length} variant="neutral" />}
                 </HStack>
                 {search.error && (
                   <Banner
                     status="error"
-                    title="搜索失败"
+                    title={t('wiki.search.failed')}
                     description={search.error}
                     isDismissable
                     onDismiss={() => setSearch(null)}
                   />
                 )}
                 {search.result && search.result.pages.length === 0 && (
-                  <Text size="sm" color="secondary">
-                    没有找到「{search.query}」。
-                  </Text>
+                  <Text size="sm" color="secondary">{t('wiki.search.noMatches', { query: search.query })}</Text>
                 )}
                 {search.result && search.result.truncated && (
                   <Text size="sm" color="secondary">
-                    命中较多，只列出前 {search.result.hits.length} 行。
+                    {t('wiki.search.truncated', { n: search.result.hits.length })}
                   </Text>
                 )}
                 {groups.map((group) => (
@@ -497,7 +518,7 @@ export function WikiPage({
                               )}
                             </Text>
                           }
-                          description={`第 ${hit.line} 行`}
+                          description={t('common.misc.line', { n: hit.line })}
                           onClick={() => openHit(hit)}
                         />
                       ))}
@@ -507,7 +528,7 @@ export function WikiPage({
                 {others.length > 0 && (
                   <VStack gap={1}>
                     <Text size="sm" color="secondary">
-                      名称或路径匹配
+                      {t('wiki.search.nameMatches')}
                     </Text>
                     {others.map((path) => (
                       <Button
@@ -526,7 +547,7 @@ export function WikiPage({
             {search === null && entityTypes.length > 0 && (
               <HStack gap={1} wrap="wrap">
                 <Button
-                  label="全部"
+                  label={t('wiki.filter.all')}
                   size="sm"
                   variant={entityFilter === '' ? 'primary' : 'ghost'}
                   onClick={() => setEntityFilter('')}
@@ -542,7 +563,7 @@ export function WikiPage({
                 ))}
                 {entityTypes.length > 6 && (
                   <Button
-                    label={showAllTypes ? '收起' : `+${entityTypes.length - 6} 类型`}
+                    label={showAllTypes ? t('common.action.collapse') : t('wiki.filter.more', { n: entityTypes.length - 6 })}
                     size="sm"
                     variant="secondary"
                     onClick={() => setShowAllTypes((v) => !v)}
@@ -553,21 +574,21 @@ export function WikiPage({
             {search === null && <Divider />}
             {tree === null && !treeError && (
               <HStack hAlign="center" padding={4}>
-                <Spinner size="sm" label="加载目录..." />
+                <Spinner size="sm" label={t('wiki.toc.loading')} />
               </HStack>
             )}
             {tree === null && treeError && (
               <VStack gap={2}>
                 <Text size="sm" color="secondary">
-                  目录加载失败：{treeError}
+                  {t('wiki.toc.loadFailedWithReason', { error: treeError })}
                 </Text>
-                <Button label="重试" size="sm" variant="secondary" onClick={loadTree} />
+                <Button label={t('common.action.retry')} size="sm" variant="secondary" onClick={loadTree} />
               </VStack>
             )}
             {empty && (
               <EmptyState
-                title="目录为空"
-                description="构建完成后，知识库的目录会显示在这里。"
+                title={t('wiki.toc.emptyTitle')}
+                description={t('wiki.toc.emptyBody')}
                 isCompact
               />
             )}
@@ -580,7 +601,7 @@ export function WikiPage({
                   trigger={
                     <HStack gap={1.5} vAlign="center">
                       <Text type="label" weight="semibold" size="sm">
-                        {GROUP_LABELS[group.name] || group.name}
+                        {groupLabels[group.name] || group.name}
                       </Text>
                       <Badge label={group.pages.length} variant="neutral" />
                     </HStack>
@@ -602,8 +623,8 @@ export function WikiPage({
               ))}
             {search === null && !empty && tree !== null && filteredGroups.length === 0 && (
               <EmptyState
-                title="没有匹配的页面"
-                description="清空类型筛选可以恢复目录。"
+                title={t('wiki.filter.noMatchesTitle')}
+                description={t('wiki.filter.noMatchesBody')}
                 isCompact
               />
             )}
@@ -613,29 +634,47 @@ export function WikiPage({
       content={
         <LayoutContent padding={5} ref={contentRef}>
           <VStack gap={4} maxWidth={860}>
-            {isDemo && <Banner status="info" title="预构建的研发示例"
-              description="可以直接检索、阅读和查看原文，无需连接模型。"
-              endContent={<Button label="创建自己的知识库" onClick={onGoToBuilds} />} />}
-            {treeError && <Banner status="error" title="目录加载失败" description={treeError} />}
-            {failed && failed.path === selectedPath && (
-              <Banner status="error" title="页面加载失败" description={failed.message} />
+            {isDemo && (
+              <VStack gap={3}>
+                <Banner
+                  status="info"
+                  title={sample ? t(`wiki.demo.banner.title.${sample}`) : ''}
+                  description={sample ? t(`wiki.demo.banner.body.${sample}`) : ''}
+                />
+                {/* The ways out of the sample stand under the banner: on its coloured ground the
+                    buttons' own colours do not read. */}
+                <HStack gap={2} vAlign="center">
+                  <Button label={t('wiki.demo.createOwn')} onClick={onGoToBuilds} />
+                  {otherSample && onOpenOtherSample && (
+                    <Button
+                      label={t('wiki.demo.openOther', { sample: t(`wiki.demo.sample.${otherSample}`) })}
+                      variant="ghost"
+                      onClick={() => onOpenOtherSample(otherSample)}
+                    />
+                  )}
+                </HStack>
+              </VStack>
             )}
-            {stale && <ProgressBar label="正在读取页面" isIndeterminate isLabelHidden />}
+            {treeError && <Banner status="error" title={t('wiki.toc.loadFailed')} description={treeError} />}
+            {failed && failed.path === selectedPath && (
+              <Banner status="error" title={t('wiki.page.loadFailed')} description={failed.message} />
+            )}
+            {stale && <ProgressBar label={t('wiki.page.loading')} isIndeterminate isLabelHidden />}
 
             {tree === null && !treeError && (
               <HStack hAlign="center" padding={6}>
-                <Spinner label="正在读取知识库..." />
+                <Spinner label={t('wiki.page.loadingWiki')} />
               </HStack>
             )}
 
             {empty && (
               <EmptyState
                 icon={<Icon icon={BookOpenIcon} size="lg" />}
-                title="还没有知识库"
-                description="先上传文档并构建一次，目录和页面就会出现在这里。用命令行的话，依次执行 python -m kwiki preprocess 和 python -m kwiki build。"
+                title={t('wiki.empty.title')}
+                description={t('wiki.empty.body')}
                 actions={
                   <Button
-                    label="去上传文档并构建"
+                    label={t('wiki.empty.action')}
                     variant="primary"
                     icon={<Icon icon={CpuChipIcon} size="sm" />}
                     onClick={onGoToBuilds}
@@ -646,7 +685,7 @@ export function WikiPage({
 
             {known && !shown && failed?.path !== selectedPath && (
               <HStack hAlign="center" padding={6}>
-                <Spinner label="正在读取页面..." />
+                <Spinner label={t('wiki.page.loadingPage')} />
               </HStack>
             )}
 
@@ -660,7 +699,7 @@ export function WikiPage({
                         {entityType && <Badge label={entityType} variant="blue" />}
                         <Badge label={shown.path} variant="neutral" />
                         {shown.conflicts.length > 0 && (
-                          <Badge label={`${shown.conflicts.length} 处冲突`} variant="warning" />
+                          <Badge label={t('common.count.conflicts', { n: shown.conflicts.length })} variant="warning" />
                         )}
                       </HStack>
                     </HStack>
@@ -670,7 +709,7 @@ export function WikiPage({
                     {aliases.length > 0 && (
                       <HStack gap={1} wrap="wrap" vAlign="center">
                         <Text size="sm" color="secondary">
-                          别名：
+                          {t('wiki.page.aliases')}
                         </Text>
                         {aliases.map((a) => (
                           <Badge key={a} label={a} variant="neutral" />
@@ -693,21 +732,21 @@ export function WikiPage({
         </LayoutContent>
       }
       end={
-        <LayoutPanel width={320} hasDivider padding={3} label="关系图谱与溯源">
+        <LayoutPanel width={320} hasDivider padding={3} label={t('wiki.graph.panelTitle')}>
           <VStack gap={3}>
             <HStack hAlign="between" vAlign="center">
               <Text type="label" weight="semibold" size="sm">
-                局部拓扑深度
+                {t('wiki.graph.depth')}
               </Text>
               <HStack gap={1}>
                 <Button
-                  label="1 跳"
+                  label={t('wiki.graph.hops', { n: 1 })}
                   size="sm"
                   variant={hops === 1 ? 'primary' : 'secondary'}
                   onClick={() => setHops(1)}
                 />
                 <Button
-                  label="2 跳"
+                  label={t('wiki.graph.hops', { n: 2 })}
                   size="sm"
                   variant={hops === 2 ? 'primary' : 'secondary'}
                   onClick={() => setHops(2)}
@@ -717,7 +756,7 @@ export function WikiPage({
 
             {graphPending && cachedGraph === undefined && known ? (
               <HStack hAlign="center" padding={6}>
-                <Spinner size="sm" label="正在加载图谱..." />
+                <Spinner size="sm" label={t('wiki.graph.loading')} />
               </HStack>
             ) : (
               <MiniGraph
@@ -736,13 +775,13 @@ export function WikiPage({
                     <VStack gap={2}>
                       <HStack hAlign="between" vAlign="center">
                         <Text type="label" weight="semibold" size="sm">
-                          引用源文档
+                          {t('wiki.sources.title')}
                         </Text>
                         <Badge label={shown.sources.length} variant="blue" />
                       </HStack>
                       {shown.sources.length === 0 && (
                         <Text size="sm" color="secondary">
-                          本页暂无 `[source:]` 引用。
+                          {t('wiki.sources.none')}
                         </Text>
                       )}
                       {shown.sources.map((src) => (
@@ -756,13 +795,18 @@ export function WikiPage({
                               icon={<Icon icon={DocumentTextIcon} size="sm" />}
                               onClick={() =>
                                 // The viewer is pointed at the first place this page cites the document.
-                                onOpenSource({ ...src, quote: citationQuote(shown.markdown, src.doc_slug) })
+                                onOpenSource({
+                                  ...src,
+                                  quote: citationQuote(shown.markdown, src.doc_slug),
+                                  // A source read on a sample stays on that sample.
+                                  sample,
+                                })
                               }
                             />
                           </StackItem>
                           {src.url && (
                             <Button
-                              label="飞书原文"
+                              label={t('common.provider.feishuSource')}
                               isIconOnly
                               variant="ghost"
                               size="sm"
@@ -781,13 +825,13 @@ export function WikiPage({
                     <VStack gap={2}>
                       <HStack hAlign="between" vAlign="center">
                         <Text type="label" weight="semibold" size="sm">
-                          反向链接 (Backlinks)
+                          {t('wiki.backlinks.title')}
                         </Text>
                         <Badge label={shown.backlinks.length} variant="neutral" />
                       </HStack>
                       {shown.backlinks.length === 0 ? (
                         <Text size="sm" color="secondary">
-                          暂无其他页面链接到本页。
+                          {t('wiki.backlinks.none')}
                         </Text>
                       ) : (
                         <HStack gap={1} wrap="wrap">
@@ -815,18 +859,18 @@ export function WikiPage({
       isOpen={fullGraphOpen}
       onOpenChange={setFullGraphOpen}
       width={760}
-      label="全局知识图谱">
+      label={t('wiki.graph.fullTitle')}>
       <Layout
         height="fill"
         header={
           <DrawerHeader
-            title="全局知识图谱"
-            subtitle={entityFilter ? `当前按类型筛选：${entityFilter}` : '搜索一个节点，看它周围的关系'}
+            title={t('wiki.graph.fullTitle')}
+            subtitle={entityFilter ? t('wiki.graph.filteredSubtitle', { type: entityFilter }) : t('wiki.graph.searchSubtitle')}
             hasDivider
             onOpenChange={setFullGraphOpen}
             endContent={
               <Button
-                label="打开此页"
+                label={t('wiki.graph.openPage')}
                 variant="secondary"
                 size="sm"
                 isDisabled={centre === null}
@@ -844,8 +888,8 @@ export function WikiPage({
               <HStack gap={2} wrap="wrap" vAlign="end">
                 <StackItem size="fill">
                   <TextInput
-                    label="搜索节点"
-                    placeholder="按别名、描述或 slug 搜索..."
+                    label={t('wiki.graph.searchNode')}
+                    placeholder={t('wiki.graph.searchPlaceholder')}
                     value={graphQuery}
                     onChange={setGraphQuery}
                     startIcon={<Icon icon={MagnifyingGlassIcon} size="sm" />}
@@ -857,7 +901,7 @@ export function WikiPage({
                   {[1, 2, 3].map((n) => (
                     <Button
                       key={n}
-                      label={`${n} 跳`}
+                      label={t('wiki.graph.hops', { n })}
                       size="sm"
                       variant={graphHops === n ? 'primary' : 'secondary'}
                       onClick={() => setGraphHops(n)}
@@ -869,7 +913,7 @@ export function WikiPage({
               {graphQuery.trim() !== '' &&
                 (pageMatches.length === 0 ? (
                   <Text size="sm" color="secondary">
-                    没有匹配的节点。
+                    {t('wiki.graph.noNodeMatches')}
                   </Text>
                 ) : (
                   <List density="compact">
@@ -878,7 +922,7 @@ export function WikiPage({
                         key={p.path}
                         label={p.slug}
                         // What a reader knows the page by: its aliases, then what it says it is about.
-                        description={[...p.aliases, p.description].filter(Boolean).join(' · ') || p.path}
+                        description={[...p.aliases, p.description].filter(Boolean).join(t('common.misc.pairSeparator')) || p.path}
                         endContent={p.entity_type ? <Badge label={p.entity_type} variant="yellow" /> : undefined}
                         onClick={() => {
                           setGraphFocus(p.path);
@@ -892,11 +936,11 @@ export function WikiPage({
               {around && (
                 <VStack gap={1}>
                   <Text size="sm" color="secondary">
-                    {`以「${titleOf(centre ?? '')}」为中心，显示 ${around.nodes.length} / 共 ${around.total} 个节点`}
+                    {t('wiki.graph.centreInfo', { centre: titleOf(centre ?? ''), shown: around.nodes.length, total: around.total })}
                   </Text>
                   {around.total > around.nodes.length && (
                     <Text size="sm" color="secondary">
-                      按距离取了最近的 {around.nodes.length} 个；减少跳数可以看全。
+                      {t('wiki.graph.truncatedInfo', { n: around.nodes.length })}
                     </Text>
                   )}
                 </VStack>
@@ -907,7 +951,7 @@ export function WikiPage({
                 centerId={centre ?? undefined}
                 maxNodes={FULL_GRAPH_MAX}
                 height={480}
-                title="局部拓扑"
+                title={t('wiki.graph.localTitle')}
                 onSelectNode={setGraphFocus}
               />
             </VStack>

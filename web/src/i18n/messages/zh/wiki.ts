@@ -1,0 +1,113 @@
+/** 知识库浏览与图谱（#/wiki、#/demo）、Markdown 渲染与关系图的文案。 */
+export const wiki = {
+  header: {
+    title: '知识库浏览与图谱',
+  },
+  toc: {
+    panelTitle: '知识库目录',
+    indexButton: '总目录 (_index)',
+    escalationsButton: '风险清单 (escalations)',
+    index: '总目录',
+    escalations: '风险清单',
+    loading: '加载目录...',
+    loadFailed: '目录加载失败',
+    loadFailedWithReason: '目录加载失败：{error}',
+    emptyTitle: '目录为空',
+    emptyBody: '构建完成后，知识库的目录会显示在这里。',
+    group: {
+      root: '根目录导航',
+      entities: '核心实体 (entities)',
+      relations: '关系映射 (relations)',
+      metrics: '指标与基线 (metrics)',
+      openQuestions: '待澄清问题 (open_questions)',
+    },
+  },
+  search: {
+    label: '检索知识库',
+    placeholder: '按标题、别名或正文检索...',
+    results: '搜索结果',
+    failed: '搜索失败',
+    noMatches: '没有找到「{query}」。',
+    truncated: '命中较多，只列出前 {n} 行。',
+    nameMatches: '名称或路径匹配',
+  },
+  filter: {
+    all: '全部',
+    more: '+{n} 类型',
+    noMatchesTitle: '没有匹配的页面',
+    noMatchesBody: '清空类型筛选可以恢复目录。',
+  },
+  page: {
+    loading: '正在读取页面',
+    loadingWiki: '正在读取知识库...',
+    loadingPage: '正在读取页面...',
+    loadFailed: '页面加载失败',
+    aliases: '别名：',
+  },
+  empty: {
+    title: '还没有知识库',
+    body: '先上传文档并构建一次，目录和页面就会出现在这里。用命令行的话，依次执行 python -m kwiki preprocess 和 python -m kwiki build。',
+    action: '去上传文档并构建',
+  },
+  sources: {
+    title: '引用源文档',
+    none: '本页暂无 `[source:]` 引用。',
+  },
+  backlinks: {
+    title: '反向链接 (Backlinks)',
+    none: '暂无其他页面链接到本页。',
+  },
+  graph: {
+    panelTitle: '关系图谱与溯源',
+    depth: '局部拓扑深度',
+    hops: '{n} 跳',
+    loading: '正在加载图谱...',
+    localTitle: '局部拓扑',
+    defaultTitle: '关系图谱',
+    emptyTitle: '暂无图谱节点',
+    emptyBody: '当前页面没有关联的双向链接。',
+    zoomIn: '放大',
+    zoomOut: '缩小',
+    zoomReset: '重置缩放',
+    expandFull: '全屏图谱',
+    ariaLabel: 'Wiki 节点关系图谱',
+    fullTitle: '全局知识图谱',
+    filteredSubtitle: '当前按类型筛选：{type}',
+    searchSubtitle: '搜索一个节点，看它周围的关系',
+    searchNode: '搜索节点',
+    searchPlaceholder: '按别名、描述或 slug 搜索...',
+    openPage: '打开此页',
+    noNodeMatches: '没有匹配的节点。',
+    centreInfo: '以「{centre}」为中心，显示 {shown} / 共 {total} 个节点',
+    truncatedInfo: '按距离取了最近的 {n} 个；减少跳数可以看全。',
+  },
+  conflict: {
+    bannerTitle: '跨文档口径冲突（CONFLICT）',
+  },
+  demo: {
+    title: {
+      engineering: '示例知识库 · 只读',
+      reading: '示例知识库 · 只读',
+    },
+    banner: {
+      title: {
+        engineering: '预构建的研发示例',
+        reading: '预构建的阅读笔记示例',
+      },
+      body: {
+        engineering: '可以直接检索、阅读和查看原文，无需连接模型。',
+        reading: '由一本书、一篇书评和读者的读书笔记构建而成，可以直接检索、阅读和查看原文，无需连接模型。',
+      },
+    },
+    createOwn: '创建自己的知识库',
+    openOther: '打开{sample}',
+    sample: {
+      engineering: '研发冲突审计示例',
+      reading: '英文阅读笔记示例',
+    },
+  },
+  toast: {
+    pageMissing: '知识库里还没有{slug}这个页面',
+    notGenerated: '{page}还没有生成',
+  },
+} as const;

@@ -62,7 +62,7 @@ qa_history_chars: 20000     # 带上的历史总字符上限，超出时从最�
 qa_retrieve: true           # 提问前先按问题的用词在 wiki/ 里检索，命中的原句作为候选附在问题下交给问答 Agent；关掉后 Agent 从索引读起
 
 # 飞书问答机器人：在飞书里私聊机器人提问，回答方式和网页里一样。服务用长连接主动连到飞书收消息，
-# 不需要公网地址；用的是上面 sync.feishu 的应用凭据（不用开 sync.enabled）。开通步骤见 README「飞书问答机器人」。
+# 不需要公网地址；用的是上面 sync.feishu 的应用凭据（不用开 sync.enabled）。开通步骤见 docs/INTEGRATIONS.md「飞书问答机器人」。
 feishu_bot: false
 # 网页的访问地址，例如 https://kb.example.com。机器人卡片里「提到的页面」的链接要用到；不配就只显示名字。
 # public_url: https://kb.example.com
@@ -71,7 +71,8 @@ feishu_bot: false
 # 至少配一个令牌才开放，请求带 `Authorization: Bearer <令牌>`；在配置页里保存后马上生效，不用重启。
 #   mcp_token          只能提问、阅读、查看（给 AI 助手配这个）
 #   mcp_operate_token  还能发起构建和同步，和 mcp_token 不能相同
-# 令牌用长随机串（openssl rand -hex 32），不要用口令。接入步骤见 README「用 MCP 接入」。
+# 令牌用长随机串（openssl rand -hex 32），不要用口令。接入步骤见 docs/INTEGRATIONS.md「用 MCP 接入」。
+# 飞书机器人、MCP、Slack 渠道与事件通知的逐项说明都在 docs/INTEGRATIONS.md；其余配置见 docs/CONFIGURATION.md。
 # mcp_token: "…"
 # mcp_operate_token: "…"
 

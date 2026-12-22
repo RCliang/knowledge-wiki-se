@@ -316,6 +316,13 @@ class Retrieval:
         return self.hits(browse.revision(wiki_dir), load_wiki(wiki_dir), question)
 
 
+def found(hits: list[Hit]) -> dict:
+    """What a search came up with, as facts: how many passages, and the closest of them. A page says
+    it in its reader's language; `told` says it in Chinese, for the transcript and for a client that
+    reads no further."""
+    return {"count": len(hits), "best": f"wiki/{hits[0].path}:{hits[0].number}"} if hits else {"count": 0}
+
+
 def told(hits: list[Hit]) -> str:
     """What the trace of a question says of its search."""
     if not hits:

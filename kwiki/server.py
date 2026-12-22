@@ -22,7 +22,7 @@ from filelock import FileLock
 from pydantic import BaseModel, Field, ValidationError
 
 from . import audit, browse, discovery, lint, preprocess, preview, prompts, publication, setup, worktree
-from .profiles import ProfileSpec, catalog
+from .profiles import ProfileSpec, catalog, display_of, language_of, load_profile
 from .answer_service import AnswerService, Gate
 from .bot import FeishuBot
 from . import notify
@@ -32,6 +32,7 @@ from .channels.base import AdapterStatus, DeliveryError
 from .channels.formatting import cleaned
 from .builds import Builds, recency
 from .config import load_config
+from .errors import CodedError, Refused, refused
 from .incremental import doc_changes
 from .mcp import Base, Endpoint
 from .pipeline import default_client_factory
@@ -89,14 +90,14 @@ def audit_actor(request):
             if not isinstance(credentials, dict):
                 raise ValueError
         except ValueError:
-            raise HTTPException(503, "维护者令牌配置无效") from None
+            raise refused(503, "auth.audit_tokens_invalid", "维护者令牌配置无效") from None
         for name, token in credentials.items():
             if name and isinstance(token, str) and token and hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
                 return name
     elif request.client and request.client.host in ("127.0.0.1", "::1"):
         if request.url.hostname in ("127.0.0.1", "localhost", "::1") and not request.headers.get("x-forwarded-for"):
             return "本机维护者"
-    raise HTTPException(403, "需要维护者令牌，远程部署请配置 KW_AUDIT_TOKENS")
+    raise refused(403, "auth.audit_token_required", "需要维护者令牌，远程部署请配置 KW_AUDIT_TOKENS")
 
 
 def maintainer(request: Request):
@@ -122,8 +123,8 @@ def maintainer(request: Request):
                 isinstance(token, str) and token and
                 hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode())
                 for token in credentials.values()):
-            raise HTTPException(403, "该令牌用于裁决，不用于管理")
-    raise HTTPException(401, "需要维护者令牌：在部署环境设置 KW_ADMIN_TOKEN，或在本机访问")
+            raise refused(403, "auth.token_not_for_admin", "该令牌用于裁决，不用于管理")
+    raise refused(401, "auth.maintainer_required", "需要维护者令牌：在部署环境设置 KW_ADMIN_TOKEN，或在本机访问")
 
 
 def admin_log(cfg, actor, action, target, outcome):
@@ -169,7 +170,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         try:
             yaml.compose(text)
         except yaml.YAMLError as exc:
-            raise HTTPException(409, f"{path.name} on the server is not valid YAML, fix it there: {_yaml_error(exc)}") from exc
+            raise refused(409, "yaml.invalid", f"{path.name} on the server is not valid YAML, fix it there: {_yaml_error(exc)}",
+                           error=_yaml_error(exc)) from exc
         return text
 
     def config():
@@ -198,13 +200,13 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     async def sync(dry_run=False, stage_only=False):
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         await builds.writer.acquire()
         handed_off = False
         try:
             cfg, options = config(), settings().feishu
             if not options.sources:
-                raise ValueError("configure at least one Feishu source")
+                raise CodedError("sync.no_sources", "configure at least one Feishu source")
             async with httpx.AsyncClient(base_url="https://open.feishu.cn/open-apis/", timeout=60) as http:
                 changes = await synchronize(cfg.docs_dir.parent, connector_factory(options, http), dry_run)
             result = {"dry_run": dry_run, **changes}
@@ -304,6 +306,12 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     api = FastAPI(title="kwiki", lifespan=lifespan)
 
+    @api.exception_handler(CodedError)
+    async def named_refusal(request, exc):
+        """A refusal the service names: its message as before, and beside it the name and what the
+        message was filled with, for a page that says it in the reader's language."""
+        return JSONResponse(status_code=exc.status, content=exc.payload())
+
     @api.exception_handler(ValueError)
     async def invalid(request, exc):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
@@ -359,29 +367,38 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         try:
             draft = setup.get_draft(cfg, draft_id)
         except LookupError as exc:
-            raise HTTPException(404, str(exc)) from exc
+            raise refused(404, "draft.not_found", str(exc)) from exc
         if draft.get("discovery", {}).get("status") == "running" and draft_id not in discovery_tasks:
             draft["discovery"]["status"] = "interrupted"
             draft["discovery"]["error"] = "服务已重启，请重新推荐"
+            draft["discovery"]["code"] = "discovery.interrupted"
             setup.save_draft(cfg, draft)
         if revision is not None and draft["revision"] != revision:
-            raise HTTPException(409, "draft revision changed; reload")
+            raise refused(409, "draft.revision_changed", "draft revision changed; reload")
         return draft
 
+    def shown(payload, lang):
+        """A profile as saved, with what a reader of `lang` is shown of its built-in defaults."""
+        shown = display_of(ProfileSpec.model_validate(payload), lang) if payload else None
+        return {**payload, "display": shown} if shown is not None else payload
+
     @api.get("/api/profiles")
-    def profiles():
-        return catalog()
+    def profiles(lang: str | None = None):
+        return catalog(language_of(lang))
 
     @api.get("/api/profile")
-    def profile_status():
+    def profile_status(lang: str | None = None):
         cfg = config()
+        language = language_of(lang)
         with builds.view_lock:
             state = publication.active_state(cfg.wiki_dir)
-            return {"built": (cfg.wiki_dir / "_index.md").exists(), "active": state["profile"] if state else None,
-                    "configured": cfg.profile_spec.payload() if cfg.profile_spec else None,
+            return {"built": (cfg.wiki_dir / "_index.md").exists(),
+                    "active": shown(state["profile"], language) if state else None,
+                    "configured": shown(cfg.profile_spec.payload(), language) if cfg.profile_spec else None,
                     "configuration_error": cfg.profile_error or None,
                     "draft": setup.latest_draft(cfg, active_run()), "revision": browse.revision(cfg.wiki_dir),
-                    "read_only_config": path.exists() and not os.access(path, os.W_OK)}
+                    "read_only_config": path.exists() and not os.access(path, os.W_OK),
+                    "demo": demo(cfg)}
 
     class SetupModel(BaseModel):
         base_url: str = Field(min_length=1, max_length=2000)
@@ -401,13 +418,13 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         from urllib.parse import urlsplit
         url = urlsplit(body.base_url)
         if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password:
-            raise HTTPException(422, "model endpoint must be an HTTP(S) URL without credentials")
+            raise refused(422, "model.endpoint_invalid", "model endpoint must be an HTTP(S) URL without credentials")
         values = body.model_dump(exclude_none=True)
         try:
             text = setup.edit_model_yaml(raw_text(), values)
             save_edited(text, actor, None, "save", "config")
         except OSError as exc:
-            raise HTTPException(409, "configuration is read-only; modify it at deployment") from exc
+            raise refused(409, "config.read_only", "configuration is read-only; modify it at deployment") from exc
         return model_settings()
 
     @api.post("/api/setup/check")
@@ -415,13 +432,13 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         try:
             return await asyncio.wait_for(setup.check_model(config(), client_factory), timeout=45)
         except asyncio.TimeoutError:
-            return {"text": "failed", "tools": "unknown", "error": "模型检测超时"}
+            return {"text": "failed", "tools": "unknown", "error": "模型检测超时", "error_code": "model.timeout"}
 
     @api.post("/api/profile/drafts")
     async def create_profile_draft(body: DraftCreate):
         cfg = config()
         if body.base_commit and body.base_commit != browse.revision(cfg.wiki_dir):
-            raise HTTPException(409, "knowledge base changed; reload")
+            raise refused(409, "draft.base_changed", "knowledge base changed; reload")
         return setup.create_draft(cfg, body.profile_id, body.version)
 
     @api.get("/api/profile/drafts/{draft_id}")
@@ -433,7 +450,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         cfg = config()
         draft = get_draft(cfg, draft_id, body.revision)
         if setup.draft_in_use(cfg, draft, active_run()):
-            raise HTTPException(409, "draft already applied")
+            raise refused(409, "draft.applied", "draft already applied")
         return setup.update_draft(cfg, draft, body.profile.payload())
 
     @api.post("/api/profile/drafts/{draft_id}/discover", status_code=202)
@@ -443,16 +460,16 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         cfg = config()
         draft = get_draft(cfg, draft_id, body.revision)
         if setup.draft_in_use(cfg, draft, active_run()):
-            raise HTTPException(409, "draft already applied")
+            raise refused(409, "draft.applied", "draft already applied")
         if draft_id in discovery_tasks or builds.writer.locked():
-            raise HTTPException(409, "another operation is running")
+            raise refused(409, "write.busy", "another operation is running")
         async with builds.writer:
             corpus = publication.corpus_digest(cfg)
             base = browse.revision(cfg.wiki_dir)
             runtime = publication.runtime_digest(cfg)
             sample = await asyncio.to_thread(discovery.sample_documents, cfg.docs_dir, body.selected_docs)
             if not sample:
-                raise HTTPException(422, "no readable documents selected")
+                raise refused(422, "discovery.no_documents", "no readable documents selected")
             draft = get_draft(cfg, draft_id, body.revision)
             original = setup.without_suggestions(draft)
             job_id = uuid.uuid4().hex
@@ -464,12 +481,17 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 return latest
             return None
 
-        def finish(status, error=None):
+        def finish(status, error=None, code=None, **params):
             latest = current()
             if latest is not None:
                 latest["discovery"] = {"job_id": job_id, "status": status}
                 if error:
                     latest["discovery"]["error"] = error
+                if code:
+                    # What the page says, in the reader's language, beside the message.
+                    latest["discovery"]["code"] = code
+                    if params:
+                        latest["discovery"]["params"] = params
                 setup.save_draft(cfg, latest)
 
         async def run():
@@ -480,7 +502,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                     return
                 if (setup.draft_in_use(cfg, latest, active_run()) or corpus != publication.corpus_digest(cfg)
                         or base != browse.revision(cfg.wiki_dir) or runtime != publication.runtime_digest(config())):
-                    finish("stale", "资料或配置已变化，请重新推荐")
+                    finish("stale", "资料或配置已变化，请重新推荐", "discovery.stale")
                     return
                 updated = setup.revised_draft(cfg, latest, proposal["profile"])
                 updated["proposal"] = {"evidence": proposal["evidence"], "usage": proposal["usage"],
@@ -493,9 +515,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 finish("cancelled")
                 raise
             except discovery.DiscoveryResponseError as exc:
-                finish("failed", f"结构推荐失败：{exc}。可重试或使用领域配置")
+                finish("failed", f"结构推荐失败：{exc}。可重试或使用领域配置", exc.code)
             except Exception as exc:
-                finish("failed", f"结构推荐失败（{type(exc).__name__}），可重试或使用领域配置")
+                finish("failed", f"结构推荐失败（{type(exc).__name__}），可重试或使用领域配置",
+                       "discovery.failed", type=type(exc).__name__)
             finally:
                 discovery_tasks.pop(draft_id, None)
 
@@ -523,7 +546,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         cfg = config()
         draft = get_draft(cfg, draft_id, body.revision)
         if setup.draft_in_use(cfg, draft, active_run()) or draft_id in discovery_tasks:
-            raise HTTPException(409, "another operation is running")
+            raise refused(409, "write.busy", "another operation is running")
         return setup.reset_suggestions(cfg, draft)
 
     @api.post("/api/profile/drafts/{draft_id}/preview")
@@ -539,24 +562,25 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         applied = draft.get("applied")
         if applied:
             if applied["key"] == body.idempotency_key and applied["preview_id"] != body.preview_id:
-                raise HTTPException(409, "idempotency key belongs to another preview")
+                raise refused(409, "draft.idempotency_mismatch", "idempotency key belongs to another preview")
             if (applied["key"] == body.idempotency_key and applied["preview_id"] == body.preview_id
                     and (cfg.runs_dir / applied["run_id"] / "job.json").is_file()):
                 return {"run_id": applied["run_id"]}
             if setup.draft_in_use(cfg, draft, active_run()):
-                raise HTTPException(409, "draft already applied")
+                raise refused(409, "draft.applied", "draft already applied")
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         await builds.writer.acquire()
         handed_off = False
         try:
             current = setup.preview_draft(cfg, draft)
             if current["preview_id"] != body.preview_id:
-                raise HTTPException(409, "inputs changed; preview again")
+                raise refused(409, "preview.stale", "inputs changed; preview again")
             if current["blockers"]:
-                raise HTTPException(422, "; ".join(current["blockers"]))
+                raise refused(422, "preview.blocked", "; ".join(current["blockers"]),
+                               blockers=[item["code"] for item in current.get("blocker_codes", [])])
             if current["removed_types"] and not body.archive_removed_types:
-                raise HTTPException(422, "confirm archiving removed types in the previous Git revision")
+                raise refused(422, "preview.confirm_archive", "confirm archiving removed types in the previous Git revision")
             spec = ProfileSpec.model_validate(draft["profile"])
             mode = "full" if current["mode"] == "full" else "incremental"
             run_id, approval = setup.prepare_application(cfg, draft, current, body.idempotency_key)
@@ -573,40 +597,122 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         with builds.view_lock:
             return setup.overview(cfg)
 
-    demo_room = Path(__file__).resolve().parent.parent / "examples" / "demo_workspace"
-    demo_wiki = demo_room / "wiki"
+    # The pre-built samples a reader can browse without a model, each a workspace of its own: the
+    # engineering sample is the service's demo workspace, the reading sample a set of English reading
+    # notes. A sample is read through its own address, so that nothing of one is ever served as
+    # another's.
+    examples = Path(__file__).resolve().parent.parent / "examples"
+    SAMPLES = {"engineering": examples / "demo_workspace", "reading": examples / "reading_workspace"}
+    # The built-in domain each sample was organized by: what names its types for a reader.
+    SAMPLE_PROFILES = {"engineering": "engineering", "reading": "personal"}
+    demo_room = SAMPLES["engineering"]
 
-    @api.get("/api/demo/wiki/tree")
-    def demo_tree():
-        return {**browse.tree(lint.load_wiki(demo_wiki)), "revision": browse.revision(demo_wiki)}
+    def sample_room(sample):
+        room = SAMPLES.get(sample)
+        if room is None:
+            raise refused(404, "sample.unknown", "no such sample")
+        return room
 
-    @api.get("/api/demo/wiki/revision")
-    def demo_revision():
-        return {"revision": browse.revision(demo_wiki)}
+    def sample_tree(room):
+        return {**browse.tree(lint.load_wiki(room / "wiki")), "revision": browse.revision(room / "wiki")}
 
-    @api.get("/api/demo/wiki/page/{path:path}")
-    def demo_page(path: str):
-        files = lint.load_wiki(demo_wiki)
+    def sample_page(room, path):
+        files = lint.load_wiki(room / "wiki")
         if path not in files:
-            raise HTTPException(404, "demo page not found")
-        return browse.page(files, path, references(demo_room / "data_room"))
+            raise refused(404, "wiki.page_not_found", "demo page not found")
+        return browse.page(files, path, references(room / "data_room"))
 
-    @api.get("/api/demo/wiki/graph")
-    def demo_graph(entity_type: str | None = None, center: str | None = None, hops: int = Query(1, ge=0, le=10)):
-        return browse.graph(lint.load_wiki(demo_wiki), center, hops, entity_type)
+    def sample_graph(room, entity_type, center, hops):
+        return browse.graph(lint.load_wiki(room / "wiki"), center, hops, entity_type)
 
-    @api.get("/api/demo/wiki/search")
-    def demo_search(q: str = Query(min_length=1)):
-        return browse.search(lint.load_wiki(demo_wiki), q)
+    def sample_search(room, q):
+        return browse.search(lint.load_wiki(room / "wiki"), q)
 
-    @api.get("/api/demo/docs/{slug}")
-    def demo_source(slug: str):
+    def sample_overview(room, sample, lang):
+        """The knowledge space of a sample, read from the sample's own wiki, with its types named as
+        the domain they come from names them for a reader of `lang`."""
+        space = setup.overview(replace(config(), workspace=room))  # the wiki of the room is what is read
+        shown = display_of(load_profile(SAMPLE_PROFILES[sample]), language_of(lang) or "zh")  # as written, for no language
+        return {**space, "type_names": shown["entity_types"]}
+
+    def sample_source(room, slug):
         if not lint.SLUG_RULE.fullmatch(slug):
             raise HTTPException(404)
-        source = demo_room / "data_room/docs" / f"{slug}.txt"
+        source = room / "data_room/docs" / f"{slug}.txt"
         if not source.is_file():
             raise HTTPException(404)
         return {"doc_slug": slug, "text": source.read_text(encoding="utf-8")}
+
+    # The addresses the page always read, for the engineering sample; they come first, so that a
+    # request to one of them is not taken for a sample named "wiki" or "docs".
+    @api.get("/api/demo/wiki/tree")
+    def demo_tree():
+        return sample_tree(demo_room)
+
+    @api.get("/api/demo/wiki/revision")
+    def demo_revision():
+        return {"revision": browse.revision(demo_room / "wiki")}
+
+    @api.get("/api/demo/wiki/page/{path:path}")
+    def demo_page(path: str):
+        return sample_page(demo_room, path)
+
+    @api.get("/api/demo/wiki/graph")
+    def demo_graph(entity_type: str | None = None, center: str | None = None, hops: int = Query(1, ge=0, le=10)):
+        return sample_graph(demo_room, entity_type, center, hops)
+
+    @api.get("/api/demo/wiki/search")
+    def demo_search(q: str = Query(min_length=1)):
+        return sample_search(demo_room, q)
+
+    @api.get("/api/demo/docs/{slug}")
+    def demo_source(slug: str):
+        return sample_source(demo_room, slug)
+
+    @api.get("/api/demo/overview")
+    def demo_overview(lang: str | None = None):
+        return sample_overview(demo_room, "engineering", lang)
+
+    # The same by the sample's name.
+    @api.get("/api/demo/{sample}/wiki/tree")
+    def named_tree(sample: str):
+        return sample_tree(sample_room(sample))
+
+    @api.get("/api/demo/{sample}/wiki/revision")
+    def named_revision(sample: str):
+        return {"revision": browse.revision(sample_room(sample) / "wiki")}
+
+    @api.get("/api/demo/{sample}/wiki/page/{path:path}")
+    def named_page(sample: str, path: str):
+        return sample_page(sample_room(sample), path)
+
+    @api.get("/api/demo/{sample}/wiki/graph")
+    def named_graph(sample: str, entity_type: str | None = None, center: str | None = None,
+                    hops: int = Query(1, ge=0, le=10)):
+        return sample_graph(sample_room(sample), entity_type, center, hops)
+
+    @api.get("/api/demo/{sample}/wiki/search")
+    def named_search(sample: str, q: str = Query(min_length=1)):
+        return sample_search(sample_room(sample), q)
+
+    @api.get("/api/demo/{sample}/docs/{slug}")
+    def named_source(sample: str, slug: str):
+        return sample_source(sample_room(sample), slug)
+
+    @api.get("/api/demo/{sample}/overview")
+    def named_overview(sample: str, lang: str | None = None):
+        return sample_overview(sample_room(sample), sample, lang)
+
+    @api.get("/api/demo/{sample}/audits/replay")
+    def named_replay(sample: str):
+        """The fixed report on a sample's own draft, its evidence read from that sample's documents
+        as they are now. It rests on neither the knowledge base the service runs nor on any decision
+        made about one, so it is available whichever sample the service runs."""
+        room = sample_room(sample)
+        rows = preview.replay(room / "data_room", references(room / "data_room"), None, sample)
+        return dict(revision=browse.revision(room / "wiki"), decision_version=0, mode="replay",
+                    sample=preview.REPLAYS[sample][0], rows=rows,
+                    checked=sum(row["kind"] != "unknown" for row in rows), unchecked=0, skipped=0)
 
     @api.get("/api/wiki/tree")
     def tree():
@@ -630,11 +736,11 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             historical = bool(revision and revision != snap["revision"])
             if historical:
                 if not revision.startswith("git:"):
-                    raise HTTPException(404, "该历史版本不可用")
+                    raise refused(404, "audit.revision_unavailable", "该历史版本不可用")
                 commit = worktree.revision(cfg.wiki_dir, revision[4:])
                 snap = read_json(audit.index_path(cfg, "git:" + commit))
                 if not snap:
-                    raise HTTPException(404, "该历史版本没有审计索引")
+                    raise refused(404, "audit.index_missing", "该历史版本没有审计索引")
             raw = ({"count": 0, "items": [], "escalations": ""} if historical
                    else browse.conflicts(files, references(room), rid))
             return {**raw, **audit.view(snap, [] if historical else decisions(cfg, request)),
@@ -662,7 +768,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                         response.set_cookie("kwiki_demo", sid, httponly=True, samesite="strict")
                     log = sessions[sid]
                     if len(log) >= 200:
-                        raise HTTPException(429, "本次演示会话已达到记录上限")
+                        raise refused(429, "audit.session_limit", "本次演示会话已达到记录上限")
                     if next((e["seq"] for e in reversed(log) if e["issue_id"] == key), 0) != body.seq:
                         raise audit.StaleDecision("演示记录已更新，请刷新")
                     log.append(dict(event, seq=len(log) + 1))
@@ -685,7 +791,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 refs = references(room)
                 if body.replay:
                     if not demo(cfg) or body.text != preview.SAMPLE or rid or state["decision_version"]:
-                        raise ValueError("回放仅适用于未修改的内置示例和初始裁决状态")
+                        raise CodedError("audit.replay_only_demo", "回放仅适用于未修改的内置示例和初始裁决状态")
                     rows, skipped = preview.replay(room, refs, rid), 0
                 else:
                     rows, skipped = preview.candidates(body.text, audit.annotate(pages, state), room, refs, rid)
@@ -697,7 +803,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             ticket = answers.gate.enter(cfg.qa_concurrency)
             if ticket is not None:
                 answers.gate.drop(ticket)
-                raise HTTPException(429, "模型繁忙，请稍后重试或先仅检索证据")
+                raise refused(429, "audit.busy", "模型繁忙，请稍后重试或先仅检索证据")
             try:
                 mode = await preview.classify(rows, cfg, client_factory)
             finally:
@@ -714,7 +820,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         with builds.view_lock:
             files = lint.load_wiki(cfg.wiki_dir)
             if path not in files:
-                raise HTTPException(404, "page not found")
+                raise refused(404, "wiki.page_not_found", "page not found")
             room = published_room(cfg)
             rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
             state = audit.view(audit.current(cfg, files, room), decisions(cfg, request))
@@ -750,7 +856,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     @api.post("/api/wiki/rollback")
     async def rollback(body: Revision):
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         with builds.view_lock:
             cfg = config()
             target = worktree.revision(cfg.wiki_dir, body.sha)
@@ -819,7 +925,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     @api.post("/api/query")
     async def ask(body: Question, request: Request):
         if not config().wiki_dir.is_dir():
-            raise HTTPException(404, "wiki has not been built")
+            raise refused(404, "answer.not_built", "wiki has not been built")
         history = clip_history([turn.model_dump() for turn in body.history],
                                config().qa_history_turns, config().qa_history_chars)
 
@@ -928,23 +1034,24 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         raw = (config().notifications or {})
         registered = [item for item in (raw.get("targets") or []) if isinstance(item, dict)]
         if not registered:
-            raise HTTPException(422, "没有已登记的通知目标：请在部署侧的配置里登记后再来选择")
+            raise refused(422, "notification.no_targets", "没有已登记的通知目标：请在部署侧的配置里登记后再来选择")
         index_of = {str(item.get("id")): place for place, item in enumerate(registered)}
         changes = {}
         if body.enabled is not None:
             changes["notifications.enabled"] = body.enabled
         for form in body.targets:
             if form.id not in index_of:
-                raise HTTPException(422, f"目标 {form.id} 未在部署侧登记")
+                raise refused(422, "notification.unknown_target", f"目标 {form.id} 未在部署侧登记", id=form.id)
             place = f"notifications.targets.{index_of[form.id]}"
             if form.events is not None:
                 unknown = [name for name in form.events if name not in notify.EVENTS]
                 if unknown:
-                    raise HTTPException(422, f"未知的事件类型：{'、'.join(unknown)}")
+                    raise refused(422, "notification.unknown_event", f"未知的事件类型：{'、'.join(unknown)}",
+                                   events="、".join(unknown))
                 changes[f"{place}.events"] = form.events
             if form.detail is not None:
                 if form.detail not in ("summary", "detailed"):
-                    raise HTTPException(422, "detail 只能是 summary 或 detailed")
+                    raise refused(422, "notification.invalid_detail", "detail 只能是 summary 或 detailed")
                 changes[f"{place}.detail"] = form.detail
             if form.enabled is not None:
                 changes[f"{place}.enabled"] = form.enabled
@@ -959,13 +1066,13 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         the answer — sent, or why not."""
         cfg = config()
         if demo(cfg):
-            raise HTTPException(403, "演示工作区不向外投递：请在部署侧复制一份自己的工作区")
+            raise refused(403, "notification.demo", "演示工作区不向外投递：请在部署侧复制一份自己的工作区")
         stood = [target for target in notify.targets(cfg) if target.id == target_id]
         if not stood:
-            raise HTTPException(404, f"没有名为 {target_id} 的通知目标")
+            raise refused(404, "notification.missing_target", f"没有名为 {target_id} 的通知目标", id=target_id)
         target = stood[0]
         if target.problem:
-            raise HTTPException(422, f"该目标当前无法投递：{target.problem}")
+            raise refused(422, "notification.undeliverable", f"该目标当前无法投递：{target.problem}", problem=target.problem)
         message = notify.sample_for(target, at=datetime.now(timezone.utc).isoformat(),
                                     token=secrets.token_hex(8))
         try:
@@ -996,11 +1103,12 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         connected or not. A field the form leaves out is untouched; the mask keeps what is there;
         null takes the key out."""
         if name not in DECLARED:
-            raise HTTPException(404, f"no channel named {name}")
+            raise refused(404, "channel.unknown", f"no channel named {name}", name=name)
         named = set(body.model_fields_set) - {"version"}
         unknown = named - set(DECLARED[name])
         if unknown:
-            raise HTTPException(422, f"{'、'.join(sorted(unknown))} 不是 {name} 渠道声明的字段")
+            raise refused(422, "channel.field_not_declared", f"{'、'.join(sorted(unknown))} 不是 {name} 渠道声明的字段",
+                           fields="、".join(sorted(unknown)), name=name)
         changes = {}
         for field in DECLARED[name]:
             if field not in body.model_fields_set:
@@ -1071,13 +1179,13 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         token made here is said once, in this answer alone — never cached, never shown again; the
         version the form was shown is required, so one submission cannot become two."""
         if body.role is None and body.public_url is None:
-            raise HTTPException(422, "named a role or a public_url")
+            raise refused(422, "mcp.role_or_url", "named a role or a public_url")
         made = None
         if body.role is not None:
             key = "mcp_token" if body.role == "read" else "mcp_operate_token"
             if body.generate:
                 if not body.version:
-                    raise HTTPException(422, "生成令牌需带上表单的配置版本")
+                    raise refused(422, "mcp.version_required", "生成令牌需带上表单的配置版本")
                 made = secrets.token_hex(32)
                 changes = {key: made}
             elif body.clear:
@@ -1085,7 +1193,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             elif body.value is not None:
                 changes = {key: body.value}
             else:
-                raise HTTPException(422, "set, generate or clear — one of them")
+                raise refused(422, "mcp.one_action", "set, generate or clear — one of them")
         else:
             changes = {}
         if body.public_url is not None:
@@ -1094,7 +1202,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 "public_url": "KW_PUBLIC_URL"}
         for field, env_name in held.items():
             if field in changes and os.environ.get(env_name) is not None:
-                raise HTTPException(422, f"{field} 由环境变量 {env_name} 提供，页面不可修改；请在部署侧调整")
+                raise refused(422, "mcp.field_from_env", f"{field} 由环境变量 {env_name} 提供，页面不可修改；请在部署侧调整",
+                               field=field, env=env_name)
         content = save_edited(set_fields(raw_text(), changes), actor, body.version or None,
                               "save", "mcp")
         if made is not None:
@@ -1109,7 +1218,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         """Checks the channel's configuration against its platform, as the configuration stands:
         nothing is started, nothing is sent, nothing is changed."""
         if name not in channels.channels():
-            raise HTTPException(404, f"no channel named {name}")
+            raise refused(404, "channel.unknown", f"no channel named {name}", name=name)
         wanted = channel_settings_of(name)
         return vars(await asyncio.to_thread(channels.test, name, wanted))
 
@@ -1118,10 +1227,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         """Asks for the channel to be connected again as it is configured. Asked for twice before
         it is done, the two are one; a channel that is not running has nothing to reconnect."""
         if name not in channels.channels():
-            raise HTTPException(404, f"no channel named {name}")
+            raise refused(404, "channel.unknown", f"no channel named {name}", name=name)
         outcome = channels.reconnect(name)
         if outcome == "disabled":
-            raise HTTPException(409, "该渠道未启用，无从重连")
+            raise refused(409, "channel.not_enabled", "该渠道未启用，无从重连")
         return {"reconnected": outcome}
 
     @api.get("/api/docs")
@@ -1168,9 +1277,9 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         name = file.filename or ""
         if (Path(name).name != name or re.search(r'[\\/:*?"<>|\x00-\x1f]', name) or name.startswith(".")
                 or Path(name).is_reserved() or Path(name).suffix.lower() not in preprocess.SUPPORTED):
-            raise HTTPException(422, "unsupported filename or document type")
+            raise refused(422, "doc.unsupported", "unsupported filename or document type")
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         async with builds.writer:
             target = cfg.raw / name
             # A file converted before keeps the name its document was given, whatever the rule for new
@@ -1179,12 +1288,12 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             if slug is None:
                 slug = preprocess.doc_slug(Path(name).stem + ".txt")
                 if any(v["doc_slug"] == slug for v in manifest(cfg).values()):
-                    raise HTTPException(409, "slug belongs to a synced document")
+                    raise refused(409, "doc.slug_synced", "slug belongs to a synced document")
                 for f in cfg.raw.rglob("*"):
                     if f.is_file() and f != target and preprocess.doc_slug(f.stem + ".txt") == slug:
-                        raise HTTPException(409, "another source has the same slug")
+                        raise refused(409, "doc.slug_taken", "another source has the same slug")
                 if (cfg.docs_dir / (slug + ".txt")).exists() and not target.exists():
-                    raise HTTPException(409, "slug already exists")
+                    raise refused(409, "doc.exists", "slug already exists")
             dest = cfg.docs_dir / (slug + ".txt")
             cfg.raw.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=cfg.workspace) as tmp:
@@ -1201,7 +1310,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                     vision = Vision.from_config(vision_cfg, client_factory, cfg.prompts_dir)
                     text = (await asyncio.to_thread(preprocess.stamped, source, vision)).strip()
                 except Exception as exc:
-                    raise HTTPException(422, f"conversion failed: {exc}") from exc
+                    raise refused(422, "doc.conversion_failed", f"conversion failed: {exc}", error=str(exc)) from exc
                 shutil.copyfile(source, target)
                 write_text(dest, text + "\n")
             return {"doc_slug": slug}
@@ -1212,10 +1321,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if not lint.SLUG_RULE.fullmatch(slug):
             raise HTTPException(404)
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         async with builds.writer:
             if any(m["doc_slug"] == slug for m in manifest(cfg).values()):
-                raise HTTPException(409, "this document is synced: delete it at its source, or take it out of the synced sources")
+                raise refused(409, "doc.synced", "this document is synced: delete it at its source, or take it out of the synced sources")
             doc = cfg.docs_dir / f"{slug}.txt"
             if not doc.is_file():
                 raise HTTPException(404, "unknown document")
@@ -1243,7 +1352,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                 room = published_room(config())
             f = room / "docs" / (slug + ".txt")
             if not f.is_file():
-                raise HTTPException(404)
+                raise refused(404, "doc.unknown", "unknown document")
             return {"doc_slug": slug, "text": f.read_text(encoding="utf-8")}
 
     @api.post("/api/sync/feishu")
@@ -1293,7 +1402,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     @api.post("/api/runs/build", status_code=202)
     async def build(body: Build):
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         return await builds.start(config(), body.mode)
 
     @api.get("/api/runs/{run_id}")
@@ -1315,7 +1424,7 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     async def resume(run_id: str):
         run_folder(run_id)
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         return await builds.start(config(), None, resume=run_id)
 
     @api.post("/api/runs/{run_id}/cancel", status_code=202)
@@ -1323,21 +1432,21 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         run_folder(run_id)
         try:
             builds.cancel(run_id)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc))
+        except CodedError as exc:
+            raise exc.with_status(409)
         return {"run_id": run_id}
 
     @api.delete("/api/runs/{run_id}")
     async def discard(run_id: str):
         folder = run_folder(run_id)
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         async with builds.writer:
             cfg = config()
             room = published_room(cfg)
             published = None if room == cfg.docs_dir.parent else room.parent.parent.name
             if run_id == published:
-                raise HTTPException(409, "this run's corpus snapshot is the published one")
+                raise refused(409, "build.published", "this run's corpus snapshot is the published one")
             await asyncio.to_thread(builds.discard, cfg, folder)
         return {"run_id": run_id}
 
@@ -1396,10 +1505,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         if name not in prompt_names():
             raise HTTPException(404)
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         directory = config().prompts_dir
         if directory.resolve() == prompts.PROMPTS_DIR.resolve():
-            raise HTTPException(409, "configure a separate prompts_dir for overrides")
+            raise refused(409, "config.prompts_dir", "configure a separate prompts_dir for overrides")
         write_text(directory / (name+".md"), body.content)
         admin_log(config(), actor, "save", f"prompt:{name}", "saved")
         return get_prompt(name)
@@ -1431,23 +1540,23 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         applying fails, and the affected channels stood down when even the rollback fails. The raw
         text and the channel forms come through here alike."""
         if demo(config()):
-            raise HTTPException(403, "演示工作区不可修改配置：请在部署侧复制一份自己的工作区")
+            raise refused(403, "config.demo_read_only", "演示工作区不可修改配置：请在部署侧复制一份自己的工作区")
         if builds.writer.locked():
-            raise HTTPException(409, "another write operation is running")
+            raise refused(409, "write.in_progress", "another write operation is running")
         previous = raw_text()
         if version is not None and version != version_of(previous):
-            raise HTTPException(409, "配置已被其它修改抢先，请刷新后重试")
+            raise refused(409, "config.version_conflict", "配置已被其它修改抢先，请刷新后重试")
         try:
             data = yaml.safe_load(content)
         except yaml.YAMLError as exc:
-            raise HTTPException(422, f"invalid YAML: {_yaml_error(exc)}") from exc
+            raise refused(422, "yaml.invalid", f"invalid YAML: {_yaml_error(exc)}", error=_yaml_error(exc)) from exc
         if not isinstance(data, dict):
-            raise HTTPException(422, "the configuration must be a mapping, one `name: value` a line")
+            raise refused(422, "yaml.not_mapping", "the configuration must be a mapping, one `name: value` a line")
         old = yaml.safe_load(previous)
         old = old if isinstance(old, dict) else {}
         for key in ("workspace", "raw_dir", "prompts_dir"):
             if data.get(key) != old.get(key):
-                raise HTTPException(422, f"set {key} in the startup configuration")
+                raise refused(422, "yaml.startup_only", f"set {key} in the startup configuration", key=key)
         try:
             SyncSettings.model_validate(data.get("sync", {}))
         except ValidationError as exc:
@@ -1488,7 +1597,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                         channels.apply(name, {"enabled": False})
                 log.exception("the saved configuration could not be applied, and the rollback failed")
             admin_log(config(), actor, action, target, outcome)
-            raise HTTPException(503, f"配置已保存但未能应用（{exc}），已回滚并保持原运行状态") from exc
+            raise refused(503, "config.apply_failed", f"配置已保存但未能应用（{exc}），已回滚并保持原运行状态",
+                           error=str(exc)) from exc
         admin_log(config(), actor, action, target, "saved")
         return content
 
@@ -1499,13 +1609,16 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     @api.put("/api/config")
     async def save_config(body: ConfigFile, request: Request, actor=Depends(maintainer)):
         if UNQUOTED_MASK.search(body.text):
-            raise HTTPException(422, f"write the mask as '{MASK}', or type the secret over it")
+            raise refused(422, "yaml.mask_unquoted", f"write the mask as '{MASK}', or type the secret over it",
+                           mask=MASK)
         try:
             content = with_secrets(body.text, raw_text())
         except yaml.YAMLError as exc:
-            raise HTTPException(422, f"invalid YAML: {_yaml_error(exc)}") from exc
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
+            raise refused(422, "yaml.invalid", f"invalid YAML: {_yaml_error(exc)}", error=_yaml_error(exc)) from exc
+        except CodedError as exc:
+            if isinstance(exc, Refused):
+                raise  # already refused with its status: the file on the server, not the text sent
+            raise refused(422, exc.code, str(exc), **exc.params) from exc
         content = save_edited(content, actor, request.headers.get("if-match"), "save", "config")
         return {"text": masked(content)}
 
@@ -1780,8 +1893,8 @@ def with_secrets(text, previous):
         if node.value != MASK:
             continue
         if place not in kept:
-            raise ValueError(f"{'.'.join(map(str, place))} is still {MASK} and has no earlier value to keep:"
-                             " type the secret")
+            raise CodedError("yaml.mask_orphan", f"{'.'.join(map(str, place))} is still {MASK} and has no earlier value"
+                                                     " to keep: type the secret", place=".".join(map(str, place)), mask=MASK)
         swaps.append((node, kept[place]))
     return _rewritten(text, swaps)
 

@@ -17,6 +17,7 @@ from typing import Any, AsyncGenerator, Callable, Literal
 from . import audit, browse, prompts, publication, query
 from .builds import Builds
 from .config import Config
+from .errors import naming
 from .pipeline import default_client_factory
 from .query import clip_history
 from .search import Retrieval
@@ -72,6 +73,16 @@ class Gate:
             self.waiters.remove(ticket)
 
 
+def failure(exc: Exception) -> dict:
+    """An error event: the message as the entrances always read it, and the failure's name beside it
+    when the service named it, for a page that says it in the reader's language."""
+    event = {"type": "error", "error": str(exc)}
+    code, params = naming(exc)
+    if code:
+        event.update(code=code, params=params)
+    return event
+
+
 class AnswerService:
     """Answers as the page, the MCP tools and the chat channels are answered: the question's events
     one after another on the caller's loop, `queued` first when it has to wait its turn.
@@ -121,7 +132,7 @@ class AnswerService:
                 try:
                     refs, rid, pinned, snapshot, pinned_prompts = await asyncio.to_thread(pin)
                 except ValueError as exc:
-                    yield {"type": "error", "error": str(exc)}
+                    yield failure(exc)
                     return
                 # The question's words are looked up in the wiki before the model is asked, off this
                 # loop. The index is kept from question to question, and built again only when what
@@ -160,7 +171,7 @@ class AnswerService:
                         await query.ask(question, snapshot, client_factory=self._client_factory, prompts_dir=pinned_prompts, on_event=emit,
                                         history=history, stream=cfg.qa_stream, leads=leads)
                     except Exception as exc:
-                        emit({"type": "error", "error": str(exc)})
+                        emit(failure(exc))
                     finally:
                         queue.put_nowait(None)
                 task = asyncio.create_task(run())

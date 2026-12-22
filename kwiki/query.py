@@ -34,12 +34,19 @@ def clip_history(history: list[dict], turns: int, chars: int) -> list[dict]:
     return kept[::-1]
 
 
-UNANSWERED = "知识库中未收录"  # how the answering agent is told to begin when the wiki holds no answer
+# How the answering agent is told to begin when the wiki holds no answer: in Chinese, or in English.
+UNANSWERED = ("知识库中未收录", "Not in the wiki")
+MARKUP = 10  # characters a prefix may sit behind: bold markers, a label, a space
 
 
 def unanswered(answer: str) -> bool:
-    """Whether an answer says the wiki holds nothing on the question."""
-    return UNANSWERED in answer[:len(UNANSWERED) + 10]
+    """Whether an answer says the wiki holds nothing on the question: it begins with the fixed
+    phrase, in either language. The Chinese phrase is matched as it always was; the English one in
+    any case. Every entrance — the page, the bots, the MCP tools — decides by this."""
+    if UNANSWERED[0] in answer[:len(UNANSWERED[0]) + MARKUP]:
+        return True
+    english = UNANSWERED[1]
+    return english.lower() in answer[:len(english) + MARKUP].lower()
 
 
 async def ask(
@@ -74,7 +81,7 @@ async def ask(
     if leads is not None:
         await emit(on_event, {"type": "tool_call", "step": 0, "tool": "wiki_search", "args": {"query": question}})
         await emit(on_event, {"type": "tool_result", "step": 0, "tool": "wiki_search", "ok": True,
-                              "preview": search.told(leads)})
+                              "preview": search.told(leads), "search": search.found(leads)})
         found = search.block(leads)
         if found:
             task = f"{question}\n\n{found}"

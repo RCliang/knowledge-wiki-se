@@ -46,4 +46,19 @@ describe('the route kept in the address', () => {
     expect(formatRoute({ tab: 'query', param: 'not written' })).toBe('#/query');
     expect(formatRoute({ tab: 'runs', param: '' })).toBe('#/runs');
   });
+
+  it('names the sample a demo page is from when the address says it, and leaves it to the language when it does not', () => {
+    expect(parseRoute('#/demo')).toEqual({ tab: 'demo' });
+    expect(parseRoute('#/demo/_index.md')).toEqual({ tab: 'demo', param: '_index.md' }); // the sample of the language on show
+    expect(parseRoute('#/demo/reading')).toEqual({ tab: 'demo', sample: 'reading' });
+    expect(parseRoute('#/demo/reading/entities/daily-practice.md')).toEqual({ tab: 'demo', sample: 'reading', param: 'entities/daily-practice.md' });
+    expect(parseRoute('#/demo/engineering/escalations.md')).toEqual({ tab: 'demo', sample: 'engineering', param: 'escalations.md' });
+    expect(parseRoute('#/demo/reading/relations/notes.md')).toEqual({ tab: 'demo', sample: 'reading', param: 'relations/notes.md' });
+    for (const route of [
+      { tab: 'demo', sample: 'reading', param: 'entities/a b.md' },
+      { tab: 'demo', sample: 'engineering' },
+    ] as Route[]) expect(parseRoute(formatRoute(route))).toEqual(route);
+    expect(formatRoute({ tab: 'demo', param: '_index.md' })).toBe('#/demo/_index.md');
+    expect(formatRoute({ tab: 'wiki', param: '_index.md', sample: 'reading' })).toBe('#/wiki/_index.md'); // only the demo page has samples
+  });
 });

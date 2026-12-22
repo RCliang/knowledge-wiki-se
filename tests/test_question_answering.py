@@ -485,6 +485,10 @@ async def test_the_wiki_is_searched_first_and_what_it_finds_goes_under_the_quest
             ("tool_call", "wiki_search", 0), ("tool_result", "wiki_search", 0)]
         assert events[0]["args"] == {"query": "Acme 的 EBITDA 是多少"} and events[1]["ok"] is True
         assert re.fullmatch(r"\d+ 条候选，最相关的是 wiki/entities/acme\.md:\d+", events[1]["preview"])
+        # The same as facts, for a page that says it in its reader's language.
+        found = events[1]["search"]
+        assert found["count"] >= 1 and found["best"].startswith("wiki/entities/acme.md:")
+        assert events[1]["preview"] == f'{found["count"]} 条候选，最相关的是 {found["best"]}'
         # ...and what it found goes under the question, for the model to read around.
         messages, tools = model.questions[0]
         question, found = messages[-1]["content"].split("\n\n", 1)
@@ -524,7 +528,7 @@ async def test_the_search_can_be_switched_off_and_a_follow_up_is_searched_as_it_
         history = [{"question": "Acme 的 EBITDA 是多少", "answer": "存在口径冲突。"}]
         events = frames((await api.post("/api/query", json={"question": "那第二个呢", "history": history})).text)
         assert [(e["type"], e.get("tool")) for e in events[:2]] == [("tool_call", "wiki_search"), ("tool_result", "wiki_search")]
-        assert events[1]["preview"].startswith("没有匹配")
+        assert events[1]["preview"].startswith("没有匹配") and events[1]["search"] == {"count": 0}
         assert [(m["role"], m["content"]) for m in model.questions[-1][0][-3:]] == [
             ("user", "Acme 的 EBITDA 是多少"), ("assistant", "存在口径冲突。"), ("user", "那第二个呢")]
         assert api.app.state.retrieval.built == 1

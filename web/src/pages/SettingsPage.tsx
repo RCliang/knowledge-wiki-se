@@ -10,10 +10,12 @@ import { TextArea } from '@astryxdesign/core/TextArea';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { useToast } from '@astryxdesign/core/Toast';
 import { api, type PromptDetail } from '../api';
+import { useI18n } from '../i18n';
 import { IntegrationsPanel } from '../components/IntegrationsPanel';
 
 export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
   const showToast = useToast();
+  const { t, describeError } = useI18n();
   const [activeTab, setActiveTab] = useState<'config' | 'prompts' | 'integrations'>('config');
 
   // Config state
@@ -37,11 +39,11 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
       const { text } = await api.getConfig();
       setConfigYaml(text);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setLoadingConfig(false);
     }
-  }, []);
+  }, [describeError]);
 
   const loadPromptsList = useCallback(async () => {
     try {
@@ -51,9 +53,9 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
         setSelectedPrompt(list[0]);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     }
-  }, [selectedPrompt]);
+  }, [selectedPrompt, describeError]);
 
   useEffect(() => {
     loadConfigData();
@@ -72,12 +74,12 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
         }
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) setError(describeError(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedPrompt]);
+  }, [selectedPrompt, describeError]);
 
   // The file goes back as it is edited, so that comments and layout stay; the service checks it
   // before writing anything.
@@ -87,9 +89,9 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
     try {
       const saved = await api.saveConfig(configYaml);
       setConfigYaml(saved.text);
-      showToast({ body: '配置已保存并热更新调度器' });
+      showToast({ body: t('settings.config.savedToast') });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setSavingConfig(false);
     }
@@ -103,9 +105,9 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
       const saved = await api.savePrompt(selectedPrompt, promptDraft);
       setPromptDetail(saved);
       setPromptDraft(saved.content);
-      showToast({ body: `Prompt 覆盖已保存：${selectedPrompt}.md` });
+      showToast({ body: t('settings.prompts.savedToast', { name: selectedPrompt }) });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setSavingPrompt(false);
     }
@@ -120,22 +122,22 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
         <LayoutHeader padding={3} hasDivider>
           <HStack hAlign="between" vAlign="center">
             <HStack gap={2} vAlign="center">
-              <Heading level={2}>系统配置与 Prompt 管理</Heading>
+              <Heading level={2}>{t('settings.header.title')}</Heading>
               <HStack gap={1}>
                 <Button
-                  label="核心配置 (config.yaml)"
+                  label={t('settings.header.tabConfig')}
                   size="sm"
                   variant={activeTab === 'config' ? 'primary' : 'secondary'}
                   onClick={() => setActiveTab('config')}
                 />
                 <Button
-                  label="自定义 Prompt"
+                  label={t('settings.header.tabPrompts')}
                   size="sm"
                   variant={activeTab === 'prompts' ? 'primary' : 'secondary'}
                   onClick={() => setActiveTab('prompts')}
                 />
                 <Button
-                  label="渠道与集成"
+                  label={t('settings.header.tabIntegrations')}
                   size="sm"
                   variant={activeTab === 'integrations' ? 'primary' : 'secondary'}
                   onClick={() => setActiveTab('integrations')}
@@ -144,7 +146,7 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
             </HStack>
             {activeTab === 'config' ? (
               <Button
-                label="保存配置"
+                label={t('settings.header.saveConfig')}
                 variant="primary"
                 size="sm"
                 isLoading={savingConfig}
@@ -154,14 +156,14 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
               <HStack gap={2}>
                 {promptDetail && (
                   <Button
-                    label="恢复内置默认"
+                    label={t('settings.prompts.restoreBuiltin')}
                     variant="secondary"
                     size="sm"
                     onClick={() => setPromptDraft(promptDetail.builtin)}
                   />
                 )}
                 <Button
-                  label="保存 Prompt 覆盖"
+                  label={t('settings.prompts.saveOverride')}
                   variant="primary"
                   size="sm"
                   isLoading={savingPrompt}
@@ -174,7 +176,7 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
       }
       start={
         activeTab === 'prompts' ? (
-          <LayoutPanel width={260} hasDivider padding={3} label="Prompt 模板列表">
+          <LayoutPanel width={260} hasDivider padding={3} label={t('settings.prompts.listLabel')}>
             <VStack gap={1}>
               {promptNames.map((name) => (
                 <Button
@@ -193,22 +195,22 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
       content={
         <LayoutContent padding={5}>
           <VStack gap={4} maxWidth={960}>
-            {error && <Banner status="error" title="保存或加载失败" description={error} isDismissable onDismiss={() => setError(null)} />}
+            {error && <Banner status="error" title={t('settings.state.saveOrLoadFailed')} description={error} isDismissable onDismiss={() => setError(null)} />}
 
             {activeTab === 'config' && (
               <VStack gap={3}>
                 <Banner
                   status="info"
-                  title="按文件原文编辑，注释和顺序都会保留"
-                  description="api_key、app_secret、verification_token、mcp_token、mcp_operate_token 显示为 '********'，不改动它就会沿用原来的密钥。每次保存前，上一版会在同目录留一份备份（config.yaml.bak，只留最近一份）；workspace / raw_dir / prompts_dir 请在启动配置文件中修改。"
+                  title={t('settings.config.infoTitle')}
+                  description={t('settings.config.infoBody')}
                 />
                 {loadingConfig ? (
                   <HStack hAlign="center" padding={6}>
-                    <Spinner label="加载配置..." />
+                    <Spinner label={t('settings.config.loading')} />
                   </HStack>
                 ) : (
                   <TextArea
-                    label="config.yaml 内容（按原文编辑，支持自定义 entity_types、模型路由与飞书同步源）"
+                    label={t('settings.config.editorLabel')}
                     value={configYaml}
                     onChange={setConfigYaml}
                     rows={26}
@@ -225,16 +227,16 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                 <HStack gap={2} vAlign="center">
                   <Heading level={3}>{promptDetail.name}.md</Heading>
                   <Badge
-                    label={promptDetail.overridden ? '已覆盖（自定义目录）' : '内置默认'}
+                    label={promptDetail.overridden ? t('settings.prompts.overridden') : t('settings.prompts.builtin')}
                     variant={promptDetail.overridden ? 'yellow' : 'neutral'}
                   />
                 </HStack>
                 <Text size="sm" color="secondary">
-                  修改并保存后将写入工作区的自定义 prompts 目录，不会破坏项目内置默认模板。
+                  {t('settings.prompts.hint')}
                 </Text>
-                {promptDetail.pending && <Banner status="warning" title="改动待发布" description="当前已发布知识库仍使用对应版本的规则。请在领域与结构中预览并确认变更。" />}
+                {promptDetail.pending && <Banner status="warning" title={t('settings.prompts.pendingTitle')} description={t('settings.prompts.pendingBody')} />}
                 <TextArea
-                  label={`编辑 ${promptDetail.name}.md`}
+                  label={t('settings.prompts.editorLabel', { name: promptDetail.name })}
                   isLabelHidden
                   value={promptDraft}
                   onChange={setPromptDraft}

@@ -1,0 +1,145 @@
+/** What a service error says, by its stable `code`. The service sends a `code` and `params` with
+ *  every error it names; the copy is looked up here. An error without a code, or with one that has
+ *  no copy yet, is shown as the message the service sent. */
+import type { TranslationOf } from '../../core';
+import type { errors as zhErrors } from '../zh/errors';
+
+export const errors: TranslationOf<typeof zhErrors> = {
+  unknown: 'The action did not complete. Try again.',
+  auth: {
+    maintainer_required: 'A maintainer token is required: set KW_ADMIN_TOKEN in the deployment environment, or open the page on the machine itself.',
+    audit_token_required: 'A reviewer token is required: configure KW_AUDIT_TOKENS for a remote deployment.',
+    audit_tokens_invalid: 'The reviewer tokens (KW_AUDIT_TOKENS) are misconfigured.',
+    token_not_for_admin: 'This token is for decisions, not for managing the service.',
+    forbidden: 'You are not allowed to do this.',
+  },
+  config: {
+    demo_read_only: 'The configuration of the sample workspace cannot be changed: work in a copy of your own.',
+    read_only: 'The configuration file is read-only: change it where the service is deployed.',
+    version_conflict: 'The configuration was changed by someone else. Refresh and try again.',
+    invalid: 'The configuration is not valid: {error}',
+    prompts_dir: 'To save a Prompt override, set a separate prompts_dir in the startup configuration first.',
+    apply_failed: 'The configuration was saved but could not be applied ({error}): it was rolled back and the service kept running as it was.',
+  },
+  write: {
+    in_progress: 'Another write is in progress. Try again in a moment.',
+    busy: 'Another operation is in progress. Try again in a moment.',
+  },
+  model: {
+    endpoint_invalid: 'The model endpoint must be an HTTP(S) URL without credentials.',
+    request_failed: 'The model request did not succeed: check the endpoint, the credentials, and that the model supports tool calls.',
+    timeout: 'The model check timed out.',
+    auth: 'The model rejected the credentials: check the API key.',
+    not_found: 'The model endpoint has no such model: check the model name.',
+    unreachable: 'The model endpoint cannot be reached: check the address and the network.',
+  },
+  draft: {
+    not_found: 'This domain draft cannot be found. Choose the domain again.',
+    revision_changed: 'The draft was changed. Reload to continue.',
+    applied: 'This draft was already built with. Choose the domain again.',
+    base_changed: 'The knowledge base changed. Reload to continue.',
+    idempotency_mismatch: 'This confirmation belongs to another preview. Preview again, then build.',
+  },
+  discovery: {
+    no_documents: 'There are no documents to sample for a recommendation. Import documents first.',
+    running: 'A recommendation is still running. Wait for it, or stop it first.',
+    truncated: 'The model reached its token limit before it finished. Raise max_tokens for the extract model or turn off thinking mode, then retry; the domain preset works as it is.',
+    empty_response: 'The model returned no recommendation text. Check whether thinking mode is on for the model, then retry.',
+    invalid_json: 'The model did not return a complete JSON recommendation. Retry, or use the domain preset as it is.',
+    rejected: 'The types, relations or evidence the model recommended did not pass validation. Retry, or use the domain preset as it is.',
+    failed: 'The recommendation did not finish ({type}). Retry, or use the domain preset as it is.',
+    stale: 'The documents, version or model configuration the recommendation was based on have changed. Recommend again, or go back to the structure before it.',
+    interrupted: 'The service restarted and the recommendation did not finish. Recommend again.',
+    cancelled: 'The recommendation was stopped.',
+  },
+  blocker: {
+    config_conflict: 'The domain choice and the explicit setting {key} disagree: change it under Settings, or keep the same value in the draft.',
+    invalid_profile: 'The domain configuration is not valid. Fix it first: {error}',
+    discovery_stale: 'The documents, version or model configuration the recommendation was based on have changed. Recommend again, or go back to the structure before it.',
+    discovery_running: 'A recommendation is still running.',
+    no_documents: 'There are no documents to build from.',
+    git_required: 'A domain configuration needs Git version history: turn on git_snapshots.',
+  },
+  preview: {
+    stale: 'The inputs have changed. Preview again.',
+    blocked: 'The preview found problems to settle before the build can start.',
+    confirm_archive: 'Confirm that the removed types will be kept in the previous Git revision.',
+  },
+  build: {
+    busy: 'Another operation is in progress. Try again in a moment.',
+    not_resumable: 'This run has no staging area to resume from.',
+    pruned: 'The staging area of this run was cleaned up by the retention policy. Start a new build.',
+    not_active: 'This run is not in progress.',
+    published: 'This run holds the corpus snapshot of the published version and cannot be discarded.',
+    snapshot_missing: 'The corpus snapshot of the published version is missing, so there is nothing to diff against. Start a full build by hand.',
+    inputs_changed: 'The build inputs changed after staging. Restore the matching inputs, or start a new build.',
+    approved_changed: 'The knowledge base or the inputs changed after the preview. Preview again.',
+    publication_blocked: 'Publication was blocked: see the lint findings or the organizer failure in the report.',
+    inputs_stale: 'The inputs approved in the preview have changed. Preview again.',
+    git_required: 'A published domain configuration needs Git snapshots: turn on git_snapshots.',
+  },
+  answer: {
+    not_built: 'There is no knowledge base to ask yet. Build one first.',
+    failed: 'The answer did not complete: {error}',
+  },
+  doc: {
+    unsupported: 'That file name or document type is not supported.',
+    exists: 'A document with this name already exists. Use another file name.',
+    conversion_failed: 'The conversion did not succeed: {error}',
+    synced: 'This document was synced: delete it at its source, or take it out of the synced sources.',
+    unknown: 'This document cannot be found.',
+    not_found: 'This page cannot be found.',
+    slug_synced: 'This slug belongs to a synced document. Use another file name.',
+    slug_taken: 'Another source has the same slug. Use another file name.',
+  },
+  wiki: {
+    page_not_found: 'This wiki page cannot be found.',
+  },
+  sample: {
+    unknown: 'There is no such sample.',
+  },
+  sync: {
+    no_sources: 'No Feishu source is configured yet: add one in the configuration first.',
+  },
+  channel: {
+    unknown: 'There is no channel named {name}.',
+    field_not_declared: '{fields} is not a field the {name} channel declares.',
+    not_enabled: 'This channel is not on, so there is nothing to reconnect.',
+  },
+  notification: {
+    no_targets: 'No notification target is registered yet: register one in the deployment configuration, then choose it here.',
+    unknown_target: 'The target {id} is not registered on the deployment side.',
+    unknown_event: 'Unknown event type: {events}.',
+    invalid_detail: 'detail must be summary or detailed.',
+    demo: 'The sample workspace tells no one outside: work in a copy of your own.',
+    missing_target: 'There is no notification target named {id}.',
+    undeliverable: 'This target cannot be delivered to right now: {problem}',
+  },
+  mcp: {
+    field_from_env: '{field} comes from the environment variable {env} and cannot be changed here: adjust it where the service is deployed.',
+    version_required: 'Generating a token needs the configuration version of the form.',
+    one_action: 'Set, generate or clear: choose one of them.',
+    role_or_url: 'Name a role or a public_url.',
+  },
+  audit: {
+    replay_only_demo: 'Replay is only for the unchanged built-in sample in its initial decision state.',
+    busy: 'The model is busy. Try again in a moment, or retrieve evidence only.',
+    session_limit: 'This sample session has reached its limit of records.',
+    stale: 'The sample records were updated. Refresh.',
+    revision_unavailable: 'This earlier version is not available.',
+    index_missing: 'This earlier version has no audit index.',
+    draft_empty: 'Enter the text of the draft.',
+    sample_changed: "The sample's source text has changed; use a live check instead.",
+    unjudged: 'Not judged yet',
+    no_evidence: 'No source text was found to check against',
+    over_budget: 'Over the checking budget'
+  },
+  yaml: {
+    invalid: 'The YAML is not valid: {error}',
+    not_mapping: 'The configuration must be a mapping, one `name: value` a line.',
+    startup_only: 'Set {key} in the startup configuration.',
+    mask_unquoted: "Write the mask as '{mask}', or type the secret over it.",
+    mask_orphan: '{place} is still {mask} and has no earlier value to keep: type the secret.',
+    hand_edit: '{error}',
+  },
+};

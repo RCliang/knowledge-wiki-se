@@ -10,14 +10,16 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { api, type ChannelStanding, type IntegrationsDetail, type McpStanding } from '../api';
+import { useI18n } from '../i18n';
 import { NotificationsPanel } from './NotificationsPanel';
-import { MASK, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, slackManifest, shownState, sourceShown, stateVariant } from '../integrations';
+import { MASK, channelName, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, slackManifest, shownState, sourceShown, stateVariant } from '../integrations';
 
 /** The MCP card: the tools' standing, its tokens and public address, and the examples a caller
  * copies to reach them. A token made here is shown once — this answer alone. Each field says
  * where it takes its value from, and one the environment holds is read-only here. */
 function McpCard({ onSaved }: { onSaved: () => void }) {
   const showToast = useToast();
+  const { t, locale, describeError } = useI18n();
   const [detail, setDetail] = useState<McpStanding | null>(null);
   const [publicUrl, setPublicUrl] = useState('');
   const [role, setRole] = useState<'read' | 'operate' | ''>('');
@@ -31,16 +33,16 @@ function McpCard({ onSaved }: { onSaved: () => void }) {
       setDetail(standing);
       setPublicUrl(standing.public_url.value);
     } catch (err) {
-      showToast({ type: 'error', body: err instanceof Error ? err.message : String(err) });
+      showToast({ type: 'error', body: describeError(err) });
     }
-  }, [showToast]);
+  }, [showToast, describeError]);
   useEffect(() => {
     load();
   }, [load]);
 
   if (!detail) return null;
   const endpoint = mcpEndpoint(detail.public_url.value, typeof window === 'undefined' ? '' : window.location.origin);
-  const standing = mcpStanding(Boolean(detail.read.configured), Boolean(detail.operate.configured));
+  const standing = mcpStanding(Boolean(detail.read.configured), Boolean(detail.operate.configured), locale);
   const examples = mcpExamples(endpoint.url, made ?? undefined);
 
   const run = async (form: Parameters<typeof api.saveMcp>[0], said: string) => {
@@ -52,7 +54,7 @@ function McpCard({ onSaved }: { onSaved: () => void }) {
       await load();
       onSaved();
     } catch (err) {
-      showToast({ type: 'error', body: err instanceof Error ? err.message : String(err) });
+      showToast({ type: 'error', body: describeError(err) });
     } finally {
       setWorking(false);
     }
@@ -65,56 +67,55 @@ function McpCard({ onSaved }: { onSaved: () => void }) {
         <Badge label={standing.label} variant={standing.variant as 'neutral'} />
       </HStack>
       <Text size="sm" color="secondary">
-        知识库作为 MCP 工具（{detail.endpoint}）供机器人、智能体与工作流调用。只读令牌可提问与阅读；运维令牌还可构建与同步。
-        两者均不授予渠道管理权。
+        {t('integrations.mcp.intro', { endpoint: detail.endpoint })}
       </Text>
       <HStack gap={2} vAlign="center" wrap="wrap">
-        <Badge label={`只读令牌：${sourceShown(detail.read.source)}`} variant="neutral" />
-        <Badge label={`运维令牌：${sourceShown(detail.operate.source)}`} variant="neutral" />
-        <Badge label={`public_url：${sourceShown(detail.public_url.source)}`} variant="neutral" />
+        <Badge label={t('integrations.mcp.readTokenSource', { source: sourceShown(detail.read.source, locale) })} variant="neutral" />
+        <Badge label={t('integrations.mcp.operateTokenSource', { source: sourceShown(detail.operate.source, locale) })} variant="neutral" />
+        <Badge label={t('integrations.mcp.publicUrlSource', { source: sourceShown(detail.public_url.source, locale) })} variant="neutral" />
       </HStack>
 
       <HStack gap={2} vAlign="center" wrap="wrap">
         <select
-          aria-label="令牌角色"
+          aria-label={t('integrations.mcp.roleLabel')}
           value={role}
           onChange={(e) => setRole(e.target.value as 'read' | 'operate' | '')}
           style={{ padding: '6px 10px' }}
         >
-          <option value="">选择令牌角色…</option>
-          <option value="read">只读令牌（mcp_token）</option>
-          <option value="operate">运维令牌（mcp_operate_token）</option>
+          <option value="">{t('integrations.mcp.rolePlaceholder')}</option>
+          <option value="read">{t('integrations.mcp.roleRead')}</option>
+          <option value="operate">{t('integrations.mcp.roleOperate')}</option>
         </select>
-        <Button label="生成新令牌" size="sm" isDisabled={!role || working}
-                onClick={() => role && run({ version: detail.version, role, generate: true }, '令牌已生成，只显示这一次，请立即复制保存')} />
-        <Button label="设置为输入的值" size="sm" isDisabled={!role || !handSet || working}
-                onClick={() => role && run({ version: detail.version, role, value: handSet }, '令牌已设置并生效')} />
-        <Button label="撤销该令牌" size="sm" variant="secondary" isDisabled={!role || working}
-                onClick={() => role && run({ version: detail.version, role, clear: true }, '令牌已撤销，端点对它关闭')} />
+        <Button label={t('integrations.mcp.generate')} size="sm" isDisabled={!role || working}
+                onClick={() => role && run({ version: detail.version, role, generate: true }, t('integrations.mcp.generatedToast'))} />
+        <Button label={t('integrations.mcp.setEntered')} size="sm" isDisabled={!role || !handSet || working}
+                onClick={() => role && run({ version: detail.version, role, value: handSet }, t('integrations.mcp.setToast'))} />
+        <Button label={t('integrations.mcp.revoke')} size="sm" variant="secondary" isDisabled={!role || working}
+                onClick={() => role && run({ version: detail.version, role, clear: true }, t('integrations.mcp.revokedToast'))} />
       </HStack>
-      <TextArea label="手工输入令牌值（至少 8 位，无空格）" value={handSet} onChange={setHandSet} rows={1}
+      <TextArea label={t('integrations.mcp.handSetValue')} value={handSet} onChange={setHandSet} rows={1}
                 isLabelHidden hasSpellCheck={false} />
-      <TextArea label={`public_url（站外链接的基地址）${detail.public_url.editable ? '' : ' · 环境变量提供，只读'}`}
+      <TextArea label={`${t('integrations.mcp.publicUrlLabel')}${detail.public_url.editable ? '' : t('integrations.mcp.publicUrlReadonly')}`}
                 value={publicUrl} onChange={setPublicUrl} rows={1} hasSpellCheck={false}
                 isDisabled={!detail.public_url.editable} />
       {detail.public_url.editable && (
-        <Button label="保存 public_url" size="sm" isDisabled={publicUrl === detail.public_url.value || working}
-                onClick={() => run({ version: detail.version, public_url: publicUrl }, 'public_url 已保存')} />
+        <Button label={t('integrations.mcp.savePublicUrl')} size="sm" isDisabled={publicUrl === detail.public_url.value || working}
+                onClick={() => run({ version: detail.version, public_url: publicUrl }, t('integrations.mcp.publicUrlSavedToast'))} />
       )}
 
       {made && (
-        <Banner status="info" title="新令牌（只显示这一次，关闭后无法再查看）" description={made} />
+        <Banner status="info" title={t('integrations.mcp.newTokenTitle')} description={made} />
       )}
       {endpoint.previewOnly && (
-        <Banner status="warning" title="端点预览使用当前浏览器地址"
-                description="未配置 public_url，以下示例使用你当前的访问地址，仅代表当前访问位置；对外接入请先配置 public_url。" />
+        <Banner status="warning" title={t('integrations.mcp.previewTitle')}
+                description={t('integrations.mcp.previewBody')} />
       )}
       <VStack gap={2}>
-        <Text size="sm" color="secondary">Cursor · .cursor/mcp.json</Text>
+        <Text size="sm" color="secondary">{t('integrations.mcp.exampleCursor')}</Text>
         <pre style={{ margin: 0, padding: 12, background: 'var(--sys-color-surface-variant, #f5f5f5)', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>{examples.cursor}</pre>
-        <Text size="sm" color="secondary">Claude Code</Text>
+        <Text size="sm" color="secondary">{t('integrations.mcp.exampleClaude')}</Text>
         <pre style={{ margin: 0, padding: 12, background: 'var(--sys-color-surface-variant, #f5f5f5)', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>{examples.claude}</pre>
-        <Text size="sm" color="secondary">Python</Text>
+        <Text size="sm" color="secondary">{t('integrations.mcp.examplePython')}</Text>
         <pre style={{ margin: 0, padding: 12, background: 'var(--sys-color-surface-variant, #f5f5f5)', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>{examples.python}</pre>
       </VStack>
     </VStack>
@@ -125,12 +126,13 @@ function McpCard({ onSaved }: { onSaved: () => void }) {
  * the configuration against the platform, connect again. */
 function ChannelCard({ standing, version, onSaved }: { standing: ChannelStanding; version: string; onSaved: () => void }) {
   const showToast = useToast();
+  const { t, locale, describeError } = useI18n();
   const name = standing.name;
   const [values, setValues] = useState<Record<string, string | boolean>>({});
   const [working, setWorking] = useState('');
   const [shownGuide, setShownGuide] = useState(false);
 
-  const fields = fieldsOf(name);
+  const fields = fieldsOf(name, locale);
   const set = (key: string, value: string | boolean) => setValues((was) => ({ ...was, [key]: value }));
   useEffect(() => {
     const initial: Record<string, string | boolean> = {};
@@ -152,7 +154,7 @@ function ChannelCard({ standing, version, onSaved }: { standing: ChannelStanding
       if (note) showToast({ body: note });
       onSaved();
     } catch (err) {
-      showToast({ type: 'error', body: err instanceof Error ? err.message : String(err) });
+      showToast({ type: 'error', body: describeError(err) });
     } finally {
       setWorking('');
     }
@@ -161,14 +163,14 @@ function ChannelCard({ standing, version, onSaved }: { standing: ChannelStanding
   return (
     <VStack gap={3}>
       <HStack gap={2} vAlign="center">
-        <Heading level={3}>{name === 'feishu' ? '飞书' : 'Slack'}</Heading>
-        <Badge label={shownState(standing.state)} variant={stateVariant(standing.state) as 'neutral'} />
+        <Heading level={3}>{channelName(name, locale)}</Heading>
+        <Badge label={shownState(standing.state, locale)} variant={stateVariant(standing.state) as 'neutral'} />
         {!standing.installed && (
-          <Badge label={`未安装 SDK：pip install ${name === 'feishu' ? 'lark-oapi' : 'slack-bolt'}`} variant="yellow" />
+          <Badge label={t('integrations.channel.sdkMissing', { package: name === 'feishu' ? 'lark-oapi' : 'slack-bolt' })} variant="yellow" />
         )}
       </HStack>
       {standing.detail && (
-        <Banner status={standing.state === 'error' ? 'error' : 'info'} title="渠道状态"
+        <Banner status={standing.state === 'error' ? 'error' : 'info'} title={t('integrations.channel.statusTitle')}
                 description={standing.detail} isDismissable={false} />
       )}
 
@@ -194,47 +196,47 @@ function ChannelCard({ standing, version, onSaved }: { standing: ChannelStanding
       </VStack>
 
       <HStack gap={2}>
-        <Button label="保存并应用" size="sm" isLoading={working === 'save'} isDisabled={!standing.installed && Boolean(values.enabled)}
+        <Button label={t('integrations.channel.saveApply')} size="sm" isLoading={working === 'save'} isDisabled={!standing.installed && Boolean(values.enabled)}
                 onClick={() => call('save', async () => {
                   const reply = await api.saveChannel(name, formOf(name, values, version, standing.settings));
-                  return { said: `已保存并应用（${shownState(reply.state as ChannelStanding['state'])}）` };
+                  return { said: t('integrations.channel.savedApplyToast', { state: shownState(reply.state as ChannelStanding['state'], locale) }) };
                 })} />
-        <Button label="测试连接" size="sm" variant="secondary" isLoading={working === 'test'}
+        <Button label={t('integrations.channel.test')} size="sm" variant="secondary" isLoading={working === 'test'}
                 onClick={() => call('test', async () => {
                   const reply = await api.testChannel(name);
-                  return { said: reply.detail || shownState(reply.state as ChannelStanding['state']) };
+                  return { said: reply.detail || shownState(reply.state as ChannelStanding['state'], locale) };
                 })} />
-        <Button label="重连" size="sm" variant="secondary" isLoading={working === 'reconnect'} isDisabled={!standing.enabled}
+        <Button label={t('integrations.channel.reconnect')} size="sm" variant="secondary" isLoading={working === 'reconnect'} isDisabled={!standing.enabled}
                 onClick={() => call('reconnect', async () => {
                   await api.reconnectChannel(name);
-                  return { said: '已请求重连' };
+                  return { said: t('integrations.channel.reconnectToast') };
                 })} />
         {name === 'feishu' && (
-          <Button label={shownGuide ? '收起接入指引' : '展开接入指引'} size="sm" variant="ghost"
+          <Button label={shownGuide ? t('integrations.channel.guideCollapse') : t('integrations.channel.guideExpand')} size="sm" variant="ghost"
                   onClick={() => setShownGuide((was) => !was)} />
         )}
       </HStack>
 
       {name === 'feishu' && shownGuide && (
         <VStack gap={1}>
-          <Text size="sm" color="secondary">① 在飞书开放平台创建企业自建应用，记下 App ID 与 App Secret；</Text>
-          <Text size="sm" color="secondary">② 为应用开通「接收消息 im:message」「发送消息 im:message:send」等权限；</Text>
-          <Text size="sm" color="secondary">③ 在「事件与回调」选择长连接（WebSocket）模式，订阅「接收消息 im.message.receive_v1」；</Text>
-          <Text size="sm" color="secondary">④ 发布应用版本并等待审核通过，然后把凭据填入上方表单保存。</Text>
+          <Text size="sm" color="secondary">{t('integrations.guide.step1')}</Text>
+          <Text size="sm" color="secondary">{t('integrations.guide.step2')}</Text>
+          <Text size="sm" color="secondary">{t('integrations.guide.step3')}</Text>
+          <Text size="sm" color="secondary">{t('integrations.guide.step4')}</Text>
         </VStack>
       )}
       {name === 'slack' && (
         <details>
-          <summary style={{ cursor: 'pointer', fontSize: 13 }}>Slack App Manifest 模板（Socket Mode）</summary>
+          <summary style={{ cursor: 'pointer', fontSize: 13 }}>{t('integrations.channel.manifestSummary')}</summary>
           <pre style={{ margin: '8px 0 0', padding: 12, background: 'var(--sys-color-surface-variant, #f5f5f5)', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>
-            {slackManifest([], [])}
+            {slackManifest([], [], locale)}
           </pre>
         </details>
       )}
 
       <VStack gap={1}>
-        <Text size="sm" color="secondary">运行指标</Text>
-        {metricLines(standing.metrics).map((line) => (
+        <Text size="sm" color="secondary">{t('integrations.metric.title')}</Text>
+        {metricLines(standing.metrics, locale).map((line) => (
           <Text key={line} size="sm" color="secondary">{line}</Text>
         ))}
       </VStack>
@@ -245,6 +247,7 @@ function ChannelCard({ standing, version, onSaved }: { standing: ChannelStanding
 /** The whole integrations tab: the MCP tools and every chat channel, for a maintainer alone —
  * anyone else is told so, and shown which entrances there are instead. */
 export function IntegrationsPanel({ isMaintainer = true }: { isMaintainer?: boolean }) {
+  const { t, describeError } = useI18n();
   const [detail, setDetail] = useState<IntegrationsDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -255,11 +258,11 @@ export function IntegrationsPanel({ isMaintainer = true }: { isMaintainer?: bool
     try {
       setDetail(await api.getIntegrations());
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [describeError]);
 
   useEffect(() => {
     load();
@@ -268,12 +271,12 @@ export function IntegrationsPanel({ isMaintainer = true }: { isMaintainer?: bool
   if (loading) {
     return (
       <HStack hAlign="center" padding={6}>
-        <Spinner label="加载集成状态..." />
+        <Spinner label={t('integrations.panel.loading')} />
       </HStack>
     );
   }
   if (error) {
-    return <Banner status="error" title="无法读取集成状态" description={error} isDismissable onDismiss={() => setError(null)} />;
+    return <Banner status="error" title={t('integrations.panel.loadFailed')} description={error} isDismissable onDismiss={() => setError(null)} />;
   }
   if (!detail) return null;
 
@@ -285,10 +288,9 @@ export function IntegrationsPanel({ isMaintainer = true }: { isMaintainer?: bool
         <ChannelCard key={standing.name} standing={standing} version={detail.version} onSaved={load} />
       ))}
       <VStack gap={2}>
-        <Heading level={3}>社区及工作流</Heading>
+        <Heading level={3}>{t('integrations.community.title')}</Heading>
         <Text size="sm" color="secondary">
-          钉钉、企微、Discord、Teams 等可通过适配器接入（社区指南与贡献模板整理中）；Dify、n8n
-          等工作流平台可直接使用上方的 MCP 端点，或经授权的 /api/query REST 接口。对外暴露管理端口前请先配置访问控制与请求限额。
+          {t('integrations.community.body')}
         </Text>
       </VStack>
     </VStack>

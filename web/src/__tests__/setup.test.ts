@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { editRelations, editTypes, relationText, typeText } from '../setup';
+import { editRelations, editTypes, relationText, shownTypeText, typeText } from '../setup';
 import { parseRoute, formatRoute } from '../route';
 import type { DomainProfile } from '../api';
 
@@ -15,6 +15,18 @@ describe('setup', () => {
     expect(editTypes(profile, 'work: 新作品').relations).toEqual({});
     expect(() => editTypes(profile, 'work\nwork')).toThrow();
     expect(() => editTypes(profile, '')).toThrow();
+  });
+  it('writes back only the lines the reader wrote, not what the language on show made of the rest', () => {
+    const shown = { title: 'Reading', entity_types: { work: 'Work', person: 'Author' }, examples: [] };
+    expect(shownTypeText(profile, shown)).toBe('work: Work\nperson: Author');
+    // One line added to the text as shown in English: the two shown lines are not the reader's words.
+    const edited = editTypes(profile, 'work: Work\nperson: Author\nplace: Reading room', 'en', shown);
+    expect(edited.entity_types).toEqual({ work: '作品', person: '作者', place: 'Reading room' });
+    expect(edited.relations).toEqual(profile.relations);
+    // A line the reader changed is saved as written.
+    expect(editTypes(profile, 'work: Works read this year\nperson: Author', 'en', shown).entity_types.work).toBe('Works read this year');
+    // Without a translation on show there is nothing to tell apart: the text is the reader's.
+    expect(editTypes(profile, 'work: Work\nperson: Author', 'en').entity_types).toEqual({ work: 'Work', person: 'Author' });
   });
   it('validates relation endpoints and supports deleting a recommendation', () => {
     expect(relationText(profile)).toBe('by: work -> person');

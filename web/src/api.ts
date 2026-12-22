@@ -1,6 +1,11 @@
 import { createSSEReader } from './sse';
+import { ApiError } from './apiError';
+import { currentLocale } from './i18n/core';
+import type { DemoSample } from './route';
 
 /** Typed client for kwiki.server FastAPI & SSE endpoints. */
+
+export type { DemoSample };
 
 export interface WikiTreePage {
   path: string;
@@ -39,6 +44,8 @@ export interface SourceRef {
   source_line?: number;
   approximate?: boolean;
   value?: string;
+  /** Which pre-built sample the document is from, when it is from one rather than the workspace. */
+  sample?: DemoSample;
 }
 
 /** An earlier question and its answer, sent along with a follow-up question. */
@@ -82,10 +89,10 @@ export interface ConflictItem {
   sources: SourceRef[];
 }
 
-export const changeNames = { added: '+ 本次新增', changed: '证据变化', returned: '再次出现', removed: '− 已消除', missing: '本版未检出' };
-export const statusNames = { open: '待处理', acknowledged: '已确认', resolved: '已裁决' };
-export type Change = keyof typeof changeNames;
-export type Status = keyof typeof statusNames;
+/** How a publication changed an issue, and how it stands: named in messages under `conflicts` by
+ * these keys (`changeName`, `statusName` in labels.ts). */
+export type Change = 'added' | 'changed' | 'returned' | 'removed' | 'missing';
+export type Status = 'open' | 'acknowledged' | 'resolved';
 export interface Decision {
   status: Status;
   related_issue?: string | null;
@@ -115,7 +122,14 @@ export interface AuditReport {
   checked: number;
   unchecked: number;
   skipped: number;
-  rows: {kind: 'new' | 'existing' | 'consistent' | 'change' | 'unknown'; title: string; claim: string; reason: string; sources: SourceRef[]}[];
+  /** The draft a sample was replayed from; a live check has none. */
+  sample?: string;
+  rows: {
+    kind: 'new' | 'existing' | 'consistent' | 'change' | 'unknown'; title: string; claim: string;
+    /** What the service itself says of a passage is named by `reason_code`, so that the page can say
+     * it in the reader's language; a reason the model wrote is kept as it came. */
+    reason: string; reason_code?: string; sources: SourceRef[];
+  }[];
 }
 export interface ConflictsResponse {
   revision: string;
@@ -191,6 +205,9 @@ export interface RunSummary {
   created_at?: string;
   started_at?: string;
   finished_at?: string;
+  /** The service's stable name for `error`, when the failure is one it names. */
+  error_code?: string | null;
+  error_params?: Record<string, unknown> | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -383,16 +400,7 @@ export interface StreamEvent {
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
-  if (!res.ok) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const data = await res.json();
-      if (data?.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
-    } catch {
-      // keep status text
-    }
-    throw new Error(detail);
-  }
+  if (!res.ok) throw (await ApiError.from(res)) ?? new ApiError(`${res.status} ${res.statusText}`, res.status);
   return res.json() as Promise<T>;
 }
 
@@ -402,14 +410,7 @@ async function consumeSSE(
   signal?: AbortSignal,
 ): Promise<void> {
   if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const data = await res.json();
-      if (data?.detail) detail = String(data.detail);
-    } catch {
-      // ignore
-    }
-    throw new Error(detail);
+    throw (await ApiError.from(res)) ?? new ApiError(`${res.status} ${res.statusText}`, res.status);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -422,6 +423,14 @@ async function consumeSSE(
   }
 }
 
+/** A built-in domain's title, type descriptions and example questions in the reader's language, by
+ * stable id. The fields above stay as they are saved and built with; a description the reader
+ * changed is shown as it is, not translated. */
+export interface ProfileDisplay {
+  title: string;
+  entity_types: Record<string, string>;
+  examples: string[];
+}
 export interface DomainProfile {
   schema_version: 1;
   id: string;
@@ -433,13 +442,22 @@ export interface DomainProfile {
   rules: string[];
   templates: Record<string, string>;
   examples: string[];
+  /** Present when the service was asked for a language. */
+  display?: ProfileDisplay;
+}
+/** A reason the service names for why a build cannot start: its stable code, what its message was
+ * filled with, and that message. */
+export interface Coded {
+  code: string;
+  params?: Record<string, unknown>;
+  message: string;
 }
 export interface ProfileDraft {
   draft_id: string;
   revision: number;
   profile: DomainProfile;
   proposal?: { sampled: string[]; evidence: {kind: 'type' | 'relation'; id: string; name: string; doc_slug: string; quote: string}[] };
-  discovery?: { job_id: string; status: string; error?: string };
+  discovery?: { job_id: string; status: string; error?: string; code?: string; params?: Record<string, unknown> };
 }
 export interface ProfileStatus {
   built: boolean;
@@ -449,6 +467,8 @@ export interface ProfileStatus {
   revision: string;
   read_only_config: boolean;
   configuration_error?: string | null;
+  /** True while the service runs on the built-in sample workspace (`serve --demo`). */
+  demo?: boolean;
 }
 export interface ProfilePreview {
   preview_id: string;
@@ -457,6 +477,8 @@ export interface ProfilePreview {
   affected_pages: number;
   removed_types: string[];
   blockers: string[];
+  /** The same reasons as `blockers`, named: what the page shows in the reader's language. */
+  blocker_codes?: Coded[];
   mode: string;
 }
 export interface SpaceOverview {
@@ -467,19 +489,23 @@ export interface SpaceOverview {
   conflict_mentions: number;
   open_questions: string[];
   latest_change?: {sha: string; date: string; subject: string} | null;
+  /** What each entity type is called, as a sample's domain names it in the language asked for. */
+  type_names?: Record<string, string>;
 }
 const jsonBody = (method: string, body: unknown): RequestInit => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 });
 
 export const api = {
-  profiles: () => request<DomainProfile[]>('/api/profiles'),
-  profileStatus: () => request<ProfileStatus>('/api/profile'),
+  /** The built-in domains. `lang` names the language their title, type descriptions and example
+   * questions are shown in; what is saved and built with does not change with it. */
+  profiles: (lang?: string) => request<DomainProfile[]>('/api/profiles' + (lang ? '?lang=' + encodeURIComponent(lang) : '')),
+  profileStatus: (lang?: string) => request<ProfileStatus>('/api/profile' + (lang ? '?lang=' + encodeURIComponent(lang) : '')),
   overview: () => request<SpaceOverview>('/api/overview'),
   getSetupModel: () => request<{base_url: string; model: string}>('/api/setup/model'),
   saveSetupModel: (base_url: string, model: string, api_key?: string) =>
     request<{base_url: string; model: string}>('/api/setup/model', jsonBody('POST', {base_url, model, api_key})),
-  checkModel: () => request<{model?: string; text: string; tools: string; vision?: string; streaming?: string; error?: string}>(
+  checkModel: () => request<{model?: string; text: string; tools: string; vision?: string; streaming?: string; error?: string; error_code?: string}>(
     '/api/setup/check', { method: 'POST' }),
   createDraft: (profile_id: string, version: number) =>
     request<ProfileDraft>('/api/profile/drafts', jsonBody('POST', {profile_id, version})),
@@ -515,6 +541,10 @@ export const api = {
   preview: (text: string, replay: boolean, retrieve_only: boolean, signal: AbortSignal) =>
     request<AuditReport>('/api/audits/preview', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({text, replay, retrieve_only}), signal}),
+
+  /** The fixed report on a pre-built sample's own draft, read from that sample's documents. */
+  sampleReplay: (sample: DemoSample, signal: AbortSignal) =>
+    request<AuditReport>(`/api/demo/${encodeURIComponent(sample)}/audits/replay`, {signal}),
 
   getWikiPage: (path: string) =>
     request<WikiPageData>(`/api/wiki/page/${path.split('/').map(encodeURIComponent).join('/')}`),
@@ -573,9 +603,12 @@ export const api = {
 
   getBot: () => request<BotState>('/api/bot'),
 
-  getSourceDoc: (slug: string, runId?: string | null, demo = false) => {
+  /** The text of a source document. `sample` names the pre-built sample it is from; without it the
+   * document is the workspace's own, as of the run that published it when `runId` is given. */
+  getSourceDoc: (slug: string, runId?: string | null, sample?: DemoSample) => {
     const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
-    return request<{ doc_slug: string; text: string }>(`/api/${demo ? "demo/" : ""}docs/${encodeURIComponent(slug)}${qs}`);
+    const base = sample ? `/api/demo/${encodeURIComponent(sample)}` : '/api';
+    return request<{ doc_slug: string; text: string }>(`${base}/docs/${encodeURIComponent(slug)}${qs}`);
   },
 
   syncFeishu: (dryRun = false, stageOnly = false) =>
@@ -705,16 +738,24 @@ export const api = {
 };
 
 
-export const demoWiki: Pick<typeof api, 'getWikiTree' | 'getWikiRevision' | 'getWikiPage' | 'getWikiGraph' | 'searchWiki'> = {
-  getWikiTree: () => request<WikiTree>('/api/demo/wiki/tree'),
-  getWikiRevision: () => request<{ revision: string }>('/api/demo/wiki/revision'),
-  getWikiPage: (path) => request<WikiPageData>(`/api/demo/wiki/page/${path.split('/').map(encodeURIComponent).join('/')}`),
-  getWikiGraph: (params) => {
-    const query = new URLSearchParams();
-    if (params?.entity_type) query.set('entity_type', params.entity_type);
-    if (params?.center) query.set('center', params.center);
-    if (params?.hops !== undefined) query.set('hops', String(params.hops));
-    return request<WikiGraph>(`/api/demo/wiki/graph?${query}`);
-  },
-  searchWiki: (q) => request<SearchResult>(`/api/demo/wiki/search?q=${encodeURIComponent(q)}`),
+export type WikiLibrary = Pick<typeof api, 'getWikiTree' | 'getWikiRevision' | 'getWikiPage' | 'getWikiGraph' | 'searchWiki' | 'overview'>;
+
+/** The library of one pre-built sample. A sample is read through its own address, so that nothing
+ * of one sample is ever shown as another's. */
+export const demoWiki = (sample: DemoSample): WikiLibrary => {
+  const root = `/api/demo/${encodeURIComponent(sample)}`;
+  return {
+    getWikiTree: () => request<WikiTree>(`${root}/wiki/tree`),
+    getWikiRevision: () => request<{ revision: string }>(`${root}/wiki/revision`),
+    getWikiPage: (path) => request<WikiPageData>(`${root}/wiki/page/${path.split('/').map(encodeURIComponent).join('/')}`),
+    getWikiGraph: (params) => {
+      const query = new URLSearchParams();
+      if (params?.entity_type) query.set('entity_type', params.entity_type);
+      if (params?.center) query.set('center', params.center);
+      if (params?.hops !== undefined) query.set('hops', String(params.hops));
+      return request<WikiGraph>(`${root}/wiki/graph?${query}`);
+    },
+    searchWiki: (q) => request<SearchResult>(`${root}/wiki/search?q=${encodeURIComponent(q)}`),
+    overview: () => request<SpaceOverview>(`${root}/overview?lang=${currentLocale()}`),
+  };
 };

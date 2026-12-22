@@ -9,12 +9,22 @@ import { HStack, VStack } from '@astryxdesign/core/Stack';
 import { Card } from '@astryxdesign/core/Card';
 import { Banner } from '@astryxdesign/core/Banner';
 import { List, ListItem } from '@astryxdesign/core/List';
-import { api, type AuditReport, type ConflictsResponse } from '../api';
-
-const kinds = {new: '疑似新冲突', existing: '已有争议', consistent: '符合现行口径', change: '拟变更决策', unknown: '待核对'};
-const modes = {replay: '示例报告回放', retrieval: '仅展示检索证据 · 尚未判断冲突', model: '模型审计 · 请核对原文'};
+import { api, type AuditReport, type ConflictsResponse, type DemoSample } from '../api';
+import { useI18n } from '../i18n';
 
 export function AuditPreview({data}: {data: ConflictsResponse}) {
+  const { t, format, describeError, describeCode, locale } = useI18n();
+  const kinds = {new: t('conflicts.preview.kind.new'), existing: t('conflicts.preview.kind.existing'),
+    consistent: t('conflicts.preview.kind.consistent'), change: t('conflicts.preview.kind.change'),
+    unknown: t('conflicts.preview.kind.unknown')};
+  const modes = {replay: t('conflicts.preview.mode.replay'), retrieval: t('conflicts.preview.mode.retrieval'),
+    model: t('conflicts.preview.mode.model')};
+  // Under the built-in demo each language tries its own sample first; the other stays one click away.
+  const samples: [DemoSample, 'conflicts.preview.trySample' | 'conflicts.preview.tryOtherSample'][] =
+    locale === 'en' ? [['reading', 'conflicts.preview.trySample'], ['engineering', 'conflicts.preview.tryOtherSample']]
+      : [['engineering', 'conflicts.preview.trySample'], ['reading', 'conflicts.preview.tryOtherSample']];
+  // What the service says of a passage itself is said in the reader's language; what a model wrote is kept.
+  const reasonOf = (r: AuditReport['rows'][number]) => r.reason_code ? describeCode(r.reason_code, null, r.reason) : r.reason;
   const [draft, setDraft] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [report, setReport] = useState<AuditReport>();
@@ -34,21 +44,23 @@ export function AuditPreview({data}: {data: ConflictsResponse}) {
     setCopied(false);
   }
 
-  async function run(replay = false, retrieve = false) {
-    const text = replay ? data.sample : draft;
-    if (replay) setFile(null);
+  async function run(replay = false, retrieve = false, sample?: DemoSample) {
+    const text = sample ? '' : replay ? data.sample : draft;
+    if (replay || sample) setFile(null);
     edit(text);
     setBusy(true);
     const c = new AbortController();
     controller.current = c;
     try {
-      const result = await api.preview(text, replay, retrieve, c.signal);
+      const result = sample ? await api.sampleReplay(sample, c.signal)
+        : await api.preview(text, replay, retrieve, c.signal);
       if (!c.signal.aborted) {
+        if (sample) setDraft(result.sample ?? '');
         setSelected(0);
         setReport(result);
       }
     } catch (err) {
-      if (!c.signal.aborted) setError(String(err));
+      if (!c.signal.aborted) setError(describeError(err));
     } finally {
       if (!c.signal.aborted) setBusy(false);
     }
@@ -57,57 +69,62 @@ export function AuditPreview({data}: {data: ConflictsResponse}) {
   async function copy() {
     if (!report) return;
     const lines = report.rows.map(row => [
-      kinds[row.kind] + ' · ' + row.claim, row.reason,
+      kinds[row.kind] + t('common.misc.pairSeparator') + row.claim, reasonOf(row),
       ...row.sources.map(src => src.title + ' L' + src.source_line + ' — ' + src.quote),
     ].join('\n'));
     try {
       await navigator.clipboard.writeText([modes[report.mode], report.revision, ...lines].join('\n\n'));
       setCopied(true);
     } catch {
-      setError('无法使用剪贴板，请在安全连接或 localhost 上重试');
+      setError(t('common.misc.copyFailed'));
     }
   }
 
   const row = report?.rows[selected];
   return <VStack gap={4}>
     <HStack hAlign="between" wrap="wrap" vAlign="center" gap={2}>
-      <Heading level={3}>评审前检查 · Diff Audit</Heading>
-      {data.demo && !data.decision_version && <Button label="试用示例 PRD" variant="secondary" onClick={() => run(true)} />}
+      <Heading level={3}>{t('conflicts.preview.title')}</Heading>
+      {data.demo && <HStack gap={2} wrap="wrap">
+        {samples.filter(([name]) => name !== 'engineering' || !data.decision_version).map(([name, key]) =>
+          <Button key={name} label={t(key)} variant="secondary" onClick={() => run(true, false, name)} />)}
+      </HStack>}
     </HStack>
-    <TextArea label="待评审草稿" placeholder="粘贴 PRD 或评审纪要，建议每条规则单独一行" rows={4}
+    {data.demo && <Text color="secondary" size="sm">{t('conflicts.preview.sampleNote')}</Text>}
+    <TextArea label={t('conflicts.preview.draftLabel')} placeholder={t('conflicts.preview.draftPlaceholder')} rows={4}
       value={draft} onChange={v => {setFile(null); edit(v);}} />
-    <FileInput label="读取本地文本" isLabelHidden placeholder="选择 Markdown 或 TXT 文件" accept=".md,.txt,.markdown"
+    <FileInput label={t('conflicts.preview.fileLabel')} isLabelHidden placeholder={t('conflicts.preview.filePlaceholder')} accept=".md,.txt,.markdown"
       maxSize={120000} value={file} onChange={async value => {
         const f = Array.isArray(value) ? value[0] : value;
         setFile(f);
         edit('');
         if (f) {
-          try { edit(await f.text()); } catch { setError('文件读取失败'); }
+          try { edit(await f.text()); } catch { setError(t('conflicts.preview.fileReadFailed')); }
         }
       }} />
-    <Text color="secondary" size="sm">实时检查会向配置的问答模型发送草稿片段和候选证据。仅检索不调用模型。最多 3 万字，检查前 12 个片段，每段最多 600 字，不写入知识库。</Text>
+    <Text color="secondary" size="sm">{t('conflicts.preview.explain')}</Text>
     <HStack gap={2} wrap="wrap" vAlign="center">
-      <Button label={busy ? '检查中…' : '实时检查'} isDisabled={busy || !draft.trim() || draft.length > 30000} onClick={() => run()} />
-      <Button label="仅检索证据" variant="secondary" isDisabled={busy || !draft.trim() || draft.length > 30000} onClick={() => run(false, true)} />
-      {busy && <Button label="取消" variant="ghost" onClick={() => edit(draft)} />}
-      {report && <Button label={copied ? '已复制' : '复制评审意见'} variant="secondary" onClick={copy} />}
+      <Button label={busy ? t('conflicts.preview.checking') : t('conflicts.preview.check')} isDisabled={busy || !draft.trim() || draft.length > 30000} onClick={() => run()} />
+      <Button label={t('conflicts.preview.retrieveOnly')} variant="secondary" isDisabled={busy || !draft.trim() || draft.length > 30000} onClick={() => run(false, true)} />
+      {busy && <Button label={t('common.action.cancel')} variant="ghost" onClick={() => edit(draft)} />}
+      {report && <Button label={copied ? t('common.action.copied') : t('conflicts.preview.copyReview')} variant="secondary" onClick={copy} />}
     </HStack>
     {error && <Banner status="error" title={error} />}
     {report && <>
       <Banner status={report.mode === 'retrieval' ? 'warning' : 'info'} title={modes[report.mode]}
-        description={'已判断 ' + report.checked + ' · 未判断 ' + report.unchecked + '（含跳过 ' + report.skipped + '） · 基线 ' + report.revision.slice(0, 16) + ' · 裁决版本 ' + report.decision_version} />
+        description={t('conflicts.preview.reportSummary', {checked: format.number(report.checked), unchecked: format.number(report.unchecked),
+          skipped: format.number(report.skipped), revision: report.revision.slice(0, 16), version: format.number(report.decision_version)})} />
       {row && <>
         <Heading level={3}>{row.title}</Heading>
         <Grid columns={{minWidth: 280, max: 2}} gap={3}>
           <Card variant="yellow" padding={4}>
-            <VStack gap={3}><Text color="secondary" weight="semibold">A　待评审草稿</Text>
-              <Heading level={4}>{row.claim}</Heading><Text>{row.reason}</Text></VStack>
+            <VStack gap={3}><Text color="secondary" weight="semibold">{t('conflicts.preview.sideADraft')}</Text>
+              <Heading level={4}>{row.claim}</Heading><Text>{reasonOf(row)}</Text></VStack>
           </Card>
           <Card variant="blue" padding={4}>
-            <VStack gap={3}><Text color="secondary" weight="semibold">B　已发布原文</Text>
-              {!row.sources.length && <Text>暂无可核对的原文</Text>}
+            <VStack gap={3}><Text color="secondary" weight="semibold">{t('conflicts.preview.sideBPublished')}</Text>
+              {!row.sources.length && <Text>{t('conflicts.preview.noSources')}</Text>}
               {row.sources.map(src => <VStack key={src.doc_slug + ':' + src.source_line} gap={1}>
-                <Text color="secondary" size="sm">{src.title} · 第 {src.source_line} 行</Text>
+                <Text color="secondary" size="sm">{src.title + t('common.misc.pairSeparator') + t('common.misc.line', {n: src.source_line ?? ''})}</Text>
                 <Text weight="semibold">{src.quote}</Text>
               </VStack>)}
             </VStack>
@@ -115,7 +132,7 @@ export function AuditPreview({data}: {data: ConflictsResponse}) {
         </Grid>
       </>}
       <List hasDividers>
-        {report.rows.map((r, i) => <ListItem key={i} label={r.title} description={r.reason}
+        {report.rows.map((r, i) => <ListItem key={i} label={r.title} description={reasonOf(r)}
           endContent={<Text weight="semibold">{kinds[r.kind]}</Text>} isSelected={i === selected}
           onClick={() => setSelected(i)} />)}
       </List>

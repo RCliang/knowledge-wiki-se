@@ -20,6 +20,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { api, type SourceRef } from '../api';
 import { findLines, locateQuote, revealWhenRendered } from '../locate';
+import { useI18n } from '../i18n';
 
 export function SourceDrawer({
   source,
@@ -28,6 +29,7 @@ export function SourceDrawer({
   source: SourceRef | null;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <Drawer
       isOpen={source !== null}
@@ -35,13 +37,17 @@ export function SourceDrawer({
         if (!open) onClose();
       }}
       width={560}
-      label={source ? `源文档：${source.title}` : '源文档预览'}>
+      label={source ? t('source.drawerLabel', { title: source.title }) : t('source.drawerPreview')}>
       <Layout
         height="fill"
         header={
           <DrawerHeader
-            title={source?.title || source?.doc_slug || '源文档'}
-            subtitle={source ? `slug: ${source.doc_slug}${source.revision_id ? ` · rev ${source.revision_id}` : ''}` : undefined}
+            title={source?.title || source?.doc_slug || t('source.fallbackTitle')}
+            subtitle={
+              source
+                ? `slug: ${source.doc_slug}${source.revision_id ? `${t('common.misc.pairSeparator')}rev ${source.revision_id}` : ''}`
+                : undefined
+            }
             hasDivider
             onOpenChange={(open) => {
               if (!open) onClose();
@@ -49,7 +55,7 @@ export function SourceDrawer({
             endContent={
               source?.url ? (
                 <Button
-                  label="在飞书中打开"
+                  label={t('common.provider.openInFeishu')}
                   variant="secondary"
                   size="sm"
                   href={source.url}
@@ -72,6 +78,7 @@ export function SourceDrawer({
 }
 
 export function SourceReader({source, compact=false}: {source: SourceRef | null; compact?: boolean}) {
+  const { t, describeError } = useI18n();
   const [text, setText] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,12 +98,12 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
     setTyped(null);
     setCurrent(0);
     api
-      .getSourceDoc(opened.doc_slug, opened.run_id, opened.demo)
+      .getSourceDoc(opened.doc_slug, opened.run_id, opened.sample)
       .then((res) => {
         if (!cancelled) setText(res.text);
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) setError(describeError(err));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -136,8 +143,8 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
   const passage = located?.line ? text.split('\n').slice(located.from - 1, located.to).join('\n') : '';
   const lines = located?.line
     ? located.from === located.to
-      ? `第 ${located.from} 行`
-      : `第 ${located.from}–${located.to} 行`
+      ? t('common.misc.line', { n: located.from })
+      : t('common.misc.lines', { from: located.from, to: located.to })
     : '';
 
   return (
@@ -154,7 +161,7 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
           <Section variant="muted" padding={3}>
             <VStack gap={1}>
               <Text type="label" size="sm" color="secondary">
-                Wiki 原句
+                {t('source.wikiSentence')}
               </Text>
               <Text size="sm">{quote}</Text>
             </VStack>
@@ -162,14 +169,14 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
           <Section variant="muted" padding={3}>
             <VStack gap={1}>
               <Text type="label" size="sm" color="secondary">
-                {located?.line ? `原文对应段落（${lines}，按关键词匹配）` : '原文对应段落'}
+                {located?.line ? t('source.passageByKeyword', { lines }) : t('source.passage')}
               </Text>
               {loading && <Spinner size="sm" />}
               {!loading && located?.line && <Text size="sm">{passage}</Text>}
               {!loading && !located?.line && !error && (
                 <Text size="sm" color="secondary">
-                  未能在原文中定位这句转述。
-                  {search ? `已按关键词“${search}”高亮，可用下方搜索框继续查找。` : '可用下方搜索框查找。'}
+                  {t('source.notLocated')}
+                  {search ? t('source.notLocatedKeyword', { keyword: search }) : t('source.notLocatedHint')}
                 </Text>
               )}
             </VStack>
@@ -180,8 +187,15 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
       {compact && !loading && !error && (
         <Section variant="muted" padding={3}>
           <VStack gap={1}>
-            <Text size="sm" color="secondary">{lines || '未准确定位，请手动搜索'}{lines && (source?.approximate ? ' · 数值匹配' :
-              source?.source_line && text.split('\n')[source.source_line-1]?.includes(quote || '') ? ' · 原文引文' : ' · 关键词近似匹配')}</Text>
+            <Text size="sm" color="secondary">
+              {lines || t('source.notPrecise')}
+              {lines &&
+                (source?.approximate
+                  ? `${t('common.misc.pairSeparator')}${t('source.matchValue')}`
+                  : source?.source_line && text.split('\n')[source.source_line - 1]?.includes(quote || '')
+                    ? `${t('common.misc.pairSeparator')}${t('source.matchQuote')}`
+                    : `${t('common.misc.pairSeparator')}${t('source.matchKeyword')}`)}
+            </Text>
             {located?.line && <Text weight="semibold">{text.split('\n')[located.line - 1]}</Text>}
           </VStack>
         </Section>
@@ -189,9 +203,9 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
       <HStack gap={2} vAlign="end" wrap="wrap">
         <StackItem size="fill">
           <TextInput
-            label="在原文中搜索"
+            label={t('source.searchLabel')}
             isLabelHidden
-            placeholder="搜索原文..."
+            placeholder={t('source.searchPlaceholder')}
             value={search}
             onChange={(value) => {
               setTyped(value);
@@ -205,7 +219,7 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
         {matches.length > 0 && (
           <HStack gap={1} vAlign="center">
             <Button
-              label="上一处"
+              label={t('source.previous')}
               isIconOnly
               variant="ghost"
               size="sm"
@@ -216,7 +230,7 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
               {page + 1}/{matches.length}
             </Text>
             <Button
-              label="下一处"
+              label={t('source.next')}
               isIconOnly
               variant="ghost"
               size="sm"
@@ -228,16 +242,16 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
       </HStack>
       {!loading && text && search.trim() && matches.length === 0 && (
         <Text size="sm" color="secondary">
-          原文中没有找到“{search.trim()}”。
+          {t('source.noFind', { keyword: search.trim() })}
         </Text>
       )}
 
       {loading && (
         <HStack hAlign="center" padding={6}>
-          <Spinner label="正在加载原始文档..." />
+          <Spinner label={t('source.loading')} />
         </HStack>
       )}
-      {error && <Banner status="error" title="无法加载原始文档" description={error} />}
+      {error && <Banner status="error" title={t('source.loadFailed')} description={error} />}
       {!loading && !error && text && (
         <CodeBlock
           ref={codeRef}
@@ -252,7 +266,7 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
         />
       )}
       {!loading && !error && !text && (
-        <Text color="secondary">文档内容为空。</Text>
+        <Text color="secondary">{t('source.empty')}</Text>
       )}
     </VStack>
   );

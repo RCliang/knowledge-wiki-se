@@ -89,8 +89,62 @@ def load_profile(profile_id: str, version: int = 1) -> ProfileSpec:
     return value
 
 
-def catalog():
-    return [load_profile(name).payload() for name in PROFILE_IDS]
+def catalog(lang: str | None = None):
+    """The built-in profiles. With `lang`, each carries a `display`: its title, type descriptions
+    and example questions as a reader of that language is shown them."""
+    out = []
+    for name in PROFILE_IDS:
+        payload = load_profile(name).payload()
+        if lang is not None:  # not asked for a language: the profiles as they always were
+            payload["display"] = display_of(ProfileSpec.model_validate(payload), lang)
+        out.append(payload)
+    return out
+
+
+LANGUAGES = ("zh", "en")
+
+
+def language_of(tag: str | None) -> str | None:
+    """The language a request asks for, `zh` or `en`, from a tag such as `en-US`; None for any other."""
+    base = (tag or "").lower().replace("_", "-").split("-")[0]
+    return base if base in LANGUAGES else None
+
+
+def display_of(spec: ProfileSpec, lang: str | None):
+    """What a reader is shown of a profile in `lang`: its title, type descriptions and example
+    questions, by the ids they are saved under. Only the built-in defaults are translated — a
+    description the reader wrote stays in their words — and nothing here is what is saved or built
+    with: switching the language of the page never changes a draft."""
+    if lang is None:
+        return None
+    shown = {"title": spec.title, "entity_types": dict(spec.entity_types), "examples": list(spec.examples)}
+    if lang == "zh":
+        return shown  # what profile.yaml is written in
+    path = PROFILES_DIR / spec.id / "i18n" / f"{lang}.yaml"
+    if path.is_symlink() or not path.resolve().is_relative_to(PROFILES_DIR.resolve()) or not path.is_file():
+        return shown
+    try:
+        text = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeys) or {}
+        built_in = load_profile(spec.id, spec.version)
+    except (ValueError, OSError, yaml.YAMLError):
+        return shown
+    if not isinstance(text, dict):
+        return shown
+
+    def words(value):
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    if spec.title == built_in.title and words(text.get("title")):
+        shown["title"] = words(text["title"])
+    translated = text.get("entity_types") if isinstance(text.get("entity_types"), dict) else {}
+    for key, description in spec.entity_types.items():
+        if built_in.entity_types.get(key) == description and words(translated.get(key)):
+            shown["entity_types"][key] = words(translated[key])
+    examples = text.get("examples")
+    if (spec.examples == built_in.examples and isinstance(examples, list) and len(examples) == len(spec.examples)
+            and all(words(example) for example in examples)):
+        shown["examples"] = [words(example) for example in examples]
+    return shown
 
 
 def with_types(spec: ProfileSpec, types: dict[str, str], context: str) -> ProfileSpec:

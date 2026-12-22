@@ -3,7 +3,30 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>knowledge-wiki-se · 研发技术知识库</title>
+    <title>knowledge-wiki-se · 可追溯的 AI 知识库</title>
+    <script>
+      // The language is decided before anything is drawn, so that the document never starts out in
+      // the other one: the choice saved on an earlier visit, else the browser's own language, else
+      // English. The app keeps both in step from here on.
+      (function () {
+        try {
+          var saved = localStorage.getItem('kwiki.locale');
+          var locale =
+            saved === 'zh' || saved === 'en'
+              ? saved
+              : (navigator.languages || [navigator.language || '']).some(function (tag) {
+                  return /^zh/i.test(tag);
+                })
+                ? 'zh'
+                : 'en';
+          document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
+          document.title =
+            locale === 'zh' ? 'knowledge-wiki-se · 可追溯的 AI 知识库' : 'knowledge-wiki-se · A knowledge wiki you can trace';
+        } catch (error) {
+          /* storage the browser will not give out: the app decides once it runs */
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

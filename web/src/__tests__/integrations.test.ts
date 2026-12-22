@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChannelMetrics, ChannelStanding } from '../api';
-import { MASK, deliveryLine, deliveryShown, eventShown, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, notificationForm, shownState, slackManifest, sourceShown, stateVariant } from '../integrations';
+import { MASK, channelName, deliveryLine, deliveryShown, eventShown, fieldsOf, formOf, mcpEndpoint, mcpExamples, mcpStanding, metricLines, notificationForm, shownState, slackManifest, sourceShown, stateVariant } from '../integrations';
 
 const quiet: ChannelMetrics = {
   started_at: 0, taken: 0, answered: 0, failed: 0, refused: 0, busy: 0, delivery_failures: 0,
@@ -17,7 +17,7 @@ const busy: ChannelMetrics = {
 describe('how a standing is shown', () => {
   it('says each state in the words of the page, and colours it', () => {
     const states: ChannelStanding['state'][] = ['disabled', 'connecting', 'connected', 'error', 'missing_dependency'];
-    expect(states.map(shownState)).toEqual(['未启用', '连接中', '已连接', '连接失败', '未安装 SDK']);
+    expect(states.map((state) => shownState(state))).toEqual(['未启用', '连接中', '已连接', '连接失败', '未安装 SDK']);
     expect(states.map(stateVariant)).toEqual(['neutral', 'blue', 'green', 'red', 'yellow']);
   });
 
@@ -146,5 +146,47 @@ describe('the telling as the page words it', () => {
     expect(form.targets).toEqual([{ id: 'owner', events: ['conflict.added', 'build.failed'], enabled: false }]);
     // a target the page did not know is not sent
     expect(notificationForm('v1', [{ id: 'stranger', enabled: false }], was).targets).toEqual([]);
+  });
+});
+
+describe('the same helpers in English', () => {
+  it('says the states, the sources and the MCP standing in the language it was given', () => {
+    expect(channelName('feishu')).toBe('飞书');
+    expect(channelName('slack')).toBe('Slack');
+    expect(channelName('feishu', 'en')).toBe('Feishu');
+    expect(channelName('mattermost', 'en')).toBe('mattermost'); // not known to the page: as it is
+    expect(shownState('connected', 'en')).toBe('Connected');
+    expect(shownState('missing_dependency', 'en')).toBe('SDK not installed');
+    expect(sourceShown('env', 'en')).toBe('Environment variable · Read-only');
+    expect(sourceShown('file', 'en')).toBe('Configuration file');
+    expect(mcpStanding(true, true, 'en')).toEqual({ label: 'Read-only + operate tokens', variant: 'green' });
+    expect(mcpStanding(false, false, 'en').label).toBe('Not configured (/mcp off)');
+  });
+
+  it('reads the metrics in English, with the durations of the language', () => {
+    const lines = metricLines(busy, 'en');
+    expect(lines[0]).toBe('Allowed to ask 9 · answered 8 · failed 1');
+    expect(lines[1]).toContain('Success rate 89%');
+    expect(lines[1]).toContain('Median answer under 1 s');
+    expect(lines[1]).toContain('P95 22s');
+    expect(lines[1]).toContain('2 delivery failures');
+    expect(lines[1]).toContain('3 busy refusals');
+    expect(lines[1]).toContain('1 refused as out of scope');
+    expect(lines[1]).toContain('2 answering now');
+    expect(lines[2]).toBe('Latest error: Feishu would not take the card: 230027 no permission');
+    expect(metricLines(quiet, 'en')).toEqual(['No data yet']);
+  });
+
+  it('names the fields, events, deliveries and the manifest in English', () => {
+    expect(fieldsOf('slack', 'en').map((field) => field.label)).toEqual(
+      ['Enabled', 'Bot Token (xoxb-…)', 'App-Level Token (xapp-…)', 'Reply scope', 'Allowed workspaces', 'Allowed channels']);
+    expect(fieldsOf('feishu', 'en')[1].placeholder).toBe('Leave empty to reuse the sync.feishu credentials');
+    expect(eventShown('conflict.added', 'en')).toBe('New conflict');
+    expect(eventShown('unknown.event', 'en')).toBe('unknown.event');
+    expect(deliveryShown('sent', 'en')).toBe('Delivered');
+    expect(deliveryShown('cancelled', 'en')).toBe('Cancelled');
+    expect(deliveryLine({ status: 'pending', attempts: 1, error: '' }, 'en')).toBe('Pending · retried 1 time');
+    expect(deliveryLine({ status: 'pending', attempts: 3, error: '' }, 'en')).toBe('Pending · retried 3 times');
+    expect(JSON.parse(slackManifest([], [], 'en')).display_information.name).toBe('kwiki knowledge base Q&A');
   });
 });

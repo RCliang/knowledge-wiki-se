@@ -107,9 +107,18 @@ def preview_draft(cfg, draft):
     chars = sum(p.stat().st_size for p in docs)
     texts = [p.read_text(encoding="utf-8", errors="replace") for p in docs]
     actual_chars = sum(map(len, texts))
-    blockers = [f"领域选择与显式配置 {key} 不一致，请在高级配置中调整或在草稿中保留相同的值" for key in conflicts]
+    # Each reason is kept as the message it always was, and named beside it for a page that says it
+    # in the reader's language. The names are not part of what the preview id is made of.
+    blockers, named_reasons = [], []
+
+    def block(code, message, **params):
+        blockers.append(message)
+        named_reasons.append({"code": code, "message": message, "params": params})
+
+    for key in conflicts:
+        block("blocker.config_conflict", f"领域选择与显式配置 {key} 不一致，请在高级配置中调整或在草稿中保留相同的值", key=key)
     if cfg.profile_error:
-        blockers.append(f"领域配置无效，请先修正配置：{cfg.profile_error}")
+        block("blocker.invalid_profile", f"领域配置无效，请先修正配置：{cfg.profile_error}", error=cfg.profile_error)
 
     def readable(text):
         return any(line.strip() for line in text.splitlines() if not line.startswith("[SOURCE:"))
@@ -117,13 +126,13 @@ def preview_draft(cfg, draft):
     if proposal.get("evidence") and (proposal.get("corpus_digest") != publication.corpus_digest(cfg)
                                       or proposal.get("base") != browse.revision(cfg.wiki_dir)
                                       or proposal.get("runtime_digest") != publication.runtime_digest(cfg)):
-        blockers.append("推荐使用的资料、版本或模型配置已变化，请重新推荐或恢复推荐前结构")
+        block("blocker.discovery_stale", "推荐使用的资料、版本或模型配置已变化，请重新推荐或恢复推荐前结构")
     if draft.get("discovery", {}).get("status") == "running":
-        blockers.append("结构推荐仍在进行")
+        block("blocker.discovery_running", "结构推荐仍在进行")
     if not any(readable(text) for text in texts):
-        blockers.append("没有可用于构建的资料")
+        block("blocker.no_documents", "没有可用于构建的资料")
     if not cfg.git_snapshots:
-        blockers.append("领域配置需要 Git 版本管理")
+        block("blocker.git_required", "领域配置需要 Git 版本管理")
     previous_id = worktree.corpus_id(cfg.wiki_dir) if (cfg.wiki_dir / ".git").exists() else None
     previous = cfg.runs_dir / previous_id / "stage/data_room/docs" if previous_id else None
     changes = doc_changes(cfg.docs_dir, previous if previous and previous.is_dir() else None)
@@ -139,7 +148,7 @@ def preview_draft(cfg, draft):
                "affected_pages": len(pages),
                "removed_types": sorted(types - spec.entity_types.keys()),
                "blockers": blockers}
-    return {**payload, "preview_id": digest(payload)}
+    return {**payload, "preview_id": digest(payload), "blocker_codes": named_reasons}
 
 
 def prepare_application(cfg, draft, preview, key):
@@ -149,6 +158,22 @@ def prepare_application(cfg, draft, preview, key):
     save_draft(cfg, draft)
     approval = {name: preview[name] for name in ("base", "corpus_digest", "runtime_digest", "fingerprint")}
     return run_id, approval
+
+
+def model_failure(exc) -> str:
+    """Why a request to the model did not succeed, as a page can name it: the credentials, the
+    model's name, the way to it, its silence, or anything else."""
+    status = getattr(exc, "status_code", None)
+    name = type(exc).__name__
+    if status in (401, 403):
+        return "model.auth"
+    if status == 404:
+        return "model.not_found"
+    if "Timeout" in name or "timeout" in str(exc).lower():
+        return "model.timeout"
+    if "Connection" in name or "ConnectError" in name:
+        return "model.unreachable"
+    return "model.request_failed"
 
 
 async def check_model(cfg, client_factory):
@@ -183,6 +208,7 @@ async def check_model(cfg, client_factory):
         else:
             result["tools"] = "failed"
     except Exception as exc:
+        result["error_code"] = model_failure(exc)
         result["error"] = f"{type(exc).__name__}: 模型请求未成功，请检查模型地址、凭据或工具调用支持"
         key = "tools" if result["text"] == "ok" else "text"
         result[key] = "failed"

@@ -13,6 +13,7 @@ from pathlib import Path
 from . import audit, browse, publication, worktree
 from .profiles import ProfileSpec
 from .config import Config
+from .errors import CodedError, naming
 from .incremental import IncrementalPipeline, doc_changes
 from .pipeline import Pipeline, default_client_factory
 from .storage import read_json, write_json
@@ -87,9 +88,9 @@ class Builds:
             if resume:
                 job = read_json(folder / "job.json")
                 if not job or job["status"] == "completed":
-                    raise ValueError("run has no resumable staging area")
+                    raise CodedError("build.not_resumable", "run has no resumable staging area")
                 if job.get("pruned"):
-                    raise ValueError("run's staging area was cleaned up by runs_retention; start a new build")
+                    raise CodedError("build.pruned", "run's staging area was cleaned up by runs_retention; start a new build")
             else:
                 folder.mkdir(parents=True, exist_ok=requested_run_id is not None)
                 if (folder / "job.json").exists():
@@ -116,7 +117,10 @@ class Builds:
             except asyncio.CancelledError:
                 job.update(status="cancelled" if self._cancel_requested else "interrupted")
             except Exception as exc:
-                job.update(status="failed", error=str(exc))
+                # Why it failed, in the words it always used, and by name for a page that says it
+                # in the reader's language.
+                code, params = naming(exc)
+                job.update(status="failed", error=str(exc), error_code=code, error_params=params)
                 if self._on_failed is not None:
                     try:  # a telling that would not be made never changes what the build was
                         self._on_failed(cfg, job)
@@ -143,7 +147,7 @@ class Builds:
     def cancel(self, run_id):
         """Stop the active build at its next await. It keeps its staging area and stays resumable."""
         if run_id != self.run_id or self.active is None or self.active.done():
-            raise ValueError("run is not active")
+            raise CodedError("build.not_active", "run is not active")
         self._cancel_requested = True
         if self._stop is not None:
             loop, task = self._stop
@@ -223,7 +227,7 @@ class Builds:
         wiki, run_id = cfg.wiki_dir, job["run_id"]
         approval = job.get("approval")
         if approval and not job.get("base") and browse.revision(wiki) != approval["base"]:
-            raise ValueError("approved wiki revision changed; preview again")
+            raise CodedError("build.approved_changed", "approved wiki revision changed; preview again")
         with self.view_lock:
             head = audit.initialize(cfg)
         # The run may have published before its terminal status was recorded.
@@ -243,7 +247,7 @@ class Builds:
         chosen = ProfileSpec.model_validate(job["profile_choice"]) if job.get("profile_choice") else None
         cfg, profile_state = publication.build_profile(cfg, chosen)
         if profile_state and not cfg.git_snapshots:
-            raise ValueError("published profiles require Git snapshots")
+            raise CodedError("build.git_required", "published profiles require Git snapshots")
         inputs_path = folder / "inputs.json"
         inputs = {"profile": profile_state["fingerprint"] if profile_state else None,
                   "runtime_digest": publication.runtime_digest(cfg),
@@ -251,12 +255,13 @@ class Builds:
         if approval and (inputs["profile"] != approval["fingerprint"] or
                          inputs["corpus_digest"] != approval["corpus_digest"] or
                          inputs["runtime_digest"] != approval["runtime_digest"]):
-            raise ValueError("approved build inputs changed; preview again")
+            raise CodedError("build.inputs_stale", "approved build inputs changed; preview again")
         recorded = read_json(inputs_path)
         if profile_state and job.get("prepared") and not recorded:
             raise ValueError("legacy staged run cannot resume with a profile; restore original configuration or start a new build")
         if recorded and recorded != inputs:
-            raise ValueError("build inputs changed since staging; restore matching inputs or start a new build")
+            raise CodedError("build.inputs_changed",
+                             "build inputs changed since staging; restore matching inputs or start a new build")
         if profile_state:
             write_json(inputs_path, inputs)
         staged = BuildConfig(**{f.name: getattr(cfg, f.name) for f in fields(Config)
@@ -270,9 +275,10 @@ class Builds:
         previous = snapshot if snapshot is not None and snapshot.is_dir() else None
         if snapshot is not None and previous is None and job["mode"] != "full":
             # Full rebuilds are started by hand, so this only reports; it never turns into one.
-            raise ValueError(
+            raise CodedError(
+                "build.snapshot_missing",
                 f"the corpus snapshot of the published version (run {previous_id}) is missing, so there is "
-                "nothing to diff the corpus against; start a full build by hand")
+                "nothing to diff the corpus against; start a full build by hand", run=previous_id)
         if job.get("base", head) != head:
             raise ValueError("staging is based on an older wiki commit; start a new build")
         if not job.get("prepared"):
@@ -337,7 +343,8 @@ class Builds:
             else:
                 report = await engine.run(resume_run_id=run_id if ckpt else None, run_id=run_id)
                 if report["lint_blocking"] or not report["organized"]:
-                    raise ValueError("publication blocked; see report.json for lint or organizer failures")
+                    raise CodedError("build.publication_blocked",
+                                     "publication blocked; see report.json for lint or organizer failures")
         finally:
             if self.client_factory is default_client_factory:
                 for client in engine._clients.values():

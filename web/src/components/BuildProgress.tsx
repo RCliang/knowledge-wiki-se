@@ -15,10 +15,14 @@ import {
   howLong,
   progress,
   span,
+  stageName,
   timeline,
+  unitName,
+  type StageKey,
   type StageView,
   type TaskView,
 } from '../build';
+import { translate, useI18n, type Locale } from '../i18n';
 
 const LIVE = ['queued', 'running'];
 const ENDED: Record<string, 'success' | 'error' | 'warning'> = {
@@ -53,9 +57,10 @@ function Part({ active, failed, trigger, children }: {
 
 /** One tool call: what it did on a line; what it was given, for those that give more than a place. */
 function CallRow({ step, text, args, refused }: { step: number; text: string; args: unknown; refused?: string }) {
+  const { t } = useI18n();
   const line = (
     <HStack gap={1.5} vAlign="center">
-      <Text size="sm" color="secondary" hasTabularNumbers>{`第 ${step} 步`}</Text>
+      <Text size="sm" color="secondary" hasTabularNumbers>{t('common.count.steps', { n: step })}</Text>
       <Text size="sm">{text}</Text>
     </HStack>
   );
@@ -64,7 +69,7 @@ function CallRow({ step, text, args, refused }: { step: number; text: string; ar
     return (
       <VStack gap={0.5} paddingBlock={1}>
         {line}
-        {refused && <Text type="supporting">{`没有执行：${refused}`}</Text>}
+        {refused && <Text type="supporting">{t('build.call.notRun', { reason: refused })}</Text>}
       </VStack>
     );
   }
@@ -74,7 +79,7 @@ function CallRow({ step, text, args, refused }: { step: number; text: string; ar
       trigger={line}
     >
       <VStack gap={2} paddingBlockStart={1}>
-        {refused && <Text type="supporting">{`没有执行：${refused}`}</Text>}
+        {refused && <Text type="supporting">{t('build.call.notRun', { reason: refused })}</Text>}
         <CodeBlock code={shown.length > 4000 ? `${shown.slice(0, 4000)}\n…` : shown} language="json" maxHeight={240} width="100%" />
       </VStack>
     </Collapsible>
@@ -82,24 +87,25 @@ function CallRow({ step, text, args, refused }: { step: number; text: string; ar
 }
 
 function TaskRow({ task, live }: { task: TaskView; live: boolean }) {
+  const { t, locale } = useI18n();
   const facts = [
-    task.attempts > 1 ? `第 ${task.attempts} 次尝试` : '',
-    task.seconds !== undefined ? span(task.seconds) : '',
-    task.calls.length > 0 ? `${task.calls.length} 次工具调用` : '',
-  ].filter(Boolean).join(' · ');
+    task.attempts > 1 ? t('common.count.attempt', { n: task.attempts }) : '',
+    task.seconds !== undefined ? span(task.seconds, locale) : '',
+    task.calls.length > 0 ? t('common.count.toolCalls', { n: task.calls.length }) : '',
+  ].filter(Boolean).join(t('common.misc.pairSeparator'));
   const refused = task.calls.filter((call) => call.ok === false).length;
   const line = (
     <HStack gap={2} vAlign="center">
       <StatusDot
         variant={task.status === 'done' ? 'success' : task.status === 'failed' ? 'error' : 'accent'}
         isPulsing={live && task.status === 'running'}
-        label={task.status === 'done' ? '完成' : task.status === 'failed' ? '没有完成' : '进行中'}
+        label={task.status === 'done' ? t('common.status.done') : task.status === 'failed' ? t('common.status.notDone') : t('common.status.inProgress')}
       />
       <Text size="sm">{task.name}</Text>
       {facts && (
         <Text size="sm" color="secondary">
           {facts}
-          {refused ? `，其中 ${refused} 次被拒绝` : ''}
+          {refused ? t('runs.progress.refusedSuffix', { n: refused }) : ''}
         </Text>
       )}
       {task.error && (
@@ -116,7 +122,7 @@ function TaskRow({ task, live }: { task: TaskView; live: boolean }) {
         {task.error && (
           <Banner
             status={task.status === 'failed' ? 'error' : 'warning'}
-            title={task.status === 'failed' ? '没有完成，这一批的结果不计入' : '上一次尝试没有计入，正在重试'}
+            title={task.status === 'failed' ? t('runs.progress.taskFailedTitle') : t('runs.progress.taskRetryingTitle')}
             description={task.error}
           />
         )}
@@ -128,14 +134,16 @@ function TaskRow({ task, live }: { task: TaskView; live: boolean }) {
   );
 }
 
-function stageLine(stage: StageView, batches: string[] | undefined): string {
+function stageLine(stage: StageView, batches: string[] | undefined, locale: Locale): string {
   const going = stage.tasks.length - stage.done - stage.failed;
   const expected = expectedTasks(stage.key, batches);
-  const parts = [`${stage.done} 完成`];
-  if (stage.failed) parts.push(`${stage.failed} 没有完成`);
-  if (going) parts.push(`${going} 进行中`);
-  if (expected !== null && expected > stage.tasks.length) parts.push(`共 ${expected} 批`);
-  return parts.join('，');
+  const parts = [translate(locale, 'runs.progress.doneCount', { n: stage.done })];
+  if (stage.failed) parts.push(translate(locale, 'runs.progress.failedCount', { n: stage.failed }));
+  if (going) parts.push(translate(locale, 'runs.progress.goingCount', { n: going }));
+  if (expected !== null && expected > stage.tasks.length) {
+    parts.push(translate(locale, 'runs.progress.expectedBatches', { n: expected }));
+  }
+  return parts.join(translate(locale, 'runs.progress.clauseSeparator'));
 }
 
 /** How far a build has got and what it did: the five stages, the tasks of each, and the calls each task made.
@@ -145,6 +153,7 @@ export function BuildProgress({ detail, events, trimmed = false }: {
   events: StreamEvent[];
   trimmed?: boolean;
 }) {
+  const { t, locale } = useI18n();
   const live = LIVE.includes(detail.status);
   // The clock of a run still going: how long it has taken is read off it.
   const [now, setNow] = useState(Date.now());
@@ -155,11 +164,11 @@ export function BuildProgress({ detail, events, trimmed = false }: {
   }, [live]);
 
   const stopped = Boolean(ENDED[detail.status]);
-  const view = useMemo(() => timeline(events, stopped), [events, stopped]);
+  const view = useMemo(() => timeline(events, stopped, locale), [events, stopped, locale]);
   const batches = batchesOf(detail.checkpoint?.batches);
-  const where = progress(view, batches, detail.status);
-  const elapsed = howLong(detail.started_at, live ? null : detail.finished_at, now);
-  const here = STAGES.findIndex((stage) => stage.key === view.current);
+  const where = progress(view, batches, detail.status, locale);
+  const elapsed = howLong(detail.started_at, live ? null : detail.finished_at, now, locale);
+  const here = STAGES.indexOf(view.current as StageKey);
   const total = where.expected ?? 0;
   const quiet = detail.status === 'completed' && view.stages.length === 0;
   const nothing = Boolean(detail.report?.skipped || detail.report?.metadata_only);
@@ -169,22 +178,22 @@ export function BuildProgress({ detail, events, trimmed = false }: {
       <HStack gap={1.5} vAlign="center" wrap="wrap">
         {STAGES.map((stage, index) => {
           const state = detail.status === 'completed' || index < here ? 'done' : index === here ? 'current' : 'pending';
-          const seen = view.stages.find((s) => s.key === stage.key);
-          const expected = expectedTasks(stage.key, batches);
+          const seen = view.stages.find((s) => s.key === stage);
+          const expected = expectedTasks(stage, batches);
           // How many of its batches have ended well, once the stage has started and has more than one.
           const tally =
             seen && expected !== null && expected > 1 && seen.tasks.length > 0 ? `${seen.done}/${expected}` : '';
           return (
-            <Fragment key={stage.key}>
+            <Fragment key={stage}>
               {index > 0 && <Text color="secondary">›</Text>}
               <HStack gap={1} vAlign="center">
                 <StatusDot
                   variant={state === 'done' ? 'success' : state === 'current' ? (live ? 'accent' : 'error') : 'neutral'}
                   isPulsing={state === 'current' && live}
-                  label={stage.name}
+                  label={stageName(stage, locale)}
                 />
                 <Text size="sm" weight={state === 'pending' ? 'normal' : 'semibold'} color={state === 'pending' ? 'secondary' : 'primary'}>
-                  {stage.name}
+                  {stageName(stage, locale)}
                 </Text>
                 {tally && (
                   <Text size="sm" color="secondary" hasTabularNumbers>
@@ -199,41 +208,52 @@ export function BuildProgress({ detail, events, trimmed = false }: {
 
       <VStack gap={1}>
         <ProgressBar
-          label="构建进度"
+          label={t('runs.progress.label')}
           value={detail.status === 'completed' ? Math.max(total, 1) : where.finished}
           max={Math.max(total, 1)}
           isIndeterminate={live && where.expected === null}
           isLabelHidden
           hasValueLabel={where.expected !== null}
-          formatValueLabel={() => (detail.status === 'completed' ? '完成' : `${where.finished} / ${where.expected} 个任务`)}
+          formatValueLabel={() =>
+            detail.status === 'completed'
+              ? t('common.status.done')
+              : t('runs.progress.doneOfTotal', {
+                  done: where.finished,
+                  count: where.expected ?? 0,
+                  unit: unitName('task', where.expected ?? 0, locale),
+                })}
           variant={ENDED[detail.status] ?? 'accent'}
         />
         <Text size="sm" color="secondary">
           {quiet
             ? nothing
-              ? '已完成：没有需要处理的变动，没有调用模型。'
-              : '已完成。这次运行的事件记录已经不在了。'
-            : `${where.line}${elapsed ? ` · ${live ? '已用' : '用时'} ${elapsed}` : ''}`}
+              ? t('runs.progress.nothingToDo')
+              : t('runs.progress.noEventsKept')
+            : `${where.line}${
+                elapsed
+                  ? `${t('common.misc.pairSeparator')}${live ? t('runs.progress.elapsedSoFar') : t('runs.progress.elapsedTotal')} ${elapsed}`
+                  : ''
+              }`}
         </Text>
         {live && (
           <Text size="sm" color="secondary">
-            在独立的 git worktree 里执行，不影响线上问答。
+            {t('runs.progress.worktreeNote')}
           </Text>
         )}
       </VStack>
 
       <VStack gap={2}>
         <Text type="label" weight="semibold" size="sm">
-          执行过程
+          {t('runs.progress.executionTitle')}
         </Text>
         {trimmed && (
           <Text size="sm" color="secondary">
-            这次运行的事件很多：较早任务的工具调用明细没有保留；到了哪个阶段、每一批的结果不受影响。
+            {t('runs.progress.trimmedNote')}
           </Text>
         )}
         {view.stages.length === 0 ? (
           <Text size="sm" color="secondary">
-            {live ? '还没有开始任何任务。' : '这次运行没有留下事件记录。'}
+            {live ? t('runs.progress.notStarted') : t('runs.progress.noEventsRecorded')}
           </Text>
         ) : (
           [...view.stages].reverse().map((stage) => {
@@ -257,11 +277,11 @@ export function BuildProgress({ detail, events, trimmed = false }: {
                     <Text size="sm" color="secondary">
                       {stage.key === 'finalize' || stage.tasks.length === 0
                         ? stage.key === 'finalize'
-                          ? '检查知识库并发布，不调用模型'
+                          ? t('runs.progress.finalizeNote')
                           : live
-                            ? '还没有开始任务'
-                            : '这一阶段没有要处理的批次'
-                        : stageLine(stage, batches)}
+                            ? t('runs.progress.stageIdle')
+                            : t('runs.progress.stageNoBatches')
+                        : stageLine(stage, batches, locale)}
                     </Text>
                   </HStack>
                 }>
@@ -284,7 +304,7 @@ export function BuildProgress({ detail, events, trimmed = false }: {
           trigger={
             <HStack gap={1.5} vAlign="center">
               <Text type="label" size="sm" weight="semibold">
-                原始事件
+                {t('runs.progress.rawEvents')}
               </Text>
               <Badge label={events.length} variant="neutral" />
             </HStack>

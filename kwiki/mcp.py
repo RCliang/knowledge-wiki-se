@@ -41,7 +41,7 @@ KEPT = 3600  # seconds a question asked here and its answer are kept, to be take
 WAIT_ROOM = 50  # seconds get_answer waits at most: callers give up waiting around a minute
 READ, OPERATE = "read", "operate"  # what a token lets its caller do
 INSTRUCTIONS = ("这是团队的知识库。回答问题用 ask_question 提问、get_answer 取回答，回答里的出处可以直接转给提问的人；"
-                "知识库没有的内容，回答会以「知识库中未收录」开头。要自己查资料，用 search_wiki 找、read_wiki_page 读。"
+                "知识库没有的内容，回答会以「知识库中未收录」或 “Not in the wiki” 开头。要自己查资料，用 search_wiki 找、read_wiki_page 读。"
                 "构建和同步会改动知识库，只在被明确要求时做。")
 
 _role = contextvars.ContextVar("kwiki_mcp_role", default=None)  # the token the request being served brought
@@ -256,7 +256,7 @@ def tool_server(base: Base, questions: Questions) -> MCPServer:
     Name = Annotated[str, Field(min_length=1, max_length=200)]
 
     @server.tool(description="向知识库提一个问题，立刻返回问询号（question_id），回答要用 get_answer 来取，通常要几十秒到几分钟。"
-                             "回答带出处；知识库里口径不一的地方会两边都列出来；知识库里没有的内容，回答以「知识库中未收录」开头。"
+                             "回答带出处；知识库里口径不一的地方会两边都列出来；知识库里没有的内容，回答以「知识库中未收录」或 “Not in the wiki” 开头。"
                              "追问时把此前几轮的问答放进 history。")
     async def ask_question(question: Question, history: list[Turn] | None = None) -> dict[str, Any]:
         if not base.built():

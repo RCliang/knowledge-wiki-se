@@ -79,7 +79,7 @@ cd web && pnpm test && pnpm run build   # 前端
 
 - 协议以 `kwiki/channels/base.py` 为准；`PendingMessage.state`、`DeliveryError` 的语义、
   `IncomingQuestion` 的字段都在里面有完整注释。
-- 依赖组：SDK 用**延迟导入**（放在方法里），并加进 `requirements.txt` 的可选段（如 `slack-bolt>=1.20,<2`）。
+- 依赖组：SDK 用**延迟导入**（放在方法里），并在 `requirements.txt` 末尾的可选段留一行注释说明（如 `slack-bolt>=1.20,<2`）：默认不装，没装时由 `is_available()` 与 `install_hint` 告诉页面。
   `is_available()` 返回能否导入，`install_hint` 写明 pip 安装提示。
 - 命名：适配器类名 `XxxAdapter`，模块名用平台小写名（`dingtalk.py` / `wecom.py` / …），在
   `kwiki/channels/__init__.py` 的 `ADAPTERS` 与 `adapter_for` 里登记。

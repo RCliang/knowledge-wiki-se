@@ -96,9 +96,9 @@ tests.
 
 - The protocol is what `kwiki/channels/base.py` says; `PendingMessage.state`, the `DeliveryError`
   semantics and the `IncomingQuestion` fields are documented in place.
-- Dependencies: import the SDK **lazily** (inside methods) and add it to the optional section of
-  `requirements.txt` (as `slack-bolt>=1.20,<2` is). `is_available()` says whether it imports, and
-  `install_hint` says what to pip install.
+- Dependencies: import the SDK **lazily** (inside methods) and leave a commented line in the
+  optional section at the end of `requirements.txt` (as `slack-bolt>=1.20,<2` has): it is not
+  installed by default, and `is_available()` and `install_hint` tell the page what to pip install.
 - Naming: the class is `XxxAdapter`, the module the platform's lower-case name
   (`dingtalk.py` / `wecom.py` / …), registered in `kwiki/channels/__init__.py` under `ADAPTERS` and
   `adapter_for`.

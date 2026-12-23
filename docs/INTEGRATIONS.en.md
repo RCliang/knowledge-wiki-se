@@ -1,6 +1,6 @@
 # Integration guide: MCP, Feishu, Slack, and event notifications
 
-[中文](INTEGRATIONS.md) · [English](INTEGRATIONS.en.md) · [Back to README](../README.en.md)
+[中文](INTEGRATIONS.md) · [English](INTEGRATIONS.en.md) · [Back to README](../README.md)
 
 | Entry | Purpose | Requires |
 | --- | --- | --- |

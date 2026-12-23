@@ -1,6 +1,6 @@
 # 评测与规模参考
 
-[返回 README](../README.md) · [English summary](#english-summary)
+[返回 README](../README.zh-CN.md) · [English summary](#english-summary)
 
 这份文档把三类数字分开，避免把估算当成实测：
 

@@ -23,7 +23,7 @@
 
 **文档**
 
-- 重写中文 `README.md`，新增 `README.en.md`；长配置与操作说明拆到 `docs/` 下的入门、配置、审计、集成四份指南（中英各一份）与评测说明。
+- 重写中文 README 并新增完整英文版，默认 `README.md` 为英文，中文为 `README.zh-CN.md`；长配置与操作说明拆到 `docs/` 下的入门、配置、审计、集成四份指南（中英各一份）与评测说明。
 - 新增双语功能清单 `docs/FEATURES.md`，区分可用、需模型、需配置与尚未交付。
 
 **升级说明**
@@ -79,7 +79,7 @@ Build a self-hosted AI knowledge wiki from your documents, notes, and papers, wi
 
 **Documentation**
 
-- A rewritten Chinese `README.md` and a new `README.en.md`; the long configuration and operation notes moved into four guides under `docs/` (getting started, configuration, audit, integrations), each in Chinese and English, plus an evaluation note.
+- A rewritten Chinese `README.zh-CN.md` and a new English `README.md` as the repository entry; the long configuration and operation notes moved into four guides under `docs/` (getting started, configuration, audit, integrations), each in Chinese and English, plus an evaluation note.
 - A bilingual feature list, `docs/FEATURES.md`, separating what works, what needs a model, what needs configuration and what is not delivered.
 
 **Upgrading**

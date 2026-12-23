@@ -1,6 +1,6 @@
 # 集成指南：MCP、飞书、Slack 与事件通知
 
-[English](INTEGRATIONS.en.md) · [中文](INTEGRATIONS.md) · [返回 README](../README.md)
+[English](INTEGRATIONS.en.md) · [中文](INTEGRATIONS.md) · [返回 README](../README.zh-CN.md)
 
 | 入口 | 用途 | 需要 |
 | --- | --- | --- |

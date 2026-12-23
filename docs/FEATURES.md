@@ -47,7 +47,7 @@
 | Git 版本历史、逐行 Diff、回滚 | ✅ | 每次发布留下一个提交；回滚生成新的提交。 |
 | 两套预构建示例：研发（中文）与阅读笔记（英文） | ✅ | 不需要模型；阅读笔记示例为按构建格式手工编写，见 `examples/reading_workspace/README.md`。 |
 | 中英双语工作台 | ✅ | 每位读者自行选择，偏好保存在浏览器；切换不写回草稿、不触发重建。 |
-| 构建语言 `zh` / `en` | ◐ | 决定规则提示词、推荐用语与默认译文；工作台语言与之无关。 |
+| 构建语言 `zh` / `en` | ◐ | 决定推荐、正文和目录标题的语言。英文领域库使用英文结构规范。工作台语言可独立切换。 |
 
 ### 带出处的问答
 
@@ -111,8 +111,8 @@
 | 分支 | 内容 |
 | --- | --- |
 | `codex/general-wiki` | 当前完整的通用化版本（领域配置、创建向导、双语工作台、两套示例）。预发布版的安装说明指向这里。 |
-| `feat/team-daily-kb` | 已合入 PR #3（2026-12-20），比上一分支少最近 6 个提交（创建向导与领域配置等）。 |
-| `main` | GitHub 默认分支，停留在通用化之前的版本。正式发布前需要把默认分支切到承载当前版本的分支或标签。 |
+| `feat/team-daily-kb` | 已合入 PR #3（2026-12-20），缺少后续的创建向导与领域配置等更新。 |
+| `main` | GitHub 默认分支，尚未包含本次双语预发布更新。请按入门指南指定预发布分支。 |
 
 ## English
 
@@ -149,7 +149,7 @@ This list is an inventory of the `codex/general-wiki` branch as the code stands 
 | Git version history, line diff, rollback | ✅ | Each publication is a commit; a rollback is a new commit. |
 | Two pre-built samples: engineering (Chinese) and reading notes (English) | ✅ | No model needed; the reading sample was written by hand in the build layout, see `examples/reading_workspace/README.md`. |
 | Workbench in Chinese and English | ✅ | Each reader's own choice, kept in the browser; switching writes nothing back and starts no build. |
-| Build language `zh` / `en` | ◐ | Sets the rule prompts, the recommendation wording and the default translations; the workbench language is independent of it. |
+| Build language `zh` / `en` | ◐ | Sets the language of recommendations, generated prose and index headings. English domain builds use an English page schema. Readers can switch the interface independently. |
 
 ### Answers with sources
 
@@ -213,5 +213,5 @@ This list is an inventory of the `codex/general-wiki` branch as the code stands 
 | Branch | What it holds |
 | --- | --- |
 | `codex/general-wiki` | The complete general-purpose version (domain profiles, setup wizard, bilingual workbench, two samples). Pre-release install instructions point here. |
-| `feat/team-daily-kb` | PR #3 was merged into it (2026-12-20); it lacks the last 6 commits of the branch above (the setup wizard and domain profiles, among others). |
-| `main` | GitHub's default branch, still at the version before the generalization. Before a public release the default branch has to move to the branch or tag that holds the current version. |
+| `feat/team-daily-kb` | Includes PR #3 (2026-12-20). Later changes such as the setup wizard and domain profiles are missing. |
+| `main` | GitHub's default branch does not yet include this bilingual pre-release. Use the branch specified in the getting-started guide. |

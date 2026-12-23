@@ -35,15 +35,15 @@
 
 **已知边界**
 
-- 回答与生成质量、成本数字尚未在真实模型上做跨领域评测；README 中的规模与成本是参考估算。
+- 已用六份英文阅读资料进行真实模型验收，记录模型、耗时、Token 和引用差错。跨领域评测仍待完成，README 中的规模与成本为参考估算。见[双语验收记录](BILINGUAL_ACCEPTANCE.md)。
 - 实体首页模板、人工修改保护、多知识空间属于后续阶段。
 
 ### 发布前要补齐
 
-- [ ] 用真实模型从英文阅读笔记样本走一遍建库、问答与增量构建，记录模型版本、耗时与 Token。
-- [ ] 按验收后的界面补拍三张图：真实模型回答带来源列表（`grounded-qa.png` / `.en.png`）、带证据的推荐结果（`setup-discovery`）、一次真实增量构建产生的版本 Diff（`version-diff`）。
+- [x] 2026-12-23 用真实模型完成英文阅读资料的全量发布、问答及单文档增量发布，耗时、Token、重试及生成质量差错见[双语验收记录](BILINGUAL_ACCEPTANCE.md)。
+- [x] 中英文各实拍三张图，包含真实回答的来源列表（`grounded-qa`）、带证据的推荐结果（`setup-discovery`）和增量版本 Diff（`version-diff`），两份 README 已引用。
 - [x] `docker compose up --build` 的默认示例与切换正式库：2026-12-22 已在干净副本上确认（Apple 芯片 Mac，Docker Desktop 4.88.1，arm64 镜像）。实测修掉了镜像构建在 pnpm 12 下失败的问题（`web/package.json` 固定了 pnpm 版本）。x86_64、Linux 主机和连不上 Docker Hub 的网络没有测。
-- [ ] 决定默认分支：正式发布时把 GitHub 默认分支切到承载当前版本的分支或标签，再更新两份 README 的克隆命令。
+- [ ] 正式发布时决定默认分支及克隆命令。2026-12-23 保留 `codex/general-wiki` 作为双语预发布入口，暂不合并到 `main`。
 
 ### 仓库首页
 
@@ -91,15 +91,15 @@ Build a self-hosted AI knowledge wiki from your documents, notes, and papers, wi
 
 **Known limits**
 
-- Answer and build quality, and cost, have not been evaluated across domains on real models; the scale and cost figures in the README are estimates.
+- Six reading documents were used in the live model check, with models, timings, token use and citation errors recorded. Cross-domain accuracy and cost remain to be measured; the scale and cost figures in the README are estimates. See the [bilingual acceptance record](BILINGUAL_ACCEPTANCE.md#english).
 - Entity homepage templates, protection of hand edits and several knowledge spaces are later phases.
 
 ### To complete before publishing
 
-- [ ] Run the English reading-notes sample through a build, Q&A and an incremental update on a real model; record the model version, durations and tokens.
-- [ ] Take three screenshots from the accepted interface: a real answer with its source list (`grounded-qa` / `.en.png`), a recommendation with evidence (`setup-discovery`), and the version diff of a real incremental build (`version-diff`).
+- [x] On 2026-12-23 completed full publication, Q&A and single-document incremental publication on the English reading sample using the configured models. Timings, tokens, retries and quality issues are recorded in the [bilingual acceptance record](BILINGUAL_ACCEPTANCE.md#english).
+- [x] Captured three live interface images in each language (`grounded-qa`, `setup-discovery`, `version-diff`) and linked them from both READMEs.
 - [x] `docker compose up --build`, the default sample and the switch to a real workspace: confirmed on a clean copy on 2026-12-22 (Apple-silicon Mac, Docker Desktop 4.88.1, arm64 images). The run fixed an image build that failed under pnpm 12 (`web/package.json` now pins pnpm). Not tested: x86_64, Linux hosts, and networks that cannot reach Docker Hub.
-- [ ] Decide the default branch: move GitHub's default branch to the branch or tag that holds the release, then update the clone commands in both READMEs.
+- [ ] Decide the default branch and clone commands for the formal release. As of 2026-12-23, the bilingual pre-release remains on `codex/general-wiki`; merging into `main` is deferred.
 
 ### Repository front page
 

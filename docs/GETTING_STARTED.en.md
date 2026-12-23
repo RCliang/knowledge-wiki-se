@@ -55,9 +55,9 @@ The default command is the built-in sample. Here `config.yaml` is only mounted; 
 
 ### What you can do
 
-1. Search a topic in the Sample wiki, open adjacent pages along the local graph, click a citation, and read that passage of the original document in the source drawer.
+1. Open the [reading-notes sample](http://127.0.0.1:8080/#/demo/reading/entities/the-starlit-practice.md). Search for `practice log`, follow a graph node, then open a citation to check the original. On narrow screens, **Contents** opens search and **Graph & sources** opens the local graph and the source list.
 2. In Knowledge space, look at the recommendation entries and the entity and type statistics.
-3. In Conflicts & risks, click "Audit a new document" → "Try the sample draft" to watch the fixed replay on the English reading-notes sample; go back to the list, open an issue, and click "Adopt A" to save a decision. Decisions in the sample are kept only in the current browser session and the service process.
+3. In Conflicts & risks, click **Audit a new document** → **Try the sample draft** to watch the fixed replay on the English reading-notes sample. The separate decision exercise uses Chinese engineering documents. To try it, go back to the list, open an issue and click **Adopt A**. Sample decisions last only for this browser session and this service process.
 4. Switch between "简体中文 / English" in the bottom-left corner or the mobile navigation. The choice is stored in the browser and reused the next time you open the page; switching does not change the current page.
 
 ### What needs a model
@@ -79,7 +79,8 @@ Edit `config.yaml`:
 - `workspace`: a dedicated directory; do not point it at the repository's own `workspace/`.
 - `default_model.base_url`, `model`, `api_key`: your model endpoint.
 - `profile`: defaults to `general`; you can also choose it in the setup wizard.
-- `language`: `zh` or `en`; decides the language the build rules are written in.
+- For English recommendations and wiki pages, change `language: zh` to `language: en` before the first build. Choosing English in the workbench only changes the interface.
+- If a build reaches the step limit, check the last tool calls in the run details. The six-document reading example used `limits.max_steps` of 80. Increasing the limit can increase token usage, especially if the model keeps rewriting the same files.
 
 Environment variables `KW_*` override the same-named entries in the file, for example `KW_BASE_URL`, `KW_MODEL`, `KW_API_KEY`, `KW_MODEL_QA`, `KW_MAX_CONCURRENCY`. For the full precedence rules see [CONFIGURATION.en.md](CONFIGURATION.en.md#environment-variables).
 
@@ -105,7 +106,7 @@ Upload PDF, Word, Markdown, plain text, Excel, PPT, email, or CSV; with Feishu s
 
 ### 6. Confirm structure
 
-You can use the domain presets as-is, or tick a few documents and click "Recommend types and relations from the selected documents". The recommendation samples at most 12 documents and 12,000 characters, and returns the proposed types and relations plus verbatim quotes as evidence; it only adds, and never replaces presets. Types go one per line as `ID: description`, relations one per line as `ID: source type -> target type`.
+You can keep the domain preset, or select a few documents and click **Recommend types and relations**. The model samples up to 12 documents and 12,000 characters. It proposes additions to the preset and quotes the passages behind them. Check each quote and remove suggestions you don't need. Enter one type per line as `ID: description` and one relation per line as `ID: source type -> target type`.
 
 ### 7. Preview and build
 
@@ -117,7 +118,7 @@ After the build completes, look at the recommendation entries in Knowledge space
 
 ### 9. Updates and versions
 
-After editing a document, click "Incremental build" to process only the changed documents. In Version history & diff, view each publication's commit and the line-by-line diff, and roll back to a version when needed.
+Upload the edited document again with the same filename, then click **Incremental build**. In **Version history & diff**, pick the new commit and check the changed lines. On a narrow screen, **Git commit timeline** opens the list of commits. Rolling back creates a new commit.
 
 <a id="2-cli-工作流也可全部在-web-控制台完成"></a>
 

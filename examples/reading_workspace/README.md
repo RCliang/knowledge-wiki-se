@@ -26,8 +26,9 @@ The entity types (`topic`, `person`, `work`, `note`) are those of the built-in `
 **It was written by hand in the layout a build produces; no model run produced it.** The pages follow the
 same conventions the build writes — frontmatter with `name`, `description`, `aliases` and `metadata.type`,
 `[source: <doc_slug> | as-of: <date>]` citations on every fact, `CONFLICT:` lines where two sources
-disagree, wiki links `[[slug]]` — and the wiki passes the static checks (`wiki_lint`). What a build from
-these six documents with a real model would say, and how it would phrase it, has not been measured.
+disagree, wiki links `[[slug]]` — and the wiki passes the static checks (`wiki_lint`).
+The [live model check](../../docs/BILINGUAL_ACCEPTANCE.md#english) imported the same six source
+documents into an empty workspace and kept this sample intact.
 
 For that reason the sample demonstrates the workbench — browsing, search, the graph, tracing a sentence to
 its source — and not the quality of a generated wiki.

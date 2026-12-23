@@ -42,7 +42,9 @@
 
 创建向导分四步：连接模型、选择领域、导入资料、确认结构。可以勾选几份资料，让模型推荐实体类型、关系，并给出逐字引文作为证据；推荐只做新增，每一条都能再删改。
 
-![创建向导的「确认结构」：个人阅读领域的实体类型与关系，勾选参与推荐的资料，下方是发布预览（6 份资料、预计输入约 1,417 Token）。](assets/readme/setup-structure.png)
+![创建向导用 6 份英文阅读资料推荐实体类型和关系，每条推荐旁列出文档和原文。](assets/readme/setup-discovery.png)
+
+核对引文、编辑推荐后，先看[构建预览](assets/readme/setup-structure.png)，再确认发布。
 
 ### 生成可浏览的知识库
 
@@ -56,11 +58,15 @@
 
 回答先按用词检索候选原句，再由 Agent 在本地快照里用三个只读工具阅读核实。点出处打开原文抽屉，Wiki 里的句子和原文段落并排显示；定位不到时明确提示，并按关键词高亮。
 
+![实际问答：查询英文阅读资料中的 15 分钟练习安排，回答及原书、访谈的出处列表。](assets/readme/grounded-qa.png)
+
 ![原文抽屉：Wiki 句子与原文第 7 行并排，命中段落高亮。](assets/readme/source-trace.png)
 
 ### 知识随资料演进
 
 修改一份资料后做增量构建，只处理变动的文档。每次发布是一个 Git 提交，「版本历史与 Diff」里可以看逐行差异并回滚。
+
+![实测增量构建的版本差异：四月阅读计划从周日 40 分钟改为周六 50 分钟。](assets/readme/version-diff.png)
 
 ### 团队审计与决策
 
@@ -101,7 +107,7 @@
 
 **不接模型就能看**：两套预构建示例、检索、图谱、原文核对、示例体检回放和裁决演示。实时问答、生成与增量构建需要连接模型。
 
-预发布版请使用承载当前功能的分支 `codex/general-wiki`（GitHub 默认分支 `main` 尚未包含这些功能）。
+双语预发布版在 [`codex/general-wiki`](https://github.com/RCliang/knowledge-wiki-se/tree/codex/general-wiki)。分享或下载时请使用此分支，GitHub 默认分支 `main` 尚未包含这些功能。
 
 ```bash
 git clone -b codex/general-wiki https://github.com/RCliang/knowledge-wiki-se.git
@@ -144,7 +150,7 @@ python -m kwiki serve --demo --port 8080
 
 ## 创建自己的知识库
 
-1. 复制 `config.example.yaml` 为 `config.yaml`，填入 OpenAI 兼容的模型端点和一个独立的工作区目录。
+1. 复制 `config.example.yaml` 为 `config.yaml`，填入 OpenAI 兼容的模型端点和独立的工作区目录。默认按中文生成，英文建库请先设为 `language: en`。切换界面语言不会改变构建语言。
 2. 启动 `python -m kwiki -c config.yaml serve --port 8080`，打开 <http://127.0.0.1:8080/#/setup>。
 3. 检测模型，选择领域，上传资料。
 4. 使用领域预设，或请求推荐类型和关系；核对证据，预览构建。
@@ -214,6 +220,7 @@ flowchart LR
 | [配置指南](docs/CONFIGURATION.md) | 配置项、领域、Prompt、图片转写、运行保留 |
 | [冲突审计与决策指南](docs/AUDIT_GUIDE.md) | 冲突体检、裁决、权限与备份 |
 | [集成指南](docs/INTEGRATIONS.md) | MCP、飞书、Slack、事件通知 |
+| [双语验收记录](docs/BILINGUAL_ACCEPTANCE.md) | 用六份英文资料实测建库、问答和增量更新，记录模型、耗时与 Token |
 | [评测与规模参考](docs/BENCHMARKS.md) | 离线评测方法、参考估算与它们的边界 |
 | [功能清单](docs/FEATURES.md) | 当前能力、需要的条件与尚未交付项（中英双语） |
 

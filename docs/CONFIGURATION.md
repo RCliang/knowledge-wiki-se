@@ -64,7 +64,7 @@ python -m kwiki -c config.yaml serve --port 8080
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
-| `language` | `zh` | `zh` 或 `en`：构建规则、推荐用语与内置领域译文的默认语言。与工作台界面语言无关。 |
+| `language` | `zh` | 设为 `en` 后，使用英文推荐、生成正文和目录标题。内置领域的类型说明跟随构建语言，自定义说明与原文引文保留原样。切换工作台语言不影响此设置。 |
 | `profile`、`profile_version` | 无、`1` | 内置领域，见下文。未选择时沿用原有的技术研发类型。 |
 | `domain_context` | 无 | 追加到领域背景后的说明，面向自己的资料。 |
 | `entity_types` | 研发 10 类 | `类型: 说明` 映射、列表，或用 `\|`、`,` 分隔的字符串。设置后覆盖领域的类型集合。 |
@@ -165,6 +165,8 @@ python -m kwiki -c config.yaml profile apply --preview-id <预览ID>
 <a id="2-自定义-prompt-目录支持按文件局部覆盖"></a>
 
 ## 自定义 Prompt 目录
+
+英文领域库使用 [英文结构规范](../prompts/common/en/wiki_schema.md) 和 [英文提取规则](../prompts/common/en/extract_rules.md)。自定义同名文件优先。升级已有英文库时，在「领域与结构」预览并确认规则变更后再构建。只切换界面语言不会迁移已发布内容。
 
 在 `config.yaml` 里设置 `prompts_dir: my_prompts`（或环境变量 `KW_PROMPTS_DIR`），把需要修改的 `.md` 文件放进去，其余的自动回退到内置 `prompts/`。追问时附加在问答提示词后的说明来自 `qa_history.md`，同样可以覆盖。
 

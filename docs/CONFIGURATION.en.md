@@ -66,7 +66,7 @@ Use [`config.example.yaml`](../config.example.yaml) as a template; every entry c
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `language` | `zh` | `zh` or `en`: the default language for build rules, recommendation wording and the built-in domain translations. Independent of the workbench interface language. |
+| `language` | `zh` | Set `en` for English recommendations, generated prose and index headings. Built-in domain labels follow the build language. Custom labels and source quotes stay as written. The workbench language is independent. |
 | `profile`, `profile_version` | none, `1` | The built-in domains, see below. With nothing chosen, the original engineering types apply. |
 | `domain_context` | none | Extra description appended after the domain background, about your own documents. |
 | `entity_types` | 10 engineering types | A `type: description` mapping, a list, or a string separated by `\|` or `,`. When set, it overrides the domain's type set. |
@@ -167,6 +167,8 @@ The built-in domains ship English translations of their titles, type description
 <a id="2-自定义-prompt-目录支持按文件局部覆盖"></a>
 
 ## Custom prompt directory
+
+English domain builds use the [English page schema](../prompts/common/en/wiki_schema.md) and [English extraction rules](../prompts/common/en/extract_rules.md). Your overrides of the same names take precedence. When upgrading an existing English wiki, preview and approve rule changes under **Domain & structure** before rebuilding. A change of interface language leaves published pages untouched.
 
 Set `prompts_dir: my_prompts` in `config.yaml` (or the environment variable `KW_PROMPTS_DIR`), put the `.md` files you want to change into it, and the rest falls back to the built-in `prompts/` automatically. The notes appended after the QA prompt for follow-up questions come from `qa_history.md` and can be overridden the same way.
 

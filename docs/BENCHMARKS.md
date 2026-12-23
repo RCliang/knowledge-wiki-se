@@ -6,7 +6,7 @@
 
 | 类别 | 是什么 | 现状 |
 | --- | --- | --- |
-| **实测结果** | 在写明的模型版本、样本与命令下跑出来的数字，可复现。 | 尚无跨领域的真实模型评测记录；补齐后会在这里给出模型版本、样本、命令、耗时、Token 与差错案例。 |
+| **实测结果** | 在注明模型、样本与步骤的条件下记录的结果。 | [六份英文阅读资料的真实模型验收](BILINGUAL_ACCEPTANCE.md)记录了耗时、Token 和遇到的问题。跨领域评测仍待完成。 |
 | **参考估算** | 按默认参数和假设的文档长度推算的区间，用于判断量级。 | 下文的规模、耗时与成本表。 |
 | **计划指标** | 准备在真实模型评测里衡量的量。 | 来源支持率、跨领域准确率、长周期使用效果。 |
 
@@ -50,7 +50,7 @@ python -m evals.domains.run --suite personal --mode offline --variant changed
 
 [`evals/standin`](../evals/standin/README.md) 用一个按脚本应答的 OpenAI 兼容端点，检查服务各入口是否一致、失败时页面怎么说。2026-12-22 的记录：中英两种措辞的「知识库未收录」回答与带出处回答各两组，网页流、`/api/query`、MCP `get_answer` 与聊天卡片格式结论一致；推荐被截断时中英文界面各显示对应说明（切换界面语言后跟随），截断后重试可拿到带证据的推荐；向导的模型检测通过。英文界面下的建库流程也在替身下走通并固化为测试（`tests/test_standin_flow.py`）：模型检测 → 推荐 → 发布预览 → 首次构建并发布 → 英文问答带出处 → 改一份资料 → 增量构建 → 版本 Diff。它不衡量模型能力，不计入下面的真实模型评测。
 
-## 真实模型评测（尚未记录）
+## 跨领域真实模型评测（尚未记录）
 
 live 模式在已构建的对应领域库上运行，输出每题答案、检索候选、Token、必要词项及引用差异：
 
@@ -68,7 +68,7 @@ Three kinds of figures are kept apart here.
 
 | Kind | What it is | Status |
 | --- | --- | --- |
-| **Measured** | Numbers produced under a stated model version, sample and command, and reproducible. | No cross-domain real-model evaluation has been recorded yet. When there is one, this page will list the model version, samples, commands, duration, tokens and failure cases. |
+| **Measured** | Results from a stated model, sample and procedure. | The [live run on six reading documents](BILINGUAL_ACCEPTANCE.md#english) records timings, tokens and problems. Cross-domain evaluation is pending. |
 | **Estimate** | A range derived from default settings and assumed document lengths, to judge the order of magnitude. | The table below. |
 | **Planned metric** | What the real-model evaluation is meant to measure. | Source support, cross-domain accuracy, long-term use. |
 

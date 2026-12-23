@@ -79,7 +79,8 @@ cp config.example.yaml config.yaml
 - `workspace`：一个独立的目录，建议不要指向仓库自带的 `workspace/`。
 - `default_model.base_url`、`model`、`api_key`：你的模型端点。
 - `profile`：默认 `general`；也可以在向导里选择。
-- `language`：`zh` 或 `en`，决定构建规则用什么语言写。
+- `language` 默认为 `zh`。需要英文推荐和英文知识页时，首次构建前改为 `en`。工作台左下角只切换界面语言。
+- 如果构建达到步数上限，先在运行详情里检查最后几次工具调用。六份英文阅读资料的验收使用了 `limits.max_steps` 为 80 的配置。提高上限可能增加 Token 消耗，尤其是模型反复改写同一文件时。
 
 环境变量 `KW_*` 会覆盖文件里的同名项，例如 `KW_BASE_URL`、`KW_MODEL`、`KW_API_KEY`、`KW_MODEL_QA`、`KW_MAX_CONCURRENCY`。完整的优先级规则见 [CONFIGURATION.md](CONFIGURATION.md#环境变量)。
 
@@ -117,7 +118,9 @@ python -m kwiki -c config.yaml serve --port 8080
 
 ### 9. 更新与版本
 
-修改一份资料后点「增量构建」，只处理变动的文档。在「版本历史与 Diff」里看每次发布的提交、逐行差异，必要时回滚到某个版本。
+修改一份资料后，用原文件名重新上传，再点「增量构建」。在「版本历史与 Diff」里选择新提交，核对逐行差异。窄屏上点「Git 提交时间轴」打开提交列表。回滚会产生一个新提交。
+
+窄屏浏览示例和正式知识库时，点「知识库目录」打开搜索，点「关系图谱与溯源」查看局部图谱和来源列表。
 
 <a id="2-cli-工作流也可全部在-web-控制台完成"></a>
 

@@ -14,6 +14,7 @@ export const errors: TranslationOf<typeof zhErrors> = {
     forbidden: 'You are not allowed to do this.',
   },
   config: {
+    example_missing: 'The configuration example is missing. Check that config.example.yaml is installed on the server.',
     demo_read_only: 'The configuration of the sample workspace cannot be changed: work in a copy of your own.',
     read_only: 'The configuration file is read-only: change it where the service is deployed.',
     version_conflict: 'The configuration was changed by someone else. Refresh and try again.',

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Layout, LayoutHeader, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
+import { Layout, LayoutHeader, LayoutContent } from '@astryxdesign/core/Layout';
+import { useMediaQuery } from '@astryxdesign/core/hooks';
+import { AdaptivePanel } from '../components/AdaptivePanel';
 import { VStack, HStack } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
@@ -32,6 +34,9 @@ export function HistoryPage({
 }) {
   const { t, format, describeError } = useI18n();
   const showToast = useToast();
+  const compact = useMediaQuery('(max-width: 64rem)');
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  useEffect(() => { if (isHidden || !compact) setTimelineOpen(false); }, [isHidden, compact]);
   const confirm = useImperativeAlertDialog();
   const [commits, setCommits] = useState<HistoryCommit[]>([]);
   const [diffText, setDiffText] = useState<string>('');
@@ -114,12 +119,13 @@ export function HistoryPage({
         defaultHasDividers
         header={
           <LayoutHeader padding={3} hasDivider>
-            <HStack hAlign="between" vAlign="center">
-              <HStack gap={2} vAlign="center">
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <HStack gap={2} vAlign="center" wrap="wrap">
                 <Heading level={2}>{t('history.title')}</Heading>
                 <Badge label={t('common.count.commits', { n: commits.length })} variant="yellow" />
               </HStack>
-              <HStack gap={2}>
+              <HStack gap={2} wrap="wrap">
+                {compact && <Button label={t('history.timeline')} size="sm" onClick={() => setTimelineOpen(true)} />}
                 {selectedCommit && (
                   <Button
                     label={t('history.rollbackHere')}
@@ -131,6 +137,7 @@ export function HistoryPage({
                 )}
                 <Button
                   label={t('common.action.refresh')}
+                  isIconOnly={compact}
                   variant="ghost"
                   size="sm"
                   icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -141,7 +148,8 @@ export function HistoryPage({
           </LayoutHeader>
         }
         start={
-          <LayoutPanel width={320} hasDivider padding={3} label={t('history.timeline')}>
+          <AdaptivePanel compact={compact} open={timelineOpen} onClose={() => setTimelineOpen(false)}
+            width={320} label={t('history.timeline')}>
             <VStack gap={1.5}>
               {loading && (
                 <HStack hAlign="center" padding={4}>
@@ -163,7 +171,7 @@ export function HistoryPage({
                     size="sm"
                     width="100%"
                     endContent={<Badge label={c.sha.slice(0, 7)} variant="neutral" />}
-                    onClick={() => onSelectSha(c.sha)}
+                    onClick={() => { setTimelineOpen(false); onSelectSha(c.sha); }}
                   />
                   <Text size="2xs" color="secondary">
                     {format.dateTime(c.date)}
@@ -171,7 +179,7 @@ export function HistoryPage({
                 </VStack>
               ))}
             </VStack>
-          </LayoutPanel>
+          </AdaptivePanel>
         }
         content={
           <LayoutContent padding={5}>

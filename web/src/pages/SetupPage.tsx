@@ -297,7 +297,7 @@ export function SetupPage({ onOpenSettings, onOpenRun, onBrowse }: {
             {draft.proposal && <VStack gap={1}>
               <Text weight="semibold">{t('setup.structure.discover.evidence', { n: format.number(draft.proposal.sampled.length) })}</Text>
               {draft.proposal.evidence.map((item, index) => <Text key={index} size="sm" color="secondary">
-                {[item.id, item.name, item.doc_slug, item.quote].join(t('common.misc.pairSeparator'))}
+                {[item.id, item.name !== item.id && item.name, item.doc_slug, item.quote].filter(Boolean).join(t('common.misc.pairSeparator'))}
               </Text>)}
             </VStack>}
             <TextArea label={t('setup.structure.typesLabel')}

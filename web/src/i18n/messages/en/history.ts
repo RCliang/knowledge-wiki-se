@@ -3,7 +3,7 @@ import type { TranslationOf } from '../../core';
 import type { history as zhHistory } from '../zh/history';
 
 export const history: TranslationOf<typeof zhHistory> = {
-  title: 'Version history and diff review',
+  title: 'Version history & diff',
   timeline: 'Git commit timeline',
   loadingCommits: 'Loading commits...',
   loadingDiff: 'Computing the Git diff...',

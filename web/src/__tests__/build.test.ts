@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { StreamEvent } from '../api';
-import { callText, changeText, howLong, kept, kindOf, LEFT_UNFINISHED, moment, progress, span, taskName, timeline } from '../build';
+import { callText, changedDocuments, changeText, howLong, kept, kindOf, LEFT_UNFINISHED, moment, progress, span, taskName, timeline } from '../build';
+
+it('counts only the documents omitted from the change list', () => {
+  const docs = ['a', 'b', 'c', 'd', 'e'];
+  expect(changedDocuments(docs, { a: 'First' }, 'en')).toBe('First, b, c, d, e');
+  expect(changedDocuments([...docs, 'f'], {}, 'en')).toMatch(/ and 1 more$/);
+  expect(changedDocuments([...docs, 'f', 'g'], {}, 'zh')).toMatch(/另有 2 份$/);
+});
 
 const at = (t: number, event: StreamEvent): StreamEvent => ({ t, ...event });
 

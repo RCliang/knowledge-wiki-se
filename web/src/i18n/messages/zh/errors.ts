@@ -10,6 +10,7 @@ export const errors = {
     forbidden: '当前身份没有执行这个操作的权限。',
   },
   config: {
+    example_missing: '找不到配置示例，请检查服务端是否已安装 config.example.yaml。',
     demo_read_only: '示例工作区不可修改配置：请复制一份自己的工作区后再操作。',
     read_only: '配置文件只读，请在部署环境中修改。',
     version_conflict: '配置已被其它修改抢先，请刷新后重试。',

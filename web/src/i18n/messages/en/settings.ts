@@ -14,6 +14,8 @@ export const settings: TranslationOf<typeof zhSettings> = {
     saveOrLoadFailed: 'Saving or loading failed',
   },
   config: {
+    loadExample: 'Load example configuration',
+    exampleLoaded: 'Example loaded. Review the settings, then click “Save configuration” to apply them.',
     infoTitle: 'Edited as written: comments and order are kept',
     infoBody: "api_key, app_secret, verification_token, mcp_token and mcp_operate_token show as '********'; leave one unchanged and the secret it stands for stays in use. Before every save the previous version is kept as a backup in the same folder (config.yaml.bak, only the latest one); change workspace / raw_dir / prompts_dir in the startup configuration file instead.",
     loading: 'Loading configuration…',

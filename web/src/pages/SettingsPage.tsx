@@ -97,6 +97,17 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
     }
   };
 
+  const handleLoadConfigExample = async () => {
+    setError(null);
+    try {
+      const { text } = await api.getConfigExample();
+      setConfigYaml(text);
+      showToast({ body: t('settings.config.exampleLoaded') });
+    } catch (err) {
+      setError(describeError(err));
+    }
+  };
+
   const handleSavePrompt = async () => {
     if (!selectedPrompt) return;
     setSavingPrompt(true);
@@ -120,10 +131,10 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
       defaultHasDividers
       header={
         <LayoutHeader padding={3} hasDivider>
-          <HStack hAlign="between" vAlign="center">
-            <HStack gap={2} vAlign="center">
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <HStack gap={2} vAlign="center" wrap="wrap">
               <Heading level={2}>{t('settings.header.title')}</Heading>
-              <HStack gap={1}>
+              <HStack gap={1} wrap="wrap">
                 <Button
                   label={t('settings.header.tabConfig')}
                   size="sm"
@@ -153,7 +164,7 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
                 onClick={handleSaveConfig}
               />
             ) : activeTab === 'prompts' ? (
-              <HStack gap={2}>
+              <HStack gap={2} wrap="wrap">
                 {promptDetail && (
                   <Button
                     label={t('settings.prompts.restoreBuiltin')}
@@ -199,6 +210,14 @@ export function SettingsPage({ isHidden = false }: { isHidden?: boolean }) {
 
             {activeTab === 'config' && (
               <VStack gap={3}>
+                <HStack hAlign="end">
+                  <Button
+                    label={t('settings.config.loadExample')}
+                    variant="secondary"
+                    size="sm"
+                    onClick={handleLoadConfigExample}
+                  />
+                </HStack>
                 <Banner
                   status="info"
                   title={t('settings.config.infoTitle')}

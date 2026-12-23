@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Layout, LayoutHeader, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
+import { Layout, LayoutHeader, LayoutContent } from '@astryxdesign/core/Layout';
+import { AdaptivePanel } from '../components/AdaptivePanel';
 import { Drawer, DrawerHeader } from '@astryxdesign/core/Drawer';
 import { VStack, HStack, StackItem } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -17,7 +18,7 @@ import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { useToast } from '@astryxdesign/core/Toast';
-import { useAnimator } from '@astryxdesign/core/hooks';
+import { useAnimator, useMediaQuery } from '@astryxdesign/core/hooks';
 import { Icon } from '@astryxdesign/core/Icon';
 import {
   BookOpenIcon,
@@ -64,7 +65,7 @@ interface SearchState {
 export function WikiPage({
   isHidden = false,
   selectedPath,
-  onSelectPath,
+  onSelectPath: navigate,
   onOpenSource,
   onGoToBuilds,
   wikiVersion,
@@ -91,6 +92,13 @@ export function WikiPage({
 }) {
   const showToast = useToast();
   const { t, locale, describeError } = useI18n();
+  const compact = useMediaQuery('(max-width: 76rem)');
+  const [panel, setPanel] = useState<'contents' | 'graph' | null>(null);
+  const onSelectPath = useCallback((path: string, replace?: boolean) => {
+    setPanel(null);
+    navigate(path, replace);
+  }, [navigate]);
+  useEffect(() => { if (isHidden || !compact) setPanel(null); }, [isHidden, compact]);
   // The sample the demo page offers instead of the one on show, when it can offer one.
   const otherSample: DemoSample | null =
     onOpenOtherSample && sample ? (DEMO_SAMPLES.find((one) => one !== sample) ?? null) : null;
@@ -416,30 +424,41 @@ export function WikiPage({
       defaultHasDividers
       header={
         <LayoutHeader padding={3} hasDivider>
-          <HStack hAlign="between" vAlign="center" gap={3}>
+          <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
             <HStack gap={2} vAlign="center">
               <Heading level={2}>
                 {isDemo && sample ? t(`wiki.demo.title.${sample}`) : t('wiki.header.title')}
               </Heading>
               {tree && <Badge label={t('common.count.pages', { n: tree.count })} variant="yellow" />}
             </HStack>
-            <HStack gap={2} vAlign="center">
-              <Button
-                label={t('wiki.toc.indexButton')}
-                variant={selectedPath === '_index.md' ? 'primary' : 'secondary'}
-                size="sm"
-                icon={<Icon icon={BookOpenIcon} size="sm" />}
-                onClick={() => openFixed('_index.md', t('wiki.toc.index'))}
-              />
-              <Button
-                label={t('wiki.toc.escalationsButton')}
-                variant={selectedPath === 'escalations.md' ? 'primary' : 'secondary'}
-                size="sm"
-                icon={<Icon icon={ExclamationTriangleIcon} size="sm" />}
-                onClick={() => openFixed('escalations.md', t('wiki.toc.escalations'))}
-              />
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              {compact ? (
+                <>
+                  <Button label={t('wiki.toc.panelTitle')} size="sm" variant="secondary"
+                    icon={<Icon icon={MagnifyingGlassIcon} size="sm" />} onClick={() => setPanel('contents')} />
+                  <Button label={t('wiki.graph.panelTitle')} size="sm" variant="secondary" onClick={() => setPanel('graph')} />
+                </>
+              ) : (
+                <>
+                  <Button
+                    label={t('wiki.toc.indexButton')}
+                    variant={selectedPath === '_index.md' ? 'primary' : 'secondary'}
+                    size="sm"
+                    icon={<Icon icon={BookOpenIcon} size="sm" />}
+                    onClick={() => openFixed('_index.md', t('wiki.toc.index'))}
+                  />
+                  <Button
+                    label={t('wiki.toc.escalationsButton')}
+                    variant={selectedPath === 'escalations.md' ? 'primary' : 'secondary'}
+                    size="sm"
+                    icon={<Icon icon={ExclamationTriangleIcon} size="sm" />}
+                    onClick={() => openFixed('escalations.md', t('wiki.toc.escalations'))}
+                  />
+                </>
+              )}
               <Button
                 label={t('common.action.refresh')}
+                isIconOnly={compact}
                 variant="ghost"
                 size="sm"
                 icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -450,7 +469,8 @@ export function WikiPage({
         </LayoutHeader>
       }
       start={
-        <LayoutPanel width={280} hasDivider padding={3} label={t('wiki.toc.panelTitle')}>
+        <AdaptivePanel compact={compact} open={panel === 'contents'} onClose={() => setPanel(null)}
+          width={280} label={t('wiki.toc.panelTitle')}>
           <VStack gap={3}>
             <TextInput
               label={t('wiki.search.label')}
@@ -629,7 +649,7 @@ export function WikiPage({
               />
             )}
           </VStack>
-        </LayoutPanel>
+        </AdaptivePanel>
       }
       content={
         <LayoutContent padding={5} ref={contentRef}>
@@ -643,7 +663,7 @@ export function WikiPage({
                 />
                 {/* The ways out of the sample stand under the banner: on its coloured ground the
                     buttons' own colours do not read. */}
-                <HStack gap={2} vAlign="center">
+                <HStack gap={2} vAlign="center" wrap="wrap">
                   <Button label={t('wiki.demo.createOwn')} onClick={onGoToBuilds} />
                   {otherSample && onOpenOtherSample && (
                     <Button
@@ -732,7 +752,8 @@ export function WikiPage({
         </LayoutContent>
       }
       end={
-        <LayoutPanel width={320} hasDivider padding={3} label={t('wiki.graph.panelTitle')}>
+        <AdaptivePanel compact={compact} open={panel === 'graph'} onClose={() => setPanel(null)}
+          width={320} side="end" label={t('wiki.graph.panelTitle')}>
           <VStack gap={3}>
             <HStack hAlign="between" vAlign="center">
               <Text type="label" weight="semibold" size="sm">
@@ -763,7 +784,7 @@ export function WikiPage({
                 graph={cachedGraph ?? null}
                 centerId={shown?.path}
                 onSelectNode={onSelectPath}
-                onExpandFull={() => setFullGraphOpen(true)}
+                onExpandFull={() => { setPanel(null); setFullGraphOpen(true); }}
                 height={240}
               />
             )}
@@ -793,15 +814,16 @@ export function WikiPage({
                               size="sm"
                               width="100%"
                               icon={<Icon icon={DocumentTextIcon} size="sm" />}
-                              onClick={() =>
+                              onClick={() => {
+                                setPanel(null);
                                 // The viewer is pointed at the first place this page cites the document.
                                 onOpenSource({
                                   ...src,
                                   quote: citationQuote(shown.markdown, src.doc_slug),
                                   // A source read on a sample stays on that sample.
                                   sample,
-                                })
-                              }
+                                });
+                              }}
                             />
                           </StackItem>
                           {src.url && (
@@ -852,7 +874,7 @@ export function WikiPage({
               )}
             </VStack>
           </VStack>
-        </LayoutPanel>
+        </AdaptivePanel>
       }
     />
     <Drawer

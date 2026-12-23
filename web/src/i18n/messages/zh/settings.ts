@@ -11,6 +11,8 @@ export const settings = {
     saveOrLoadFailed: '保存或加载失败',
   },
   config: {
+    loadExample: '载入默认示例',
+    exampleLoaded: '已载入默认配置示例，检查后点击「保存配置」生效。',
     infoTitle: '按文件原文编辑，注释和顺序都会保留',
     infoBody: "api_key、app_secret、verification_token、mcp_token、mcp_operate_token 显示为 '********'，不改动它就会沿用原来的密钥。每次保存前，上一版会在同目录留一份备份（config.yaml.bak，只留最近一份）；workspace / raw_dir / prompts_dir 请在启动配置文件中修改。",
     loading: '加载配置...',

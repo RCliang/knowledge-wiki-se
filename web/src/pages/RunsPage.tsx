@@ -29,7 +29,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { api, type BotState, type Change, type CorpusChanges, type DocRecord, type RunDetail, type RunSummary, type SourceRef, type StreamEvent } from '../api';
 import { BuildProgress } from '../components/BuildProgress';
-import { brief, changeText, howLong, kept, kindOf, moment, stageName } from '../build';
+import { brief, changedDocuments, changeText, howLong, kept, kindOf, moment, stageName } from '../build';
 import { currentLocale, describeErrorIn, lookup, useI18n } from '../i18n';
 import { changeName } from '../labels';
 
@@ -418,11 +418,7 @@ export function RunsPage({
   const waiting = changes ? [...changes.added, ...changes.modified] : [];
   const gone = changes?.deleted ?? [];
   const changeKey = [...waiting, ...gone].join(',');
-  const nameOf = (slug: string) => changes?.titles[slug] ?? slug;
-  const listNames = (slugs: string[]) =>
-    `${slugs.slice(0, 5).map(nameOf).join(t('common.misc.listSeparator'))}${
-      slugs.length > 5 ? t('runs.changes.more', { n: slugs.length }) : ''
-    }`;
+  const listNames = (slugs: string[]) => changedDocuments(slugs, changes?.titles ?? {}, locale);
   const changeSummary = [
     waiting.length > 0 ? t('runs.changes.added', { n: waiting.length, list: listNames(waiting) }) : '',
     gone.length > 0 ? t('runs.changes.deleted', { n: gone.length, list: listNames(gone) }) : '',

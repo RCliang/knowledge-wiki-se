@@ -666,6 +666,8 @@ export const api = {
 
   getConfig: () => request<ConfigFile>('/api/config'),
 
+  getConfigExample: () => request<ConfigFile>('/api/config/example'),
+
   /** Writes the file as edited, and returns it as the page shows it. A secret left as `'********'`
    * keeps the value it had; the file is kept as it was before the save, one copy of it. */
   saveConfig: (text: string) =>

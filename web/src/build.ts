@@ -7,6 +7,13 @@ import { formatDuration } from './i18n/format';
 export const STAGES = ['extract', 'resolve', 'analyze', 'organize', 'finalize'] as const;
 export type StageKey = (typeof STAGES)[number];
 
+export function changedDocuments(slugs: string[], titles: Record<string, string>, locale: Locale): string {
+  const shown = slugs.slice(0, 5);
+  const list = shown.map((slug) => titles[slug] ?? slug).join(translate(locale, 'common.misc.listSeparator'));
+  const remaining = slugs.length - shown.length;
+  return remaining ? list + translate(locale, 'runs.changes.more', { n: remaining }) : list;
+}
+
 type StageMessage = `build.stage.${StageKey}`;
 
 function isStage(stage: string): stage is StageKey {

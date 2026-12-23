@@ -336,8 +336,8 @@ export function QueryPage({
       defaultHasDividers
       header={
         <LayoutHeader padding={3} hasDivider>
-          <HStack hAlign="between" vAlign="center">
-            <HStack gap={2} vAlign="center">
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <HStack gap={2} vAlign="center" wrap="wrap">
               <Heading level={2}>{t('query.title')}</Heading>
               <Badge label={t('query.sandboxBadge')} variant="yellow" />
               {entrances.length > 0 && (

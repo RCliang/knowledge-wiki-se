@@ -68,7 +68,7 @@ export const setup: TranslationOf<typeof zhSetup> = {
     previewImpact: 'Preview build impact',
     selectRequired: 'Select a domain first.',
     discover: {
-      start: 'Recommend types and relations from the selected documents',
+      start: 'Recommend types and relations',
       running: 'Sampling for the recommendation…',
       stop: 'Stop recommendation',
       reset: 'Discard recommendation',

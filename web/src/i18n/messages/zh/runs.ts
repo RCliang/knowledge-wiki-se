@@ -28,7 +28,7 @@ export const runs = {
     building: '构建进行中',
     added: '新增或更新了 {n} 份：{list}',
     deleted: '删除了 {n} 份：{list}，它们在知识库里的内容还在',
-    more: ' 等 {n} 份',
+    more: '，另有 {n} 份',
   },
   /** 拖放上传的提示。 */
   drop: {

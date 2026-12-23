@@ -440,4 +440,9 @@ def _spec(name: str, desc: str, props: dict, required: list[str]) -> dict:
 
 def args_key(name: str, args: dict) -> str:
     """Stable key for repeat-call detection."""
+    if name == "patch_file":
+        # An edit and its exact undo form one cycle. Keep the original arguments for execution.
+        old, new = args.get("old_str"), args.get("new_str")
+        if isinstance(old, str) and isinstance(new, str) and old > new:
+            args = {**args, "old_str": new, "new_str": old}
     return name + json.dumps(args, sort_keys=True, ensure_ascii=False)

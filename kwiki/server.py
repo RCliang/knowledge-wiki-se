@@ -1606,6 +1606,36 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     def get_config(actor=Depends(maintainer)):
         return {"text": masked(raw_text())}
 
+    @api.get("/api/config/example")
+    def get_config_example(actor=Depends(maintainer)):
+        example_path = Path(__file__).resolve().parent.parent / "config.example.yaml"
+        if not example_path.is_file():
+            raise refused(404, "config.example_missing", "the default configuration example is not installed")
+
+        example = example_path.read_text(encoding="utf-8")
+        current = yaml.safe_load(raw_text()) or {}
+        # These paths belong to deployment startup. Keep the values the active config has,
+        # including omitting a key when the active config relies on its default.
+        for key in ("workspace", "raw_dir", "prompts_dir"):
+            sample_value = current.get(key)
+            lines = example.splitlines()
+            key_line = re.compile(rf"^{re.escape(key)}\s*:")
+            replacement = None
+            if key in current:
+                replacement = yaml.safe_dump(
+                    {key: sample_value}, allow_unicode=True, sort_keys=False
+                ).rstrip()
+            if any(key_line.match(line) for line in lines):
+                example = "\n".join(
+                    replacement if key_line.match(line) and replacement is not None else line
+                    for line in lines
+                    if not (key_line.match(line) and replacement is None)
+                ) + ("\n" if example.endswith("\n") else "")
+            elif replacement is not None:
+                example = example.rstrip() + "\n\n" + replacement + "\n"
+
+        return {"text": example}
+
     @api.put("/api/config")
     async def save_config(body: ConfigFile, request: Request, actor=Depends(maintainer)):
         if UNQUOTED_MASK.search(body.text):

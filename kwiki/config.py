@@ -13,7 +13,7 @@ from typing import Literal
 
 import yaml
 
-from .profiles import ProfileSpec, UniqueKeys, load_profile, with_types
+from .profiles import ProfileSpec, UniqueKeys, display_of, load_profile, with_types
 
 ROLES = ("extract", "resolve", "analyze", "organize", "qa", "vision")
 Role = Literal["extract", "resolve", "analyze", "organize", "qa"]
@@ -147,7 +147,17 @@ class Config:
     def format_entity_types_enum(self) -> str:
         return " | ".join(self.entity_types.keys())
 
+    def build_type_labels(self) -> dict[str, str]:
+        """Use the workspace language for built-in labels without changing the saved profile."""
+        if self.language == "en" and self.profile_spec:
+            return display_of(self.profile_spec, "en")["entity_types"]
+        return dict(self.entity_types)
+
     def format_entity_types_guide(self) -> str:
+        if self.language == "en" and self.profile_spec:
+            return "    Allowed metadata.type values\n" + "\n".join(
+                f"    - `{k}` — {v}" for k, v in self.build_type_labels().items() if v
+            )
         lines = [f"    - `{k}`：{v}" for k, v in self.entity_types.items() if v]
         if not lines:
             return ""

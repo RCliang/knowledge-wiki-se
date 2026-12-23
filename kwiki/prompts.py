@@ -106,9 +106,20 @@ def resolve_prompts(cfg, overrides=None, *, names=None) -> PromptSet:
             continue
         user = Path(directory) / file.name if directory else None
         preset = PROFILES_DIR / cfg.profile_spec.id / "prompts" / file.name if cfg.profile_spec else None
-        chosen = user if user and user.is_file() else preset if preset and preset.is_file() else file
+        # Keep the selected build language in the publication snapshot. An English build
+        # must not change the fingerprint of an existing Chinese workspace.
+        localized = root / "en" / file.name if cfg.language == "en" else None
+        builtin = localized if localized and localized.is_file() else file
+        chosen = user if user and user.is_file() else preset if preset and preset.is_file() else builtin
         body = chosen.read_text(encoding="utf-8")
         origin = "override" if chosen == user else "builtin"
+        if cfg.language == "en" and name == "language_en" and origin == "builtin":
+            body += (
+                "\nWrite all wiki content in English, including YAML descriptions, headings, facts, "
+                "relations, metrics, questions, navigation, SKILL.md and escalations.md. "
+                "This applies even when the task, examples or domain rules are in Chinese. "
+                "Preserve original names, aliases, direct quotes, identifiers, values and units.\n"
+            )
         if cfg.profile_spec and origin == "builtin" and name in {
             "extract_rules", "steering", "qa_system"
         }:

@@ -138,7 +138,7 @@ def wiki_lint(
       indexed_missing  index entries whose target is no file (legacy; zone_unnamed instead)
       zone_missing     (path,) a page the index's generated zone does not name
       zone_unnamed     (entry,) a name in the zone no page answers to
-      zone_ambiguous   (entry, [paths]) a name the zone takes for one page that is several
+      zone_ambiguous   (entry, [paths]) a bare entity name that matches several entity pages
       guide_dangling   (target,) a link in the maintainers' guide no page answers to
       index_anchors    () the index's anchors are broken — one missing, doubled, or out of order
       oversized        (path, bytes) for files over large_bytes (information, not an error)
@@ -184,7 +184,10 @@ def wiki_lint(
             elif page not in linked:
                 findings["zone_missing"].append((page,))  # by full path: same-named pages cannot mask
         for entry in sorted(named):
-            answering = [p for p in files if Path(p).stem == entry and p not in INDEX_EXCLUDED]
+            # The generated index uses bare wiki links for entities and explicit
+            # paths for document-scoped supporting pages. Browsing a bare link
+            # prefers the entity, even when a source document has the same slug.
+            answering = [p for p in files if p.startswith("entities/") and Path(p).stem == entry]
             if len(answering) > 1:
                 findings["zone_ambiguous"].append((entry, sorted(answering)))
             elif not answering:

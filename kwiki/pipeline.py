@@ -119,10 +119,6 @@ class Pipeline:
     def _allowed_entity_types(self) -> frozenset[str] | None:
         return frozenset(self.cfg.entity_type_names) if self.cfg.strict_entity_types else None
 
-    def _entity_types_as_dict(self) -> dict[str, str]:
-        """The types the index groups by, with their descriptions as the group headings say them."""
-        return dict(self.cfg.entity_types)
-
     def _client_for(self, role: str):
         m = self.cfg.model_for(role)
         key = (m.base_url, m.api_key)
@@ -489,7 +485,8 @@ class Pipeline:
             guide = saved.read_text(encoding="utf-8")  # the guide saved before a full build cleared
             if (self.cfg.wiki_dir / "_index.md").exists():
                 guide = None  # an index stands: its own guide is the one to keep
-        rebuilt = index.rebuild_index(self.cfg.wiki_dir, self._entity_types_as_dict(), guide=guide)
+        rebuilt = index.rebuild_index(self.cfg.wiki_dir, self.cfg.build_type_labels(), guide=guide,
+                                      language=self.cfg.language)
         findings = lint.wiki_lint(
             lint.load_wiki(self.cfg.wiki_dir),
             allowed_entity_types=self._allowed_entity_types,

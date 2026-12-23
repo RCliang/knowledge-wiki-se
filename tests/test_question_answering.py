@@ -599,7 +599,8 @@ def demo_library(tmp_path, model):
     """A service on a copy of the packaged demo library, with its two documented conflicts, and the
     configuration that goes with it."""
     for name in ("wiki", "data_room"):
-        shutil.copytree(DEMO / name, tmp_path / "kb" / name)
+        # This fixture tests a library without Git history, even after a local demo build.
+        shutil.copytree(DEMO / name, tmp_path / "kb" / name, ignore=shutil.ignore_patterns(".git"))
     settings = tmp_path / "cfg.yaml"
     settings.write_text(yaml.safe_dump({"workspace": str(tmp_path / "kb")}), encoding="utf-8", newline="\n")
     return create_app(settings, client_factory=lambda _: model), Config(workspace=tmp_path / "kb")

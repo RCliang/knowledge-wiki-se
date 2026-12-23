@@ -3,6 +3,7 @@ are shown masked and kept while the mask is left alone, and the version a save r
 one backup."""
 import contextlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -58,6 +59,17 @@ def test_the_page_is_shown_the_file_as_written_with_its_secrets_masked():
     assert masked(FILE) == SHOWN
 
 
+@pytest.mark.asyncio
+async def test_configuration_example_preserves_paths_without_copying_credentials(tmp_path):
+    app, settings = written(tmp_path)
+    original = settings.read_bytes()
+    async with running(app) as api:
+        example = (await api.get("/api/config/example")).json()["text"]
+    assert "sk-live-123" not in example and "sk-qa-456" not in example
+    assert yaml.safe_load(example)["workspace"] == str(tmp_path / "ws")
+    assert settings.read_bytes() == original
+
+
 def test_secrets_are_found_wherever_they_are_written():
     text = "a: {api_key: \"s1\", app_secret: 's2'}  # two on a line\nb:\n  - verification_token: s3\n"
     shown = f"a: {{api_key: {HIDDEN}, app_secret: {HIDDEN}}}  # two on a line\nb:\n  - verification_token: {HIDDEN}\n"
@@ -96,8 +108,9 @@ async def test_the_page_reads_the_file_and_a_save_writes_it_back_as_edited(tmp_p
     # The version the save replaced, secrets included.
     backup = settings.with_name("config.yaml.bak")
     assert backup.read_bytes() == before.encode("utf-8")
-    # Written for its owner alone, as the file is: a hand-written file is often readable by everyone.
-    assert [f.stat().st_mode & 0o777 for f in (settings, backup)] == [0o600, 0o600]
+    # Windows reports the read-only flag through st_mode, not the file's access control list.
+    if os.name == "posix":
+        assert [f.stat().st_mode & 0o777 for f in (settings, backup)] == [0o600, 0o600]
     cfg = load_config(settings)
     assert (cfg.batch_tokens, cfg.models["qa"].api_key, cfg.models["extract"].api_key) == (90, "sk-qa-456", "sk-live-123")
 
@@ -171,7 +184,7 @@ async def test_a_file_broken_by_hand_is_neither_shown_nor_replaced(tmp_path):
     # not stop for good, and the service still stops cleanly at the end.
     async with running(app) as api:
         broken = filled(FILE, tmp_path).replace("batch_tokens: 60", "batch_tokens: [60")
-        settings.write_text(broken, encoding="utf-8")
+        settings.write_bytes(broken.encode("utf-8"))
         unreadable = await api.get("/api/config")
         assert unreadable.status_code == 409 and "config.yaml on the server is not valid YAML" in unreadable.json()["detail"]
         refused = await api.put("/api/config", json={"text": "batch_tokens: 60\n"})

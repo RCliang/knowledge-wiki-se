@@ -33,7 +33,7 @@ resolve_limit: 10
 # 已发布版本对应的语料快照永不清理。回滚到快照已被清理的版本后，增量构建会提示手动发起全量构建。
 runs_retention: 20
 git_snapshots: true
-language: zh                # zh | en
+language: zh                # Set en for English wiki pages and recommendations. UI language is separate.
 
 # 自定义 Prompt 目录（可选）：只需在目录中放入你想覆盖的 .md 文件（如 steering.md、qa_system.md），
 # 其余未提供的文件会自动回退到内置 prompts/ 目录

@@ -4,6 +4,38 @@ from kwiki.pipeline import Pipeline
 from kwiki.vision import Vision
 
 
+def test_english_profile_build_uses_english_schema_and_preserves_custom_labels(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"workspace: {tmp_path}/ws\nprofile: personal\nlanguage: en\n"
+                    "entity_types:\n  topic: 主题或概念\n  note: My annotations\n", encoding="utf-8")
+    cfg = load_config(path, env={})
+    pipeline = Pipeline(cfg)
+    assert "Write all wiki content in English" in pipeline._lang_block()
+    resolved = prompts.resolve_prompts(cfg)
+    for name in ("extract_rules", "steering"):
+        english = prompts.load(name, prompts.PROMPTS_DIR / "common" / "en")
+        assert resolved.load(name).startswith(english)
+        assert "个人心得" in resolved.load(name)
+    pipeline._seed_schema()
+    schema = (cfg.wiki_dir / "_schema.md").read_text(encoding="utf-8")
+    assert "Topic or concept" in schema and "My annotations" in schema
+    assert cfg.entity_types["topic"] == "主题或概念"
+    assert cfg.build_type_labels() == {"topic": "Topic or concept", "note": "My annotations"}
+
+
+def test_english_build_keeps_user_templates_and_does_not_change_chinese_rules(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("profile: personal\nlanguage: zh\n")
+    cfg = load_config(path, env={})
+    resolved = prompts.resolve_prompts(cfg)
+    for name in ("wiki_schema", "language_en"):
+        assert resolved.load(name) == prompts.load(name, prompts.PROMPTS_DIR / "common")
+        (tmp_path / f"{name}.md").write_text("Custom")
+    cfg = load_config(path, env={"KW_LANGUAGE": "en"})
+    override = prompts.resolve_prompts(cfg, tmp_path)
+    assert override.load("language_en") == override.load("wiki_schema") == "Custom"
+
+
 def test_non_engineering_prompts(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(f"workspace: {tmp_path}/ws\nprofile: personal\n")

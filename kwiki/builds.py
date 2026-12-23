@@ -103,6 +103,8 @@ class Builds:
                 job["approval"] = approval
             # a resumed run keeps its run id; each attempt of it takes the next number, kept
             # with the run — a failure is told per attempt, and never twice for one
+            for key in ("error_code", "error_params", "finished_at"):
+                job.pop(key, None)
             job.update(status="running", error=None, started_at=_now(),
                        attempt=(job.get("attempt") or 0) + 1)
             write_json(folder / "job.json", job)

@@ -23,6 +23,19 @@ def of(wiki):
     return rebuild_index(wiki, TYPES)
 
 
+def test_english_index_keeps_the_existing_guide_and_localizes_generated_headings(wiki):
+    types = {"service": "Service"}
+    rebuild_index(wiki, types, language="en")
+    text = (wiki / "_index.md").read_text(encoding="utf-8")
+    assert text.startswith("## 阅读指引")
+    assert "## service (Service)" in text and "## Other entities" in text
+    assert "## Relations, metrics and open questions" in text
+    assert "[Relations](relations/design-order-v2.md)" in text
+    assert "[Metrics](metrics/design-order-v2.md)" in text
+    assert "[Open questions](open_questions/meeting-arch-2026-04-10.md)" in text
+    assert not rebuild_index(wiki, types, language="en")["written"]
+
+
 def test_the_index_is_built_over_every_page_grouped_and_sorted(wiki):
     result = of(wiki)
     text = (wiki / "_index.md").read_text(encoding="utf-8")
@@ -227,16 +240,24 @@ def test_a_page_the_zone_does_not_name_blocks_the_build(wiki):
     assert "zone_missing" in blocking_findings(findings)
 
 
-def test_a_name_the_zone_takes_for_one_page_that_is_several_blocks_it(wiki):
-    a_wiki_with_index(wiki)
+def test_entity_and_supporting_page_can_share_a_slug(wiki):
     (wiki / "metrics" / "order-service.md").write_text(
-        "- 同名页的指标。\n", encoding="utf-8")  # same stem as entities/order-service.md
-    (wiki / "_index.md").write_text(
-        (wiki / "_index.md").read_text(encoding="utf-8").replace(
-            "## team（团队）", "## team（团队）\n- [[order-service]] — 同名条目\n"), encoding="utf-8")
+        "- 同名页的指标。\n", encoding="utf-8")
+    findings = a_wiki_with_index(wiki)
+    text = (wiki / "_index.md").read_text(encoding="utf-8")
+    assert "[[order-service]]" in text
+    assert "(metrics/order-service.md)" in text
+    assert not blocking_findings(findings)
+
+
+def test_a_name_the_zone_takes_for_one_entity_that_is_several_blocks_it(wiki):
+    a_wiki_with_index(wiki)
+    (wiki / "entities" / "duplicate").mkdir()
+    shutil.copyfile(wiki / "entities" / "order-service.md",
+                    wiki / "entities" / "duplicate" / "order-service.md")
     findings = lint_of(wiki)
     entry, paths = [f for f in findings["zone_ambiguous"] if f[0] == "order-service"][0]
-    assert paths == ["entities/order-service.md", "metrics/order-service.md"]  # by full path: nothing masked
+    assert paths == ["entities/duplicate/order-service.md", "entities/order-service.md"]
     assert "zone_ambiguous" in blocking_findings(findings)
 
 

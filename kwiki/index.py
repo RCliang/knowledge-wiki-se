@@ -24,6 +24,7 @@ INDEX = "_index.md"
 EXCLUDED = INDEX_EXCLUDED  # the roots no page of the index — the one rule, shared with lint
 GROUPS = ("relations", "metrics", "open_questions")
 GROUP_TITLES = {"relations": "关系", "metrics": "指标", "open_questions": "待澄清"}
+GROUP_TITLES_EN = {"relations": "Relations", "metrics": "Metrics", "open_questions": "Open questions"}
 _anchors = re.compile(re.escape(START) + r"\n(.*?\n)?" + re.escape(END), re.S)
 
 
@@ -77,23 +78,28 @@ def _by_document(pages: dict[str, str], folder: str) -> dict[str, str]:
     return {Path(path).stem: path for path in sorted(pages) if path.startswith(prefix)}
 
 
-def _auto_index(pages: dict[str, str], entity_types: dict[str, str]) -> str:
+def _auto_index(pages: dict[str, str], entity_types: dict[str, str], language: str = "zh") -> str:
     """The generated zone as a text: every group under its heading, every page one line, the
     supporting folders by the documents they belong to — the same library, the same lines."""
     out = []
+    english = language == "en"
+    titles = GROUP_TITLES_EN if english else GROUP_TITLES
     for etype, paths in _entities(pages, entity_types).items():
-        out.append(f"## {etype + '（' + entity_types[etype] + '）' if etype else '其他实体'}")
+        heading = "Other entities" if english else "其他实体"
+        if etype:
+            heading = f"{etype} ({entity_types[etype]})" if english else f"{etype}（{entity_types[etype]}）"
+        out.append(f"## {heading}")
         for path in paths:
             out.append(f"- [[{Path(path).stem}]] — {_summary(pages[path])}")
     documents = sorted({slug for folder in GROUPS for slug in _by_document(pages, folder)})
     if documents:
-        out.append("## 关系、指标与待澄清")
+        out.append("## Relations, metrics and open questions" if english else "## 关系、指标与待澄清")
         for slug in documents:
             links = []
             for folder in GROUPS:
                 path = _by_document(pages, folder).get(slug)
                 if path:
-                    links.append(f"[{GROUP_TITLES[folder]}]({path})")
+                    links.append(f"[{titles[folder]}]({path})")
             if links:
                 out.append(f"- {slug} — {' · '.join(links)}")
     return "\n".join(out) + "\n" if out else ""
@@ -125,7 +131,8 @@ def guide_of(wiki_dir: Path) -> str:
     return _guide_of_legacy(text)
 
 
-def rebuild_index(wiki_dir: Path, entity_types: dict[str, str], guide: str | None = None) -> dict:
+def rebuild_index(wiki_dir: Path, entity_types: dict[str, str], guide: str | None = None, *,
+                  language: str = "zh") -> dict:
     """Rebuilds the generated zone of the index over the pages as they stand. The guide above the
     anchors and anything below them are left exactly as written; the zone itself is the same for
     the same library, and is not written at all when it already says the same. A guide handed in
@@ -145,7 +152,7 @@ def rebuild_index(wiki_dir: Path, entity_types: dict[str, str], guide: str | Non
             else:
                 guide = _guide_of_legacy(text)
                 leftover = [h for h in re.findall(r"^## .*", text, re.M) if h != "## 阅读指引"]
-    zone = _auto_index(pages, entity_types)
+    zone = _auto_index(pages, entity_types, language)
     written = f"{guide}\n\n{START}\n{zone}{END}\n" if guide else f"{START}\n{zone}{END}\n"
     already = text == written
     if not already:

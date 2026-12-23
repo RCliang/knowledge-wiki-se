@@ -1,0 +1,2 @@
+# Astryx checks this generated module byte for byte, including on Windows.
+web/astryx-themes.ts text eol=lf

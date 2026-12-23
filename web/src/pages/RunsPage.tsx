@@ -10,11 +10,10 @@ import { Button } from '@astryxdesign/core/Button';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { StatusDot } from '@astryxdesign/core/StatusDot';
-import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { CodeBlock } from '@astryxdesign/core/CodeBlock';
-import { Collapsible } from '@astryxdesign/core/Collapsible';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Divider } from '@astryxdesign/core/Divider';
+import { List, ListItem } from '@astryxdesign/core/List';
 import { useToast } from '@astryxdesign/core/Toast';
 import { useImperativeAlertDialog } from '@astryxdesign/core/AlertDialog';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -28,16 +27,11 @@ import {
   StopIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { api, type DocRecord, type RunDetail, type RunSummary, type SourceRef, type StreamEvent } from '../api';
-
-const STATUS_LABELS: Record<string, string> = {
-  queued: '排队中',
-  running: '运行中',
-  completed: '已完成',
-  failed: '失败',
-  interrupted: '已中断',
-  cancelled: '已取消',
-};
+import { api, type BotState, type Change, type CorpusChanges, type DocRecord, type RunDetail, type RunSummary, type SourceRef, type StreamEvent } from '../api';
+import { BuildProgress } from '../components/BuildProgress';
+import { brief, changedDocuments, changeText, howLong, kept, kindOf, moment, stageName } from '../build';
+import { currentLocale, describeErrorIn, lookup, useI18n } from '../i18n';
+import { changeName } from '../labels';
 
 function statusDotVariant(status?: string): 'success' | 'accent' | 'error' | 'warning' | 'neutral' {
   if (status === 'completed') return 'success';
@@ -49,6 +43,11 @@ function statusDotVariant(status?: string): 'success' | 'accent' | 'error' | 'wa
 
 /** Statuses that leave a staging area behind, which can be resumed or discarded. */
 const UNFINISHED = ['failed', 'interrupted', 'cancelled'];
+/** How many runs the list shows at first; the rest on request. */
+const RUNS_SHOWN = 50;
+/** How many events of a run are kept for its timeline; a long build writes thousands. */
+const KEPT_EVENTS = 5000;
+const LIVE = ['queued', 'running'];
 
 export function RunsPage({
   isHidden = false,
@@ -68,10 +67,16 @@ export function RunsPage({
 }) {
   const showToast = useToast();
   const confirm = useImperativeAlertDialog();
+  const { t, locale, format, describeError, describeCode } = useI18n();
+  // What a run's status says in the language on show; a status the service names otherwise is shown as it is.
+  const statusLabel = (status: string) => lookup(locale, `common.status.${status}`) ?? status;
   const [docs, setDocs] = useState<DocRecord[]>([]);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [detail, setDetail] = useState<RunDetail | null>(null);
-  const [liveEvents, setLiveEvents] = useState<StreamEvent[]>([]);
+  // What the run on show did, as the service reported it: live while it goes on, read back afterwards.
+  const [events, setEvents] = useState<StreamEvent[]>([]);
+  // True once a run wrote more events than are kept: the calls of its oldest tasks are no longer shown.
+  const [trimmed, setTrimmed] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<{
     added?: string[];
     modified?: string[];
@@ -83,17 +88,43 @@ export function RunsPage({
   const [reloadKey, setReloadKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // How many events the run on show has written, kept or not.
+  const seen = useRef(0);
+  // How the documents on hand differ from those behind the published wiki. It comes from the service, so
+  // it is still right after a reload, and after a build that failed.
+  const [changes, setChanges] = useState<CorpusChanges | null>(null);
+  // The changes whose notice was closed; anything later is told of again.
+  const [noticed, setNoticed] = useState('');
+  const [uploading, setUploading] = useState<{ done: number; total: number } | null>(null);
+  // How many runs the list has asked for, and whether there may be more than it got.
+  const shownRuns = useRef(RUNS_SHOWN);
+  const [hasMore, setHasMore] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  // How the Feishu bot is. Its connection comes up in its own time, and it is switched on in another
+  // page: looked at again while this one is in view, more often while the connection is still coming up.
+  const [bot, setBot] = useState<BotState | null>(null);
+
+  useEffect(() => {
+    if (isHidden) return;
+    const look = () => api.getBot().then(setBot).catch(() => undefined);
+    look();
+    const timer = window.setInterval(look, bot?.state === 'connecting' ? 2000 : 10000);
+    return () => window.clearInterval(timer);
+  }, [isHidden, bot?.state]);
 
   // Read when the page opens, on Refresh, and after anything that changes the lists. Choosing a run does
   // not change them, so they are not read again for that.
   const refreshAll = useCallback(async () => {
     setError(null);
     try {
-      const [d, r] = await Promise.all([api.getDocs(), api.getRuns()]);
+      const [d, r, c] = await Promise.all([api.getDocs(), api.getRuns(shownRuns.current), api.getCorpusChanges()]);
       setDocs(d);
       setRuns(r);
+      setHasMore(r.length >= shownRuns.current);
+      setChanges(c);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // The callback lives across renders, so the language is taken at the moment of the failure.
+      setError(describeErrorIn(err, currentLocale()));
     }
   }, []);
 
@@ -112,37 +143,52 @@ export function RunsPage({
     let cancelled = false;
     const controller = new AbortController();
     setTranscriptText(null);
-    setLiveEvents([]);
+    setEvents([]);
+    seen.current = 0;
+    setTrimmed(false);
 
     api
       .getRunDetail(selectedRunId)
       .then((d) => {
         if (cancelled) return;
         setDetail(d);
-        if (d.status === 'running' || d.status === 'queued') {
-          api
-            .streamRunEvents(
-              selectedRunId,
-              (ev) => {
-                if (cancelled) return;
-                setLiveEvents((prev) => [...prev.slice(-100), ev]);
-                if (ev.type === 'published') onWikiChanged?.();
-                if (ev.type === 'done' || ev.type === 'published') {
-                  api.getRunDetail(selectedRunId).then((updated) => {
-                    if (!cancelled) setDetail(updated);
-                  });
-                  refreshAll();
-                }
-              },
-              controller.signal,
-            )
-            .catch(() => {
-              // stream ended
-            });
-        }
+        // A run still going reports its events as they happen. One that is over hands over what it wrote,
+        // for its timeline, and then ends by itself: nothing else is read again for it.
+        const live = LIVE.includes(d.status);
+        let stagesSeen = 0;
+        api
+          .streamRunEvents(
+            selectedRunId,
+            (ev) => {
+              if (cancelled) return;
+              if (ev.type === 'done') {
+                if (!live) return;
+                api.getRunDetail(selectedRunId).then((updated) => {
+                  if (!cancelled) setDetail(updated);
+                });
+                refreshAll();
+                return;
+              }
+              if (ev.type === 'published' && live) onWikiChanged?.();
+              // The batches are cut by the time the first stage starts: read the run again for how many.
+              if (ev.type === 'stage_start' && live && stagesSeen++ === 0) {
+                api.getRunDetail(selectedRunId).then((updated) => {
+                  if (!cancelled) setDetail(updated);
+                });
+              }
+              seen.current += 1;
+              if (seen.current > KEPT_EVENTS) setTrimmed(true);
+              setEvents((prev) => kept(prev, ev, KEPT_EVENTS).events);
+            },
+            controller.signal,
+          )
+          .catch(() => {
+            // stream ended
+          });
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        // The effect outlives a language switch, so the language is taken at the moment of the failure.
+        if (!cancelled) setError(describeErrorIn(err, currentLocale()));
       });
 
     return () => {
@@ -156,11 +202,16 @@ export function RunsPage({
     setError(null);
     try {
       const res = await api.startBuild(mode);
-      showToast({ body: `已启动${mode === 'full' ? '全量' : '增量'}构建：${res.run_id.slice(0, 8)}` });
+      showToast({
+        body: t('runs.toast.buildStarted', {
+          kind: mode === 'full' ? t('build.kind.full') : t('build.kind.incremental'),
+          id: res.run_id.slice(0, 8),
+        }),
+      });
       onSelectRun(res.run_id);
       await refreshAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setBusy(null);
     }
@@ -173,15 +224,19 @@ export function RunsPage({
       const res = await api.syncFeishu(dryRun);
       if (dryRun) {
         setDryRunResult({ added: res.added, modified: res.modified, deleted: res.deleted });
-        showToast({ body: '已完成飞书变更预览（未写入）' });
+        showToast({ body: t('runs.toast.dryRunDone') });
       } else {
         setDryRunResult(null);
-        showToast({ body: `飞书同步已触发增量构建${res.run_id ? `：${res.run_id.slice(0, 8)}` : ''}` });
+        showToast({
+          body: res.run_id
+            ? t('runs.toast.syncStartedWithId', { id: res.run_id.slice(0, 8) })
+            : t('runs.toast.syncStarted'),
+        });
         if (res.run_id) onSelectRun(res.run_id);
         await refreshAll();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setBusy(null);
     }
@@ -192,12 +247,12 @@ export function RunsPage({
     setError(null);
     try {
       await api.resumeRun(runId);
-      showToast({ body: `已恢复断点续传：${runId.slice(0, 8)}` });
+      showToast({ body: t('runs.toast.resumed', { id: runId.slice(0, 8) }) });
       // The same run continues, so its detail is reloaded and its event stream subscribed again.
       setReloadKey((key) => key + 1);
       await refreshAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setBusy(null);
     }
@@ -209,9 +264,9 @@ export function RunsPage({
     try {
       await api.cancelRun(runId);
       // The event stream reports the end of the run; the staging area stays for a resume.
-      showToast({ body: '已请求取消，当前步骤结束后停止；暂存区会保留，可断点续传' });
+      showToast({ body: t('runs.toast.cancelRequested') });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setBusy(null);
     }
@@ -219,17 +274,17 @@ export function RunsPage({
 
   const handleDiscard = (run: RunDetail) => {
     confirm.show({
-      title: `丢弃这次运行（${run.run_id.slice(0, 8)}）？`,
-      description:
-        '将删除它的暂存区、断点和执行轨迹，之后不能再断点续传。已发布的 Wiki 不受影响。',
-      actionLabel: '确认丢弃',
+      title: t('runs.confirm.discard.title', { id: run.run_id.slice(0, 8) }),
+      description: t('runs.confirm.discard.description'),
+      actionLabel: t('runs.confirm.discard.action'),
+      cancelLabel: t('common.action.cancel'),
       onAction: async () => {
         confirm.hide();
         setBusy('discard');
         setError(null);
         try {
           await api.discardRun(run.run_id);
-          showToast({ body: '已丢弃该运行' });
+          showToast({ body: t('runs.toast.discarded') });
           // The lists are read again first, so that what takes this run's place is one that still exists.
           await refreshAll();
           if (selectedRunId === run.run_id) {
@@ -237,7 +292,7 @@ export function RunsPage({
             setDetail(null);
           }
         } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
+          setError(describeError(err));
         } finally {
           setBusy(null);
         }
@@ -249,30 +304,149 @@ export function RunsPage({
   const warnings = useMemo(() => {
     const report = detail?.status === 'completed' ? detail.report : undefined;
     if (!report) return [];
-    const lines = (report.failures ?? []).map((f) => `${f.stage}/${f.task}：${f.reason}`);
+    const lines = (report.failures ?? []).map((f) =>
+      t('runs.warnings.failure', { stage: f.stage, task: f.task, reason: f.reason }),
+    );
     const stopped = report.stopped_early ?? [];
     if (stopped.length > 0) {
       lines.push(
-        `被空转护栏提前结束的任务（结果通常完整，建议抽查）：${stopped.map((s) => `${s.stage}/${s.task}`).join('、')}`,
+        t('runs.warnings.stoppedEarly', {
+          tasks: stopped.map((s) => `${s.stage}/${s.task}`).join(t('common.misc.listSeparator')),
+        }),
       );
     }
     return lines;
-  }, [detail]);
+  }, [detail, t, locale]);
 
-  const handleUpload = async (file: File | undefined) => {
-    if (!file) return;
+  // One at a time: converting the pictures of a document takes the model. Each file is reported on its
+  // own, so that one that cannot be read does not keep the others out.
+  const handleUpload = async (list: FileList | File[] | null | undefined) => {
+    const files = Array.from(list ?? []);
+    if (files.length === 0) return;
     setBusy('upload');
     setError(null);
+    const uploaded: string[] = [];
+    const failed: string[] = [];
     try {
-      const res = await api.uploadDoc(file);
-      showToast({ body: `上传并预处理完成：${res.doc_slug}` });
-      await refreshAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      for (const [index, file] of files.entries()) {
+        setUploading({ done: index, total: files.length });
+        try {
+          await api.uploadDoc(file);
+          uploaded.push(file.name);
+        } catch (err) {
+          failed.push(t('runs.upload.fileFailed', { name: file.name, error: describeError(err) }));
+        }
+      }
+      if (uploaded.length > 0) {
+        showToast({ body: t('runs.toast.uploaded', { n: uploaded.length }) });
+        await refreshAll();
+      }
+      // After the lists are read again, which clears the error line.
+      if (failed.length > 0) setError(t('runs.upload.failed', { list: failed.join(t('common.misc.sentenceSeparator')) }));
     } finally {
+      setUploading(null);
       setBusy(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
+  };
+
+  // Files dragged over this page are uploaded wherever on it they are let go.
+  const dropped = useRef(handleUpload);
+  useEffect(() => {
+    dropped.current = handleUpload;
+  });
+  const dragDepth = useRef(0);
+  useEffect(() => {
+    if (isHidden) return;
+    const carries = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
+    // Entering and leaving a child of the page both count, so the page is being dragged over as long
+    // as more were entered than left.
+    const cross = (event: DragEvent) => {
+      if (!carries(event)) return;
+      event.preventDefault(); // without it the browser opens the file in this tab
+      dragDepth.current += event.type === 'dragenter' ? 1 : -1;
+      setDragging(dragDepth.current > 0);
+    };
+    const hover = (event: DragEvent) => {
+      if (carries(event)) event.preventDefault();
+    };
+    const drop = (event: DragEvent) => {
+      if (!carries(event)) return;
+      event.preventDefault();
+      dragDepth.current = 0;
+      setDragging(false);
+      void dropped.current(event.dataTransfer?.files);
+    };
+    window.addEventListener('dragenter', cross);
+    window.addEventListener('dragleave', cross);
+    window.addEventListener('dragover', hover);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragenter', cross);
+      window.removeEventListener('dragleave', cross);
+      window.removeEventListener('dragover', hover);
+      window.removeEventListener('drop', drop);
+    };
+  }, [isHidden]);
+
+  const handleDelete = (doc: DocRecord) => {
+    const name = doc.title || doc.doc_slug;
+    confirm.show({
+      title: t('runs.confirm.delete.title', { name }),
+      description: t('runs.confirm.delete.description'),
+      actionLabel: t('runs.confirm.delete.action'),
+      cancelLabel: t('common.action.cancel'),
+      onAction: async () => {
+        confirm.hide();
+        setBusy('delete');
+        setError(null);
+        try {
+          await api.deleteDoc(doc.doc_slug);
+          showToast({ body: t('runs.toast.deleted', { name }) });
+          await refreshAll();
+        } catch (err) {
+          setError(describeError(err));
+        } finally {
+          setBusy(null);
+        }
+      },
+    });
+  };
+
+  // What is on hand but not in the wiki: documents put on hand or changed since the last publish, and
+  // documents taken away whose content the wiki still carries.
+  const waiting = changes ? [...changes.added, ...changes.modified] : [];
+  const gone = changes?.deleted ?? [];
+  const changeKey = [...waiting, ...gone].join(',');
+  const listNames = (slugs: string[]) => changedDocuments(slugs, changes?.titles ?? {}, locale);
+  const changeSummary = [
+    waiting.length > 0 ? t('runs.changes.added', { n: waiting.length, list: listNames(waiting) }) : '',
+    gone.length > 0 ? t('runs.changes.deleted', { n: gone.length, list: listNames(gone) }) : '',
+  ]
+    .filter(Boolean)
+    .join(t('common.misc.sentenceSeparator'));
+  const building = runs.some((r) => LIVE.includes(r.status));
+
+  /** The second line of a run in the list: when, how long, what changed. */
+  const runLine = (run: RunSummary) =>
+    [
+      moment(run.started_at ?? run.created_at ?? '', new Date(), locale),
+      LIVE.includes(run.status) ? t('common.status.inProgress') : howLong(run.started_at, run.finished_at, undefined, locale),
+      run.changes ? changeText(run, locale) : '',
+      run.pruned ? t('runs.status.pruned') : '',
+      run.error
+        ? t('runs.list.errorLine', {
+            word: lookup(locale, `build.ended.${run.status}`) ?? t('runs.list.errorWord'),
+            error: brief(describeCode(run.error_code, run.error_params ?? undefined, run.error)),
+          })
+        : '',
+    ]
+      .filter(Boolean)
+      .join(t('common.misc.pairSeparator'));
+
+  const showEarlier = () => {
+    shownRuns.current += RUNS_SHOWN;
+    void refreshAll();
   };
 
   const viewTranscript = async (name: string) => {
@@ -281,7 +455,7 @@ export function RunsPage({
       const rows = await api.getTranscript(selectedRunId, name);
       setTranscriptText(JSON.stringify(rows, null, 2));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     }
   };
 
@@ -295,20 +469,39 @@ export function RunsPage({
         <LayoutHeader padding={3} hasDivider>
           <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
             <HStack gap={2} vAlign="center">
-              <Heading level={2}>语料同步与构建控制台</Heading>
-              <Badge label={`${docs.length} 份语料`} variant="yellow" />
-              <Badge label={`${runs.length} 次运行`} variant="blue" />
+              <Heading level={2}>{t('runs.header.title')}</Heading>
+              <Badge label={t('runs.header.docCount', { n: docs.length })} variant="yellow" />
+              <Badge label={t('common.count.runs', { n: runs.length })} variant="blue" />
+              {bot?.enabled && (
+                <HStack gap={1} vAlign="center">
+                  <StatusDot
+                    variant={bot.state === 'connected' ? 'success' : bot.state === 'refused' ? 'error' : 'accent'}
+                    isPulsing={bot.state === 'connecting'}
+                    label={t('runs.header.bot.label')}
+                  />
+                  <Text size="sm" color="secondary">
+                    {bot.state === 'connected'
+                      ? t('runs.header.bot.connected')
+                      : bot.state === 'refused'
+                        ? t('runs.header.bot.refused', { detail: bot.detail })
+                        : t('runs.header.bot.connecting')}
+                  </Text>
+                </HStack>
+              )}
             </HStack>
             <HStack gap={2} wrap="wrap">
               <input
                 ref={fileInputRef}
                 type="file"
                 hidden
+                multiple
                 accept=".txt,.md,.docx,.pdf,.xlsx,.pptx,.eml,.csv"
-                onChange={(e) => handleUpload(e.target.files?.[0])}
+                onChange={(e) => handleUpload(e.target.files)}
               />
               <Button
-                label="上传本地文档"
+                label={uploading
+                  ? t('common.misc.uploadProgress', { done: uploading.done, total: uploading.total })
+                  : t('runs.action.upload')}
                 variant="secondary"
                 size="sm"
                 isLoading={busy === 'upload'}
@@ -316,7 +509,7 @@ export function RunsPage({
                 onClick={() => fileInputRef.current?.click()}
               />
               <Button
-                label="预览飞书变更"
+                label={t('runs.action.previewSync')}
                 variant="secondary"
                 size="sm"
                 isLoading={busy === 'dry_run'}
@@ -324,7 +517,7 @@ export function RunsPage({
                 onClick={() => handleFeishuSync(true)}
               />
               <Button
-                label="同步飞书并构建"
+                label={t('runs.action.syncAndBuild')}
                 variant="primary"
                 size="sm"
                 isLoading={busy === 'sync'}
@@ -332,7 +525,7 @@ export function RunsPage({
                 onClick={() => handleFeishuSync(false)}
               />
               <Button
-                label="增量构建"
+                label={t('build.kind.incremental')}
                 variant="secondary"
                 size="sm"
                 isLoading={busy === 'incremental'}
@@ -340,7 +533,7 @@ export function RunsPage({
                 onClick={() => handleBuild('incremental')}
               />
               <Button
-                label="全量构建"
+                label={t('build.kind.full')}
                 variant="secondary"
                 size="sm"
                 isLoading={busy === 'full'}
@@ -348,7 +541,7 @@ export function RunsPage({
                 onClick={() => handleBuild('full')}
               />
               <Button
-                label="刷新"
+                label={t('common.action.refresh')}
                 variant="ghost"
                 size="sm"
                 icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -361,13 +554,45 @@ export function RunsPage({
       content={
         <LayoutContent padding={5}>
           <VStack gap={5}>
-            {error && <Banner status="error" title="操作失败" description={error} isDismissable onDismiss={() => setError(null)} />}
+            {error && <Banner status="error" title={t('common.state.operationFailed')} description={error} isDismissable onDismiss={() => setError(null)} />}
+
+            {(waiting.length > 0 || gone.length > 0) && changeKey !== noticed && (
+              <Banner
+                status="info"
+                title={t('runs.changes.title')}
+                description={t('runs.changes.description', { summary: changeSummary })}
+                isDismissable
+                onDismiss={() => setNoticed(changeKey)}
+                endContent={
+                  <Button
+                    label={building ? t('runs.changes.building') : t('runs.changes.buildNow')}
+                    variant="primary"
+                    size="sm"
+                    isDisabled={building || busy !== null}
+                    icon={<Icon icon={PlayIcon} size="sm" />}
+                    onClick={() => handleBuild('incremental')}
+                  />
+                }
+              />
+            )}
+
+            {dragging && (
+              <Banner
+                status="info"
+                title={t('runs.drop.title')}
+                description={t('runs.drop.description')}
+              />
+            )}
 
             {dryRunResult && (
               <Banner
                 status="info"
-                title="飞书变更预览（Dry Run）"
-                description={`新增 ${dryRunResult.added?.length || 0} 篇 · 修改 ${dryRunResult.modified?.length || 0} 篇 · 删除 ${dryRunResult.deleted?.length || 0} 篇`}
+                title={t('runs.dryRun.title')}
+                description={t('runs.dryRun.summary', {
+                  added: dryRunResult.added?.length || 0,
+                  modified: dryRunResult.modified?.length || 0,
+                  deleted: dryRunResult.deleted?.length || 0,
+                })}
                 isDismissable
                 onDismiss={() => setDryRunResult(null)}
               />
@@ -377,13 +602,16 @@ export function RunsPage({
               <Section variant="section" padding={4}>
                 <VStack gap={3}>
                   <HStack hAlign="between" vAlign="center">
-                    <Heading level={3}>已接入语料清单</Heading>
+                    <Heading level={3}>{t('runs.docs.title')}</Heading>
                     <Badge label={docs.length} variant="neutral" />
                   </HStack>
+                  <Text size="sm" color="secondary">
+                    {t('runs.docs.hint')}
+                  </Text>
                   {docs.length === 0 ? (
                     <EmptyState
-                      title="尚无预处理语料"
-                      description="点击右上角上传本地文档，或配置并同步飞书文档。"
+                      title={t('runs.docs.empty.title')}
+                      description={t('runs.docs.empty.description', { action: t('runs.action.upload') })}
                       isCompact
                     />
                   ) : (
@@ -410,21 +638,21 @@ export function RunsPage({
                           </StackItem>
                           <HStack gap={1} vAlign="center">
                             <Badge
-                              label={doc.provider === 'feishu' ? '飞书' : '本地'}
+                              label={doc.provider === 'feishu' ? t('common.provider.feishu') : t('common.provider.local')}
                               variant={doc.provider === 'feishu' ? 'blue' : 'yellow'}
                             />
                             {doc.status && doc.status !== 'active' && (
                               <Badge label={doc.status} variant="warning" />
                             )}
                             {doc.pictures && doc.pictures.skipped > 0 && (
-                              <Badge label={`${doc.pictures.skipped} 张图片未转写`} variant="warning" />
+                              <Badge label={t('runs.docs.picturesSkipped', { n: doc.pictures.skipped })} variant="warning" />
                             )}
                             {doc.pictures && doc.pictures.skipped === 0 && (
-                              <Badge label={`${doc.pictures.transcribed} 张图片已转写`} variant="neutral" />
+                              <Badge label={t('runs.docs.picturesDone', { n: doc.pictures.transcribed })} variant="neutral" />
                             )}
                             {doc.url && (
                               <Button
-                                label="在飞书中打开"
+                                label={t('common.provider.openInFeishu')}
                                 isIconOnly
                                 variant="ghost"
                                 size="sm"
@@ -432,6 +660,17 @@ export function RunsPage({
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 icon={<Icon icon={ArrowTopRightOnSquareIcon} size="sm" />}
+                              />
+                            )}
+                            {doc.provider !== 'feishu' && (
+                              <Button
+                                label={t('common.action.delete')}
+                                isIconOnly
+                                variant="ghost"
+                                size="sm"
+                                isDisabled={busy !== null}
+                                icon={<Icon icon={TrashIcon} size="sm" />}
+                                onClick={() => handleDelete(doc)}
                               />
                             )}
                           </HStack>
@@ -445,36 +684,51 @@ export function RunsPage({
               <Section variant="section" padding={4}>
                 <VStack gap={3}>
                   <HStack hAlign="between" vAlign="center">
-                    <Heading level={3}>构建历史</Heading>
+                    <Heading level={3}>{t('runs.list.title')}</Heading>
                     <Badge label={runs.length} variant="neutral" />
                   </HStack>
                   {runs.length === 0 ? (
                     <EmptyState
-                      title="暂无构建记录"
-                      description="点击右上角“全量构建”或“同步飞书并构建”开始首次蒸馏。"
+                      title={t('runs.list.empty.title')}
+                      description={t('runs.list.empty.description', {
+                        full: t('build.kind.full'),
+                        sync: t('runs.action.syncAndBuild'),
+                      })}
                       isCompact
                     />
                   ) : (
-                    <VStack gap={1.5} height={340} isScrollable>
-                      {runs.map((r) => (
-                        <HStack key={r.run_id} hAlign="between" vAlign="center" gap={2}>
-                          <StackItem size="fill">
-                            <Button
-                              label={`${r.run_id.slice(0, 15)} · ${r.label || r.mode || 'build'}`}
-                              variant={selectedRunId === r.run_id ? 'primary' : 'ghost'}
-                              size="sm"
-                              width="100%"
+                    <VStack gap={1.5}>
+                      <VStack height={340} isScrollable>
+                        <List density="compact">
+                          {runs.map((r) => (
+                            <ListItem
+                              key={r.run_id}
+                              isSelected={selectedRunId === r.run_id}
                               onClick={() => onSelectRun(r.run_id)}
+                              label={
+                                <HStack gap={1.5} vAlign="center">
+                                  <Text size="sm" weight="semibold">
+                                    {kindOf(r, locale)}
+                                  </Text>
+                                  <Text size="sm" color="secondary">
+                                    {r.run_id.slice(0, 8)}
+                                  </Text>
+                                </HStack>
+                              }
+                              description={<Text type="supporting">{runLine(r)}</Text>}
+                              endContent={
+                                <HStack gap={1} vAlign="center">
+                                  <StatusDot variant={statusDotVariant(r.status)} label={statusLabel(r.status)} />
+                                  <Text size="sm" color="secondary">
+                                    {statusLabel(r.status)}
+                                  </Text>
+                                </HStack>
+                              }
                             />
-                          </StackItem>
-                          <HStack gap={1.5} vAlign="center">
-                            <StatusDot variant={statusDotVariant(r.status)} label={STATUS_LABELS[r.status] || r.status} />
-                            <Text size="sm" color="secondary">
-                              {STATUS_LABELS[r.status] || r.status}
-                            </Text>
-                          </HStack>
-                        </HStack>
-                      ))}
+                          ))}
+                        </List>
+                      </VStack>
+                      {hasMore && <Button label={t('runs.list.showEarlier')} variant="ghost" size="sm" onClick={showEarlier} />}
                     </VStack>
                   )}
                 </VStack>
@@ -486,14 +740,14 @@ export function RunsPage({
                 <VStack gap={4}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                     <HStack gap={2} vAlign="center">
-                      <Heading level={3}>运行详情 · {detail.run_id}</Heading>
-                      <Badge label={STATUS_LABELS[detail.status] || detail.status} variant={detail.status === 'completed' ? 'success' : detail.status === 'failed' ? 'error' : 'blue'} />
-                      {detail.mode && <Badge label={detail.mode} variant="yellow" />}
+                      <Heading level={3}>{t('runs.detail.title', { id: detail.run_id })}</Heading>
+                      <Badge label={statusLabel(detail.status)} variant={detail.status === 'completed' ? 'success' : detail.status === 'failed' ? 'error' : 'blue'} />
+                      {detail.mode && <Badge label={kindOf(detail, locale)} variant="yellow" />}
                     </HStack>
                     <HStack gap={2} wrap="wrap">
                       {(detail.status === 'running' || detail.status === 'queued') && (
                         <Button
-                          label="取消构建"
+                          label={t('runs.action.cancelBuild')}
                           variant="destructive"
                           size="sm"
                           isLoading={busy === 'cancel'}
@@ -503,7 +757,7 @@ export function RunsPage({
                       )}
                       {unfinished && !detail.pruned && (
                         <Button
-                          label="断点续传 (Resume)"
+                          label={t('runs.action.resume')}
                           variant="primary"
                           size="sm"
                           isLoading={busy === 'resume'}
@@ -512,7 +766,7 @@ export function RunsPage({
                       )}
                       {unfinished && (
                         <Button
-                          label="丢弃"
+                          label={t('runs.action.discard')}
                           variant="secondary"
                           size="sm"
                           isDisabled={busy !== null}
@@ -523,39 +777,39 @@ export function RunsPage({
                     </HStack>
                   </HStack>
 
-                  {(detail.status === 'running' || detail.status === 'queued') && (
-                    <ProgressBar label="构建流水线运行中（在独立 git worktree 隔离执行，不影响线上问答）" isIndeterminate />
-                  )}
+                  <BuildProgress detail={detail} events={events} trimmed={trimmed} />
 
-                  {detail.error && <Banner status="error" title="运行报错" description={detail.error} />}
+                  {detail.error && <Banner status="error" title={t('runs.detail.errorTitle')} description={describeCode(detail.error_code, detail.error_params ?? undefined, detail.error)} />}
                   {unfinished && detail.pruned && (
                     <Banner
                       status="info"
-                      title="暂存区已清理"
-                      description="按保留策略（runs_retention）清理了这次运行的暂存区，不能再断点续传；需要时请发起新的构建。"
+                      title={t('runs.status.pruned')}
+                      description={t('runs.detail.prunedDescription')}
                     />
                   )}
                   {warnings.length > 0 && (
-                    <Banner status="warning" title="已完成，但留有告警" description={warnings.join('；')} />
+                    <Banner status="warning" title={t('runs.detail.warningsTitle')} description={warnings.join(t('common.misc.sentenceSeparator'))} />
                   )}
 
                   {detail.metrics?.stages && (
                     <VStack gap={2}>
                       <Text type="label" weight="semibold" size="sm">
-                        各阶段耗时与 Token 统计
+                        {t('runs.detail.metricsTitle')}
                       </Text>
                       <Grid columns={{ minWidth: 180, max: 5 }} gap={2}>
                         {Object.entries(detail.metrics.stages).map(([stage, st]) => (
                           <Card key={stage} variant="yellow" padding={3}>
                             <VStack gap={1}>
                               <Text type="label" weight="semibold" size="sm">
-                                {stage}
+                                {stageName(stage, locale)}
                               </Text>
                               <Text size="sm" hasTabularNumbers>
-                                {(st.prompt_tokens || 0) + (st.completion_tokens || 0)} tokens
+                                {format.number((st.prompt_tokens || 0) + (st.completion_tokens || 0))} tokens
                               </Text>
                               <Text size="sm" color="secondary" hasTabularNumbers>
-                                {st.tool_calls || 0} 工具调用 · {(st.seconds || 0).toFixed(1)}s
+                                {t('common.count.toolCalls', { n: st.tool_calls || 0 })}
+                                {t('common.misc.pairSeparator')}
+                                {format.duration(st.seconds || 0)}
                               </Text>
                             </VStack>
                           </Card>
@@ -564,10 +818,26 @@ export function RunsPage({
                     </VStack>
                   )}
 
+                  {detail.status === 'completed' && detail.report?.conflict_delta && (
+                    <VStack gap={2}>
+                      <Text weight="semibold">
+                        {t('runs.detail.conflictTitle')}
+                        {t('common.misc.pairSeparator')}
+                        {t('common.count.issues', { n: detail.report.issue_count ?? 0 })}
+                      </Text>
+                      {!detail.report.base_revision ? <Text color="secondary">{t('runs.detail.conflictFirst')}</Text> :
+                        <HStack gap={2} wrap="wrap">
+                          {(Object.keys(detail.report.conflict_delta) as Change[]).map(key =>
+                            <Button key={key} size="sm" variant="secondary"
+                              label={changeName(key, locale) + ' ' + detail.report!.conflict_delta![key].length}
+                              href={'#/conflicts/' + key + '/' + encodeURIComponent(detail.report!.revision!)} />)}
+                        </HStack>}
+                    </VStack>
+                  )}
                   {detail.report?.lint_summary && (
                     <VStack gap={2}>
                       <Text type="label" weight="semibold" size="sm">
-                        静态体检报告 (wiki_lint)
+                        {t('runs.detail.lintTitle')}
                       </Text>
                       <CodeBlock
                         code={detail.report.lint_summary}
@@ -578,32 +848,12 @@ export function RunsPage({
                     </VStack>
                   )}
 
-                  {liveEvents.length > 0 && (
-                    <Collapsible
-                      defaultIsOpen
-                      trigger={
-                        <HStack gap={1.5} vAlign="center">
-                          <Text type="label" size="sm" weight="semibold">
-                            实时事件流
-                          </Text>
-                          <Badge label={liveEvents.length} variant="blue" />
-                        </HStack>
-                      }>
-                      <CodeBlock
-                        code={liveEvents.map((e) => JSON.stringify(e)).join('\n')}
-                        language="json"
-                        maxHeight={240}
-                        width="100%"
-                      />
-                    </Collapsible>
-                  )}
-
                   {detail.transcripts.length > 0 && (
                     <>
                       <Divider />
                       <VStack gap={2}>
                         <Text type="label" weight="semibold" size="sm">
-                          Agent 执行轨迹 ({detail.transcripts.length})
+                          {t('runs.detail.transcriptsTitle', { n: detail.transcripts.length })}
                         </Text>
                         <HStack gap={1} wrap="wrap">
                           {detail.transcripts.map((name) => (

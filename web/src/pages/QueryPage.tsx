@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import yaml from 'js-yaml';
 import { Layout, LayoutHeader, LayoutContent, LayoutFooter } from '@astryxdesign/core/Layout';
 import { VStack, HStack, StackItem } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -25,13 +26,20 @@ import {
   ClipboardDocumentIcon,
   ArrowPathIcon,
 } from '@heroicons/react/24/outline';
-import { api, type SourceRef, type StreamEvent } from '../api';
+import { api, type IntegrationsSummaryEntry, type SourceRef, type StreamEvent } from '../api';
+import { channelName, shownState } from '../integrations';
 import { WikiMarkdown } from '../components/WikiMarkdown';
 import { citationQuote } from '../locate';
+import { useI18n } from '../i18n';
+import { currentLocale, translate, type Locale } from '../i18n/core';
 
 const KEPT_TURNS = 20; // turns kept on the page and in the browser
 const HISTORY_TURNS = 5; // earlier turns a follow-up question is sent with
 const IN_PROGRESS = ['queued', 'streaming'];
+
+function isSearch(value: unknown): value is {count: number; best?: string} {
+  return typeof value === 'object' && value !== null && typeof (value as {count?: unknown}).count === 'number';
+}
 
 type Status = 'queued' | 'streaming' | 'done' | 'error' | 'aborted';
 
@@ -42,6 +50,8 @@ interface TraceStep {
   args?: unknown;
   ok?: boolean;
   preview?: string;
+  /** What the search before the agent found, as facts; the page says it in the reader's language. */
+  search?: {count: number; best?: string};
 }
 
 interface QATurn {
@@ -67,12 +77,13 @@ interface QATurn {
   traces: TraceStep[];
 }
 
-function storageKey(config: Record<string, unknown>): string {
+function storageKey(text: string): string {
   // One conversation per knowledge base: the demo and a real workspace on the same address do not mix.
+  const config = (yaml.load(text) ?? {}) as Record<string, unknown>;
   return `kwiki.qa.${String(config.workspace ?? 'default')}`;
 }
 
-function loadTurns(key: string): QATurn[] {
+function loadTurns(key: string, locale: Locale = currentLocale()): QATurn[] {
   try {
     const stored: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
     if (!Array.isArray(stored)) return [];
@@ -83,7 +94,7 @@ function loadTurns(key: string): QATurn[] {
         traces: [],
         // Whatever was being answered when the page was closed or reloaded never finished.
         status: IN_PROGRESS.includes(turn.status) ? 'error' : turn.status,
-        error: IN_PROGRESS.includes(turn.status) ? '页面在回答完成前已关闭，这一轮没有结果。' : turn.error,
+        error: IN_PROGRESS.includes(turn.status) ? translate(locale, 'query.staleTurnError') : turn.error,
       }));
   } catch {
     return []; // nothing stored, or storage the browser will not give out
@@ -106,20 +117,6 @@ function scrollerOf(element: HTMLElement): HTMLElement | null {
   return null;
 }
 
-const STATUS_LABELS: Record<Status, string> = {
-  queued: '排队中',
-  streaming: '正在检索知识库',
-  done: '已完成',
-  error: '回答失败',
-  aborted: '已停止',
-};
-
-const STARTER_PROMPTS = [
-  '当前知识库里有哪些核心系统、服务和关键冲突（CONFLICT）？',
-  'escalations.md 中优先级最高的风险项有哪些？',
-  '请汇总目前还未解决的待澄清问题（open_questions）。',
-];
-
 export function QueryPage({
   isHidden = false,
   onJumpToSlug,
@@ -131,11 +128,46 @@ export function QueryPage({
   onOpenSource: (source: SourceRef) => void;
 }) {
   const showToast = useToast();
+  const { t, locale, describeError } = useI18n();
+  // What a turn's status reads as, in the language on show.
+  const statusLabel = (status: Status): string =>
+    ({
+      queued: t('common.status.queued'),
+      streaming: t('query.status.streaming'),
+      done: t('common.status.completed'),
+      error: t('query.status.error'),
+      aborted: t('query.status.aborted'),
+    })[status];
+  const [entrances, setEntrances] = useState<IntegrationsSummaryEntry[]>([]);
+  useEffect(() => {
+    api.getIntegrationsSummary().then(setEntrances).catch(() => {
+      // the entrances are a courtesy: nothing turns on them
+    });
+  }, []);
   const [turns, setTurns] = useState<QATurn[]>([]);
   const [ready, setReady] = useState(false);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
+  // The questions offered before anything has been asked, in the language on show.
+  const defaultPrompts = useMemo(
+    () => [t('query.starter.topics'), t('query.starter.disagreements'), t('query.starter.openQuestions')],
+    [t, locale],
+  );
+  const [starterPrompts, setStarterPrompts] = useState<string[]>(defaultPrompts);
+  useEffect(() => {
+    if (!isHidden) void api.profileStatus(locale).then((status) => {
+      // The profile keeps what it was asked for in the language on show, when it has it.
+      const examples =
+        status.active?.display?.examples ??
+        status.active?.examples ??
+        status.configured?.display?.examples ??
+        status.configured?.examples;
+      setStarterPrompts(examples?.length ? examples : defaultPrompts);
+    }).catch(() => {});
+  }, [isHidden, locale, defaultPrompts]);
   const key = useRef('kwiki.qa.default');
+  // True when the Feishu bot is answering: the same questions can be asked there.
+  const [fromFeishu, setFromFeishu] = useState(false);
   const latest = useRef<QATurn[]>([]);
   const abortRef = useRef<AbortController | null>(null);
   const inFlight = useRef(false);
@@ -150,8 +182,8 @@ export function QueryPage({
     let cancelled = false;
     api
       .getConfig()
-      .then((config) => {
-        if (!cancelled) key.current = storageKey(config);
+      .then((file) => {
+        if (!cancelled) key.current = storageKey(file.text);
       })
       .catch(() => undefined) // without the configuration, the conversation is kept under one name
       .finally(() => {
@@ -159,6 +191,8 @@ export function QueryPage({
         setTurns(loadTurns(key.current));
         setReady(true);
       });
+    // Worth saying when the team can ask from Feishu as well as here.
+    api.getBot().then((bot) => setFromFeishu(bot.state === 'connected')).catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -236,13 +270,14 @@ export function QueryPage({
                   args: event.args,
                   ok: typeof event.ok === 'boolean' ? event.ok : undefined,
                   preview: typeof event.preview === 'string' ? event.preview : undefined,
+                  search: isSearch(event.search) ? event.search : undefined,
                 },
               ],
             }));
           } else if (event.type === 'answer') {
             if (event.status === 'failed') {
               // What streamed before the failure stays: it is what the reader was shown.
-              patch((t) => ({ ...t, status: 'error', error: String(event.error || '回答失败'), ahead: undefined }));
+              patch((turn) => ({ ...turn, status: 'error', error: String(event.error || t('query.status.error')), ahead: undefined }));
             } else {
               patch((t) => ({
                 ...t,
@@ -262,26 +297,26 @@ export function QueryPage({
               ahead: typeof event.ahead === 'number' ? event.ahead : undefined,
             }));
           } else if (event.type === 'error') {
-            patch((t) => ({ ...t, status: 'error', error: String(event.error || '查询失败') }));
+            patch((turn) => ({ ...turn, status: 'error', error: String(event.error || t('query.errorQuery')) }));
           }
         },
         controller.signal,
       );
       // A stream that ends without an answer did not finish: the connection went before the answer did.
-      patch((t) =>
-        IN_PROGRESS.includes(t.status)
+      patch((turn) =>
+        IN_PROGRESS.includes(turn.status)
           ? {
-              ...t,
+              ...turn,
               status: 'error',
-              error: t.answer ? '连接在回答完成前中断，以上是已收到的部分。' : '连接中断，没有收到回答。',
+              error: turn.answer ? t('query.errorPartial') : t('query.errorNoAnswer'),
             }
-          : t,
+          : turn,
       );
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
-        patch((t) => ({ ...t, status: 'aborted', ahead: undefined }));
+        patch((turn) => ({ ...turn, status: 'aborted', ahead: undefined }));
       } else {
-        patch((t) => ({ ...t, status: 'error', error: err instanceof Error ? err.message : String(err) }));
+        patch((turn) => ({ ...turn, status: 'error', error: describeError(err) }));
       }
     } finally {
       inFlight.current = false;
@@ -301,14 +336,24 @@ export function QueryPage({
       defaultHasDividers
       header={
         <LayoutHeader padding={3} hasDivider>
-          <HStack hAlign="between" vAlign="center">
-            <HStack gap={2} vAlign="center">
-              <Heading level={2}>溯源问答</Heading>
-              <Badge label="只读沙箱 · 强制带出处" variant="yellow" />
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Heading level={2}>{t('query.title')}</Heading>
+              <Badge label={t('query.sandboxBadge')} variant="yellow" />
+              {entrances.length > 0 && (
+                <Badge
+                  label={t('query.otherEntrances', {
+                    entrances: entrances
+                      .map((entry) => `${channelName(entry.name, locale)} ${shownState(entry.state, locale)}`)
+                      .join(t('common.misc.pairSeparator')),
+                  })}
+                  variant="neutral"
+                />
+              )}
             </HStack>
             {turns.length > 0 && (
               <Button
-                label="清空对话"
+                label={t('query.clearConversation')}
                 variant="ghost"
                 size="sm"
                 icon={<Icon icon={TrashIcon} size="sm" />}
@@ -333,11 +378,11 @@ export function QueryPage({
               <VStack gap={4} paddingBlockStart={6}>
                 <EmptyState
                   icon={<Icon icon={SparklesIcon} size="lg" />}
-                  title="向知识库提问"
-                  description="问答 Agent 仅使用 list_dir / read_file / grep_search 检索本地稳定快照，每条结论附原始文档出处，遇 CONFLICT 同时呈现双方口径。可以追问，对话会保存在本浏览器中。"
+                  title={t('query.emptyTitle')}
+                  description={t('query.emptyBody') + (fromFeishu ? t('query.emptyBodyFeishu') : '')}
                 />
                 <HStack gap={2} wrap="wrap" hAlign="center">
-                  {STARTER_PROMPTS.map((sp) => (
+                  {starterPrompts.map((sp) => (
                     <Button key={sp} label={sp} variant="secondary" size="sm" onClick={() => ask(sp)} />
                   ))}
                 </HStack>
@@ -370,16 +415,16 @@ export function QueryPage({
                                   ? 'warning'
                                   : 'success'
                           }
-                          label={STATUS_LABELS[turn.status]}
+                          label={statusLabel(turn.status)}
                         />
                         <Text weight="semibold" size="sm">
                           {turn.status === 'queued'
                             ? turn.ahead
-                              ? `排队中，前面还有 ${turn.ahead} 个问题`
-                              : '排队中，等待正在回答的问题完成'
+                              ? t('query.queuedAhead', { n: turn.ahead })
+                              : t('query.queuedWaiting')
                             : turn.status === 'streaming'
-                              ? '正在检索知识库...'
-                              : STATUS_LABELS[turn.status]}
+                              ? t('query.searching')
+                              : statusLabel(turn.status)}
                         </Text>
                       </HStack>
                       <HStack gap={1.5} wrap="wrap" vAlign="center">
@@ -395,19 +440,19 @@ export function QueryPage({
                         )}
                         {turn.answer && turn.status !== 'streaming' && (
                           <Button
-                            label="复制"
+                            label={t('common.action.copy')}
                             variant="ghost"
                             size="sm"
                             icon={<Icon icon={ClipboardDocumentIcon} size="sm" />}
                             onClick={() => {
                               navigator.clipboard?.writeText(turn.answer);
-                              showToast({ body: '已复制 Markdown 回答' });
+                              showToast({ body: t('query.copiedMarkdown') });
                             }}
                           />
                         )}
                         {turn.status === 'error' && (
                           <Button
-                            label="重试"
+                            label={t('common.action.retry')}
                             variant="secondary"
                             size="sm"
                             icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -424,7 +469,7 @@ export function QueryPage({
                         trigger={
                           <HStack gap={1.5} vAlign="center">
                             <Text size="sm" color="secondary" weight="medium">
-                              检索轨迹
+                              {t('query.trace.title')}
                             </Text>
                             <Badge label={turn.traces.length} variant="neutral" />
                           </HStack>
@@ -434,7 +479,7 @@ export function QueryPage({
                             {turn.traces.map((tr, idx) => (
                               <HStack key={idx} gap={2} vAlign="center" wrap="wrap">
                                 <Badge
-                                  label={tr.type === 'narration' ? '说明' : tr.type}
+                                  label={tr.type === 'narration' ? t('query.trace.narration') : tr.type}
                                   variant={tr.type === 'tool_call' ? 'blue' : 'neutral'}
                                 />
                                 {tr.tool && (
@@ -447,10 +492,18 @@ export function QueryPage({
                                     {JSON.stringify(tr.args)}
                                   </Text>
                                 )}
-                                {tr.preview && (
-                                  <Text size="sm" color="secondary" maxLines={tr.type === 'narration' ? 3 : 1}>
-                                    {tr.preview}
+                                {tr.search ? (
+                                  <Text size="sm" color="secondary" maxLines={1}>
+                                    {tr.search.best
+                                      ? t('query.trace.search', {n: tr.search.count, best: tr.search.best})
+                                      : t('query.trace.searchNone')}
                                   </Text>
+                                ) : (
+                                  tr.preview && (
+                                    <Text size="sm" color="secondary" maxLines={tr.type === 'narration' ? 3 : 1}>
+                                      {tr.preview}
+                                    </Text>
+                                  )
                                 )}
                               </HStack>
                             ))}
@@ -461,28 +514,31 @@ export function QueryPage({
 
                     {IN_PROGRESS.includes(turn.status) && !turn.answer && (
                       <HStack gap={2} padding={2} vAlign="center">
-                        <Spinner size="sm" label={turn.status === 'queued' ? '等待可用的回答名额...' : 'Agent 正在阅读相关页面...'} />
+                        <Spinner
+                          size="sm"
+                          label={turn.status === 'queued' ? t('query.waitingSlot') : t('query.agentReading')}
+                        />
                       </HStack>
                     )}
 
                     {turn.status === 'error' && (
                       <Banner
                         status="error"
-                        title={turn.answer ? '回答中断' : '没能回答这个问题'}
+                        title={turn.answer ? t('query.errorInterrupted') : t('query.errorFailed')}
                         description={turn.error}
                       />
                     )}
                     {turn.status === 'aborted' && (
                       <Banner
                         status="info"
-                        title={turn.answer ? '已手动停止，以上是停止前已生成的内容。' : '已手动停止。'}
+                        title={turn.answer ? t('query.abortedPartial') : t('query.aborted')}
                       />
                     )}
                     {turn.truncated && (
                       <Banner
                         status="warning"
-                        title="回答可能不完整"
-                        description="已到达工具调用步数上限，检索被提前结束。可在配置中调高 limits.max_steps 后重新提问。"
+                        title={t('query.truncatedTitle')}
+                        description={t('query.truncatedBody')}
                       />
                     )}
 
@@ -500,7 +556,7 @@ export function QueryPage({
                         <Divider />
                         <VStack gap={2}>
                           <Text type="label" size="sm" color="secondary">
-                            引用源文档（点击预览原文或直达飞书）
+                            {t('query.sourcesLabel')}
                           </Text>
                           <HStack gap={1.5} wrap="wrap">
                             {turn.sources.map((src) => (
@@ -514,7 +570,7 @@ export function QueryPage({
                                 />
                                 {src.url && (
                                   <Button
-                                    label="在飞书中打开"
+                                    label={t('common.provider.openInFeishu')}
                                     isIconOnly
                                     variant="ghost"
                                     size="sm"
@@ -542,9 +598,9 @@ export function QueryPage({
           <HStack gap={2} vAlign="end">
             <StackItem size="fill">
               <TextArea
-                label="输入问题"
+                label={t('query.inputLabel')}
                 isLabelHidden
-                placeholder="输入你的技术问题，可以追问（例如：订单服务的幂等策略和关单超时是否存在冲突？）"
+                placeholder={t('query.inputPlaceholder')}
                 value={input}
                 onChange={setInput}
                 rows={2}
@@ -553,14 +609,14 @@ export function QueryPage({
             </StackItem>
             {busy ? (
               <Button
-                label="停止"
+                label={t('common.action.stop')}
                 variant="destructive"
                 icon={<Icon icon={StopIcon} size="sm" />}
                 onClick={() => abortRef.current?.abort()}
               />
             ) : (
               <Button
-                label="提问"
+                label={t('query.ask')}
                 variant="primary"
                 icon={<Icon icon={PaperAirplaneIcon} size="sm" />}
                 isDisabled={!input.trim()}

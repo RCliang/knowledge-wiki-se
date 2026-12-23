@@ -7,6 +7,9 @@ import pytest
 import yaml
 
 from kwiki import worktree
+from kwiki.builds import Builds
+from kwiki.config import Config
+from kwiki.errors import CodedError
 from kwiki.server import create_app
 from kwiki.storage import read_json
 
@@ -38,6 +41,38 @@ def service(tmp_path, model, **options):
                                         "chars_per_token": 1, "default_model": {"api_key": "test-key"},
                                         **options}), encoding="utf-8")
     return create_app(settings, client_factory=lambda _: model)
+
+
+@pytest.mark.asyncio
+async def test_resume_clears_previous_attempt_error_and_finish_time(tmp_path, monkeypatch):
+    cfg = Config(workspace=tmp_path)
+    builds = Builds()
+
+    async def interrupted(cfg, folder, job):
+        raise CodedError("build.publication_blocked", "failed lint")
+
+    async def success(cfg, folder, job):
+        pass
+
+    monkeypatch.setattr(builds, "_interruptible", interrupted)
+    run = (await builds.start(cfg, "full"))["run_id"]
+    await builds.active
+    file = cfg.runs_dir / run / "job.json"
+    failed = read_json(file)
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "build.publication_blocked"
+    assert failed["finished_at"]
+
+    monkeypatch.setattr(builds, "_interruptible", success)
+    monkeypatch.setattr(builds, "_tidy", lambda *_: None)
+    await builds.start(cfg, None, resume=run)
+    resumed = read_json(file)
+    assert resumed["status"] == "running"
+    assert all(key not in resumed for key in ("error_code", "error_params", "finished_at"))
+    await builds.active
+    completed = read_json(file)
+    assert completed["status"] == "completed" and completed["error"] is None
+    assert "error_code" not in completed and completed["finished_at"]
 
 
 @pytest.mark.asyncio

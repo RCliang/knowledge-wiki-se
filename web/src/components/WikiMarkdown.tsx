@@ -11,6 +11,7 @@ import { Divider } from '@astryxdesign/core/Divider';
 import { Card } from '@astryxdesign/core/Card';
 import type { SourceRef } from '../api';
 import { isBlockOf } from '../search';
+import { useI18n } from '../i18n';
 
 const FRONTMATTER_RE = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 const INLINE_TOKEN_RE = /(\[\[[^\]|#]+(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]|\[source:\s*[^\]|]+(?:\|\s*as-of:\s*[^\]]+)?\])/g;
@@ -51,6 +52,7 @@ function renderInlineTokens(
   text: string,
   sources: SourceRef[],
   quote: string,
+  pairSeparator: string,
   onSelectSlug?: (slug: string) => void,
   onSelectSource?: (source: SourceRef) => void,
 ): ReactNode[] {
@@ -86,7 +88,7 @@ function renderInlineTokens(
           revision_id: null,
           run_id: null,
         };
-      const label = asOf ? `${matched.title || docSlug} · ${asOf}` : matched.title || docSlug;
+      const label = asOf ? `${matched.title || docSlug}${pairSeparator}${asOf}` : matched.title || docSlug;
       return (
         <Button
           key={`src-${idx}`}
@@ -105,15 +107,18 @@ function transformChildren(
   children: ReactNode,
   sources: SourceRef[],
   quote: string,
+  pairSeparator: string,
   onSelectSlug?: (slug: string) => void,
   onSelectSource?: (source: SourceRef) => void,
 ): ReactNode {
   if (typeof children === 'string') {
-    return renderInlineTokens(children, sources, quote, onSelectSlug, onSelectSource);
+    return renderInlineTokens(children, sources, quote, pairSeparator, onSelectSlug, onSelectSource);
   }
   if (Array.isArray(children)) {
     return children.map((child, i) => (
-      <Fragment key={i}>{transformChildren(child, sources, quote, onSelectSlug, onSelectSource)}</Fragment>
+      <Fragment key={i}>
+        {transformChildren(child, sources, quote, pairSeparator, onSelectSlug, onSelectSource)}
+      </Fragment>
     ));
   }
   return children;
@@ -139,6 +144,9 @@ export function WikiMarkdown({
   onSelectSlug?: (slug: string) => void;
   onSelectSource?: (source: SourceRef) => void;
 }) {
+  const { t } = useI18n();
+  const pairSeparator = t('common.misc.pairSeparator');
+  const conflictTitle = t('wiki.conflict.bannerTitle');
   const clean = stripFrontmatter(markdown);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const hit = (node: ReactNode) => focus !== null && isBlockOf(sentenceText(node), focus.text);
@@ -179,13 +187,13 @@ export function WikiMarkdown({
           p: ({ children }) => {
             const plain = extractPlainText(children);
             const cite = (node: ReactNode) =>
-              transformChildren(node, sources, sentenceText(node), onSelectSlug, onSelectSource);
+              transformChildren(node, sources, sentenceText(node), pairSeparator, onSelectSlug, onSelectSource);
             return (
               <Marked isMarked={hit(children)}>
                 {plain.includes('CONFLICT:') ? (
                   <Banner
                     status="warning"
-                    title="跨文档口径冲突（CONFLICT）"
+                    title={conflictTitle}
                     description={cite(children)}
                   />
                 ) : (
@@ -209,13 +217,13 @@ export function WikiMarkdown({
           li: ({ children }) => {
             const plain = extractPlainText(children);
             const cite = (node: ReactNode) =>
-              transformChildren(node, sources, sentenceText(node), onSelectSlug, onSelectSource);
+              transformChildren(node, sources, sentenceText(node), pairSeparator, onSelectSlug, onSelectSource);
             return (
               <Marked isMarked={hit(children)}>
                 {plain.includes('CONFLICT:') ? (
                   <Banner
                     status="warning"
-                    title="跨文档口径冲突（CONFLICT）"
+                    title={conflictTitle}
                     description={cite(children)}
                   />
                 ) : (
@@ -271,9 +279,9 @@ export function WikiMarkdown({
             const inHitRow = useContext(InHitRow);
             const cell = (
               <HStack padding={1.5}>
-                <Text size="sm">
-                  {transformChildren(children, sources, sentenceText(children), onSelectSlug, onSelectSource)}
-                </Text>
+                  <Text size="sm">
+                    {transformChildren(children, sources, sentenceText(children), pairSeparator, onSelectSlug, onSelectSource)}
+                  </Text>
               </HStack>
             );
             return <td>{inHitRow ? <Marked isMarked>{cell}</Marked> : cell}</td>;

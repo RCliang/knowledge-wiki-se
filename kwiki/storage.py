@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -11,7 +12,16 @@ def write_text(path: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(content)
-        os.replace(name, path)
+        # Windows readers can temporarily deny replacement while polling job.json.
+        # Retry the same atomic rename, never truncate the published file.
+        for delay in (0.01, 0.03, 0.09, None):
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError as exc:
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
     finally:
         Path(name).unlink(missing_ok=True)
 

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from dataclasses import dataclass
+
+from .profiles import PROFILES_DIR, digest, rules_text
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 PLACEHOLDER = re.compile(r"\{\{(\w+)\}\}")
@@ -15,6 +18,8 @@ PLACEHOLDER = re.compile(r"\{\{(\w+)\}\}")
 
 def load(name: str, prompts_dir: Path | None = None) -> str:
     """Load a prompt template from prompts_dir if present, falling back to built-in prompts/."""
+    if isinstance(prompts_dir, PromptSet):
+        return prompts_dir.load(name)
     fname = name if name.endswith(".md") else f"{name}.md"
     if prompts_dir is not None:
         candidate = Path(prompts_dir) / fname
@@ -54,3 +59,71 @@ def workspace_block(*, writable: bool, concurrent: bool, tool_names: list[str], 
         tool_names="、".join(tool_names),
         concurrency_note=concurrency,
     ).strip()
+
+
+@dataclass(frozen=True)
+class PromptSet:
+    texts: dict[str, str]
+    origins: dict[str, str]
+
+    def load(self, name: str) -> str:
+        name = name.removesuffix(".md")
+        if name not in self.texts:
+            raise FileNotFoundError(name)
+        return self.texts[name]
+
+    def render(self, name: str, **values) -> str:
+        return fill(self.load(name), **values)
+
+    @property
+    def fingerprint(self):
+        return digest(self.texts)
+
+
+def resolve_prompts(cfg, overrides=None, *, names=None) -> PromptSet:
+    directory = overrides if overrides is not None else cfg.prompts_dir
+    if cfg.prompt_snapshot is not None:
+        texts, origins = {}, {}
+        for name, item in cfg.prompt_snapshot.items():
+            if names is not None and name not in names:
+                continue
+            if item["origin"] == "builtin":
+                value = item["text"]
+            else:
+                source = Path(directory) / f"{name}.md" if directory else None
+                value = source.read_text(encoding="utf-8") if source and source.is_file() else None
+                if value is None or digest(value) != item["digest"]:
+                    raise ValueError(f"published prompt override {name} changed; restore matching version or publish an update")
+            texts[name], origins[name] = value, item["origin"]
+        return PromptSet(texts, origins)
+    root = PROMPTS_DIR / "common" if cfg.profile_spec else PROMPTS_DIR
+    if directory and Path(directory).resolve() == PROMPTS_DIR.resolve():
+        directory = None
+    texts, origins = {}, {}
+    for file in sorted(root.glob("*.md")):
+        name = file.stem
+        if names is not None and name not in names:
+            continue
+        user = Path(directory) / file.name if directory else None
+        preset = PROFILES_DIR / cfg.profile_spec.id / "prompts" / file.name if cfg.profile_spec else None
+        # Keep the selected build language in the publication snapshot. An English build
+        # must not change the fingerprint of an existing Chinese workspace.
+        localized = root / "en" / file.name if cfg.language == "en" else None
+        builtin = localized if localized and localized.is_file() else file
+        chosen = user if user and user.is_file() else preset if preset and preset.is_file() else builtin
+        body = chosen.read_text(encoding="utf-8")
+        origin = "override" if chosen == user else "builtin"
+        if cfg.language == "en" and name == "language_en" and origin == "builtin":
+            body += (
+                "\nWrite all wiki content in English, including YAML descriptions, headings, facts, "
+                "relations, metrics, questions, navigation, SKILL.md and escalations.md. "
+                "This applies even when the task, examples or domain rules are in Chinese. "
+                "Preserve original names, aliases, direct quotes, identifiers, values and units.\n"
+            )
+        if cfg.profile_spec and origin == "builtin" and name in {
+            "extract_rules", "steering", "qa_system"
+        }:
+            body += "\n\n" + rules_text(cfg.profile_spec)
+        texts[name] = body
+        origins[name] = origin
+    return PromptSet(texts, origins)

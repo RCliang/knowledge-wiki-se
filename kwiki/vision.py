@@ -60,7 +60,7 @@ class Vision:
         if not cfg.transcribe_images:
             return None
         return cls(lambda: cfg.model_for("vision"), client_factory, cfg.max_concurrency, cfg.max_images_per_doc,
-                   prompts_dir)
+                   prompts.resolve_prompts(cfg, prompts_dir, names={"image_transcription"}))
 
     def transcribe(self, pictures: list[bytes]) -> list[str | None]:
         """The model's text for each picture, in order. None where there is none: the picture was past

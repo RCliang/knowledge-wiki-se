@@ -89,6 +89,30 @@ def test_same_path_rewrites_and_search_streak_stop_early(tmp_path):
     assert client.calls == 8  # 5 searches, 2 refusals, 1 wrap-up
 
 
+def test_inverse_patches_count_as_a_loop_but_distinct_edits_are_allowed(tmp_path):
+    page = tmp_path / "note.md"
+    page.write_text("start\nsecond line")
+    sb = Sandbox.of(Mount("wiki", tmp_path, writable=True))
+    edits = [("start", "a"), ("a", "b"), ("b", "a"), ("a", "b"), ("b", "a")]
+    calls = [_resp(tool_calls=[_tc("patch_file", json.dumps(
+        {"path": "wiki/note.md", "old_str": old, "new_str": new}
+    ), f"p{i}")]) for i, (old, new) in enumerate(edits)]
+    # Interleaving work on another page must not hide the undo cycle.
+    (tmp_path / "other.md").write_text("a")
+    calls.insert(3, _resp(tool_calls=[_tc("patch_file", json.dumps(
+        {"path": "wiki/other.md", "old_str": "a", "new_str": "b"}
+    ), "other")]))
+    calls.insert(4, _resp(tool_calls=[_tc("patch_file", json.dumps(
+        {"path": "wiki/note.md", "old_str": "second line", "new_str": "different line"}
+    ), "other-passage")]))
+    client = FakeClient(calls + [_resp(content='{"stopped": true}')])
+    runner = AgentRunner(client, ModelConfig(), RunnerLimits(max_steps=20, repeat_threshold=3))
+    res = asyncio.run(runner.run("sys", "task", sb, name="undo"))
+    assert res.stop_reason == "idle" and res.usage.tool_errors == 2
+    assert page.read_text().strip() == "a\ndifferent line"
+    assert (tmp_path / "other.md").read_text().strip() == "b"
+
+
 def test_identical_repeat_after_the_nudge_wraps_up(tmp_path):
     docs = tmp_path / "docs"
     docs.mkdir()

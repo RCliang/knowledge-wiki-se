@@ -1,0 +1,12 @@
+# What a reader is shown when the interface is in English, by the stable ids of profile.yaml.
+# Only the built-in defaults are translated: a title, type description or example the reader
+# changed is shown as it is. Nothing here is saved or built with.
+title: Personal reading
+entity_types:
+  topic: Topic or concept
+  person: Author, reviewer or note-taker
+  work: A work of its own
+  note: A note of its own
+examples:
+  - Which documents discuss the same topic?
+  - How does the author's view differ from my notes?

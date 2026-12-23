@@ -11,6 +11,10 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal
 
+import yaml
+
+from .profiles import ProfileSpec, UniqueKeys, display_of, load_profile, with_types
+
 ROLES = ("extract", "resolve", "analyze", "organize", "qa", "vision")
 Role = Literal["extract", "resolve", "analyze", "organize", "qa"]
 
@@ -102,7 +106,29 @@ class Config:
     qa_concurrency: int = 4  # questions answered at a time; the others wait in order of arrival
     qa_history_turns: int = 5  # earlier question/answer pairs sent along with a follow-up question...
     qa_history_chars: int = 20_000  # ...that together stay within this many characters, oldest dropped first
+    qa_retrieve: bool = True  # look up the question's words in the wiki first and hand the answering agent
+    # the lines found as leads; off, the agent starts from the index of the wiki as before
+    # Feishu bot: answers what is sent to the app's bot in a private chat, as the page answers, over a
+    # long connection the service opens itself. It connects as the app named under sync.feishu.
+    feishu_bot: bool = False
+    public_url: str = ""  # where the web pages are reached, e.g. https://kb.example.com: for links sent outside
+    # MCP: the knowledge base as tools at /mcp, for a bot or an assistant that speaks the Model Context
+    # Protocol. A request brings one of these as a bearer token. Without either the endpoint stays closed.
+    mcp_token: str = ""  # asks, reads and looks
+    mcp_operate_token: str = ""  # the same, and starts builds and syncs
+    # Diff-only: a small change to a large document may be applied from its difference alone.
+    # Off by default; the standard incremental path reads the whole document, as it always has.
+    incremental_diff_only: bool = False
+    diff_only_min_doc_chars: int = 6000  # the document must be at least this long to qualify
+    diff_only_max_chars: int = 4000  # added and removed content, together, at most this much
+    diff_only_max_ratio: float = 0.15  # and at most this share of the new document
     # corpus-specific wording and custom prompt/entity settings
+    profile: str = ""  # absent means legacy engineering behavior
+    profile_version: int = 1
+    profile_spec: ProfileSpec | None = None
+    profile_overrides: dict = field(default_factory=dict)
+    profile_error: str = ""
+    prompt_snapshot: dict | None = None
     prompts_dir: Path | None = None  # optional override dir; missing files fall back to built-in prompts/
     domain_context: str = ""  # e.g. "，面向研发团队的技术文档（PRD/方案设计/接口文档）与会议纪要"
     entity_types: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ENTITY_TYPES))
@@ -111,6 +137,8 @@ class Config:
     limits: RunnerLimits = field(default_factory=RunnerLimits)
     models: dict[str, ModelConfig] = field(default_factory=lambda: {r: ModelConfig() for r in ROLES})
     sync: dict = field(default_factory=dict)
+    channels: dict = field(default_factory=dict)  # channel settings, as channels.settings reads them
+    notifications: dict = field(default_factory=dict)  # notification targets, as notify.settings reads them
 
     @property
     def entity_type_names(self) -> tuple[str, ...]:
@@ -119,7 +147,17 @@ class Config:
     def format_entity_types_enum(self) -> str:
         return " | ".join(self.entity_types.keys())
 
+    def build_type_labels(self) -> dict[str, str]:
+        """Use the workspace language for built-in labels without changing the saved profile."""
+        if self.language == "en" and self.profile_spec:
+            return display_of(self.profile_spec, "en")["entity_types"]
+        return dict(self.entity_types)
+
     def format_entity_types_guide(self) -> str:
+        if self.language == "en" and self.profile_spec:
+            return "    Allowed metadata.type values\n" + "\n".join(
+                f"    - `{k}` — {v}" for k, v in self.build_type_labels().items() if v
+            )
         lines = [f"    - `{k}`：{v}" for k, v in self.entity_types.items() if v]
         if not lines:
             return ""
@@ -160,7 +198,7 @@ class Config:
 
 # --- loading ---------------------------------------------------------------------------------------
 
-_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync"}
+_SCALARS = {f.name for f in fields(Config)} - {"limits", "models", "entity_types", "sync", "channels", "notifications", "profile_spec", "profile_overrides", "profile_error", "prompt_snapshot"}
 
 
 def _coerce(value: str, like):
@@ -175,7 +213,7 @@ def _coerce(value: str, like):
     return value
 
 
-def load_config(path: str | Path | None = None, env: dict | None = None) -> Config:
+def load_config(path: str | Path | None = None, env: dict | None = None, *, allow_invalid_profile=False) -> Config:
     """Build a Config from an optional YAML file and KW_* environment variables.
 
     YAML shape (all keys optional):
@@ -201,11 +239,11 @@ def load_config(path: str | Path | None = None, env: dict | None = None) -> Conf
         pass
 
     data: dict = {}
+    raw_config = ""
     path = path or env.get("KW_CONFIG")
     if path and Path(path).exists():
-        import yaml
-
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        raw_config = Path(path).read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_config) or {}
 
     cfg = Config()
     scalars = {k: v for k, v in data.items() if k in _SCALARS}
@@ -215,10 +253,34 @@ def load_config(path: str | Path | None = None, env: dict | None = None) -> Conf
     for name in _SCALARS:
         env_val = env.get(f"KW_{name.upper()}")
         if env_val is not None:
-            scalars[name] = _coerce(env_val, getattr(cfg, name))
+            if name == "profile_version":
+                # Version validity belongs to the domain parser, including its read-only recovery.
+                scalars[name] = int(env_val) if str(env_val).isdigit() else env_val
+            else:
+                scalars[name] = _coerce(env_val, getattr(cfg, name))
     raw_et = env.get("KW_ENTITY_TYPES") if env.get("KW_ENTITY_TYPES") is not None else data.get("entity_types")
-    if raw_et is not None:
-        scalars["entity_types"] = parse_entity_types(raw_et)
+    try:
+        if scalars.get("profile") and raw_config:
+            yaml.load(raw_config, Loader=UniqueKeys)
+        overrides = {}
+        if raw_et is not None:
+            overrides["entity_types"] = parse_entity_types(raw_et)
+        if "domain_context" in scalars:
+            overrides["domain_context"] = scalars["domain_context"]
+        scalars["profile_overrides"] = overrides
+        if scalars.get("profile"):
+            spec = load_profile(scalars["profile"], scalars.get("profile_version", 1))
+            types = overrides.get("entity_types", spec.entity_types)
+            context = overrides.get("domain_context", spec.domain_context)
+            scalars.update(entity_types=types, domain_context=context, profile_spec=with_types(spec, types, context))
+        elif raw_et is not None:
+            scalars["entity_types"] = overrides["entity_types"]
+    except (ValueError, TypeError, OSError, yaml.YAMLError) as exc:
+        if not allow_invalid_profile:
+            raise
+        scalars["profile_error"] = str(exc)
+        # Keep unrelated settings available so an existing published Wiki can still be read.
+        scalars["profile_version"] = 1
     cfg = replace(cfg, **scalars)
 
     limits = replace(cfg.limits, **(data.get("limits") or {}))
@@ -240,4 +302,5 @@ def load_config(path: str | Path | None = None, env: dict | None = None) -> Conf
             m = replace(m, base_url=env[f"KW_BASE_URL_{role.upper()}"])
         models[role] = m
 
-    return replace(cfg, limits=limits, models=models, sync=data.get("sync", {}))
+    return replace(cfg, limits=limits, models=models, sync=data.get("sync", {}),
+                   channels=data.get("channels") or {}, notifications=data.get("notifications") or {})

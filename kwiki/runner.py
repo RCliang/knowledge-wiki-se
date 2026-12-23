@@ -3,7 +3,7 @@
 One AgentRunner.run() call = one agent working one task to completion against a Sandbox.
 Guards for self-hosted models:
   * max_steps, then one forced tool-less wrap-up turn (reported as stop_reason="budget": the work was cut off);
-  * repeat detection: the same (tool, args) N times in a row is refused; one more identical call ends the task
+  * repeat detection: the same call N times in a row (or the same patch N times in a task, including undo) is refused; one more ends the task
     early (stop_reason="idle": a guard stopped a spin and asked for the wrap-up the model would not give);
   * write_file to the same path is capped, and a long streak of list_dir/grep_search with no read or write ends the task;
   * malformed tool-call JSON is reported back to the model (up to max_json_errors in a row);
@@ -137,6 +137,7 @@ class AgentRunner:
         preview = _AnswerPreview(on_event) if stream and on_event is not None else None
         last_key, repeats, json_errors = None, 0, 0
         write_counts: dict[str, int] = {}
+        patch_counts: dict[str, int] = {}
         search_streak = 0
         status, text, error = "max_steps", "", None
         stop_reason = None
@@ -187,6 +188,10 @@ class AgentRunner:
                         path = str(args.get("path") or "").strip().replace("\\", "/")
                         if tool == "write_file" and path:
                             write_counts[path] = write_counts.get(path, 0) + 1
+                        elif tool == "patch_file" and path:
+                            # Reading or changing other passages between edits can hide an
+                            # undo cycle. A patch's key includes its file and both strings.
+                            repeats = patch_counts[key] = patch_counts.get(key, 0) + 1
                         if tool in SEARCH_TOOLS:
                             search_streak += 1
                         else:
@@ -414,7 +419,7 @@ def _idle_refusal(
     search_limit = repeat_threshold * 2
     if repeats >= repeat_threshold:
         return (
-            f"ERROR: 你已连续 {repeats} 次以完全相同的参数调用 {name}，返回结果不会变化。"
+            f"ERROR: 你已 {repeats} 次重复同一操作（包括来回撤销同一处修改）：{name}。"
             "请直接使用已有信息、更换参数，或直接结束任务。",
             repeats > repeat_threshold,
         )

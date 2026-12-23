@@ -20,6 +20,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { api, type SourceRef } from '../api';
 import { findLines, locateQuote, revealWhenRendered } from '../locate';
+import { useI18n } from '../i18n';
 
 export function SourceDrawer({
   source,
@@ -28,6 +29,56 @@ export function SourceDrawer({
   source: SourceRef | null;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
+  return (
+    <Drawer
+      isOpen={source !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      width={560}
+      label={source ? t('source.drawerLabel', { title: source.title }) : t('source.drawerPreview')}>
+      <Layout
+        height="fill"
+        header={
+          <DrawerHeader
+            title={source?.title || source?.doc_slug || t('source.fallbackTitle')}
+            subtitle={
+              source
+                ? `slug: ${source.doc_slug}${source.revision_id ? `${t('common.misc.pairSeparator')}rev ${source.revision_id}` : ''}`
+                : undefined
+            }
+            hasDivider
+            onOpenChange={(open) => {
+              if (!open) onClose();
+            }}
+            endContent={
+              source?.url ? (
+                <Button
+                  label={t('common.provider.openInFeishu')}
+                  variant="secondary"
+                  size="sm"
+                  href={source.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  icon={<Icon icon={ArrowTopRightOnSquareIcon} size="sm" />}
+                />
+              ) : undefined
+            }
+          />
+        }
+        content={
+          <LayoutContent padding={4}>
+            <SourceReader source={source} />
+          </LayoutContent>
+        }
+      />
+    </Drawer>
+  );
+}
+
+export function SourceReader({source, compact=false}: {source: SourceRef | null; compact?: boolean}) {
+  const { t, describeError } = useI18n();
   const [text, setText] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,12 +98,12 @@ export function SourceDrawer({
     setTyped(null);
     setCurrent(0);
     api
-      .getSourceDoc(opened.doc_slug, opened.run_id)
+      .getSourceDoc(opened.doc_slug, opened.run_id, opened.sample)
       .then((res) => {
         if (!cancelled) setText(res.text);
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) setError(describeError(err));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -64,8 +115,13 @@ export function SourceDrawer({
 
   const quote = source?.quote;
   const located = useMemo(
-    () => (text && quote ? locateQuote(text.split('\n'), quote) : null),
-    [text, quote],
+    () => {
+      const line = source?.source_line;
+      if (line && quote && text.split('\n')[line-1]?.includes(quote)) {
+        return {line, from: line, to: line, keyword: ''};
+      }
+      return text && quote ? locateQuote(text.split('\n'), quote) : null;
+    }, [text, quote, source?.source_line],
   );
   const search = typed ?? (located && located.line === null ? located.keyword : '');
   const matches = useMemo(() => (text ? findLines(text, search) : []), [text, search]);
@@ -87,153 +143,131 @@ export function SourceDrawer({
   const passage = located?.line ? text.split('\n').slice(located.from - 1, located.to).join('\n') : '';
   const lines = located?.line
     ? located.from === located.to
-      ? `第 ${located.from} 行`
-      : `第 ${located.from}–${located.to} 行`
+      ? t('common.misc.line', { n: located.from })
+      : t('common.misc.lines', { from: located.from, to: located.to })
     : '';
 
   return (
-    <Drawer
-      isOpen={source !== null}
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-      width={560}
-      label={source ? `源文档：${source.title}` : '源文档预览'}>
-      <Layout
-        height="fill"
-        header={
-          <DrawerHeader
-            title={source?.title || source?.doc_slug || '源文档'}
-            subtitle={source ? `slug: ${source.doc_slug}${source.revision_id ? ` · rev ${source.revision_id}` : ''}` : undefined}
-            hasDivider
-            onOpenChange={(open) => {
-              if (!open) onClose();
-            }}
-            endContent={
-              source?.url ? (
-                <Button
-                  label="在飞书中打开"
-                  variant="secondary"
-                  size="sm"
-                  href={source.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  icon={<Icon icon={ArrowTopRightOnSquareIcon} size="sm" />}
-                />
-              ) : undefined
-            }
-          />
-        }
-        content={
-          <LayoutContent padding={4}>
-            <VStack gap={3}>
-              {source && (
-                <HStack gap={2} wrap="wrap" vAlign="center">
-                  <Badge label={source.doc_slug} variant="blue" />
-                  {source.run_id && <Badge label={`snapshot: ${source.run_id.slice(0, 8)}`} variant="neutral" />}
-                </HStack>
-              )}
+    <VStack gap={3}>
+      {source && !compact && (
+        <HStack gap={2} wrap="wrap" vAlign="center">
+          <Badge label={source.doc_slug} variant="blue" />
+          {source.run_id && <Badge label={`snapshot: ${source.run_id.slice(0, 8)}`} variant="neutral" />}
+        </HStack>
+      )}
 
-              {quote && (
-                <Grid columns={{ minWidth: 220, max: 2 }} gap={3}>
-                  <Section variant="muted" padding={3}>
-                    <VStack gap={1}>
-                      <Text type="label" size="sm" color="secondary">
-                        Wiki 原句
-                      </Text>
-                      <Text size="sm">{quote}</Text>
-                    </VStack>
-                  </Section>
-                  <Section variant="muted" padding={3}>
-                    <VStack gap={1}>
-                      <Text type="label" size="sm" color="secondary">
-                        {located?.line ? `原文对应段落（${lines}，按关键词匹配）` : '原文对应段落'}
-                      </Text>
-                      {loading && <Spinner size="sm" />}
-                      {!loading && located?.line && <Text size="sm">{passage}</Text>}
-                      {!loading && !located?.line && !error && (
-                        <Text size="sm" color="secondary">
-                          未能在原文中定位这句转述。
-                          {search ? `已按关键词“${search}”高亮，可用下方搜索框继续查找。` : '可用下方搜索框查找。'}
-                        </Text>
-                      )}
-                    </VStack>
-                  </Section>
-                </Grid>
-              )}
-
-              <HStack gap={2} vAlign="end" wrap="wrap">
-                <StackItem size="fill">
-                  <TextInput
-                    label="在原文中搜索"
-                    isLabelHidden
-                    placeholder="搜索原文..."
-                    value={search}
-                    onChange={(value) => {
-                      setTyped(value);
-                      setCurrent(0);
-                    }}
-                    startIcon={<Icon icon={MagnifyingGlassIcon} size="sm" />}
-                    hasClear
-                    size="sm"
-                  />
-                </StackItem>
-                {matches.length > 0 && (
-                  <HStack gap={1} vAlign="center">
-                    <Button
-                      label="上一处"
-                      isIconOnly
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={ChevronLeftIcon} size="sm" />}
-                      onClick={() => step(-1)}
-                    />
-                    <Text size="sm" color="secondary" hasTabularNumbers>
-                      {page + 1}/{matches.length}
-                    </Text>
-                    <Button
-                      label="下一处"
-                      isIconOnly
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={ChevronRightIcon} size="sm" />}
-                      onClick={() => step(1)}
-                    />
-                  </HStack>
-                )}
-              </HStack>
-              {!loading && text && search.trim() && matches.length === 0 && (
+      {quote && !compact && (
+        <Grid columns={{ minWidth: 220, max: 2 }} gap={3}>
+          <Section variant="muted" padding={3}>
+            <VStack gap={1}>
+              <Text type="label" size="sm" color="secondary">
+                {t('source.wikiSentence')}
+              </Text>
+              <Text size="sm">{quote}</Text>
+            </VStack>
+          </Section>
+          <Section variant="muted" padding={3}>
+            <VStack gap={1}>
+              <Text type="label" size="sm" color="secondary">
+                {located?.line ? t('source.passageByKeyword', { lines }) : t('source.passage')}
+              </Text>
+              {loading && <Spinner size="sm" />}
+              {!loading && located?.line && <Text size="sm">{passage}</Text>}
+              {!loading && !located?.line && !error && (
                 <Text size="sm" color="secondary">
-                  原文中没有找到“{search.trim()}”。
+                  {t('source.notLocated')}
+                  {search ? t('source.notLocatedKeyword', { keyword: search }) : t('source.notLocatedHint')}
                 </Text>
               )}
-
-              {loading && (
-                <HStack hAlign="center" padding={6}>
-                  <Spinner label="正在加载原始文档..." />
-                </HStack>
-              )}
-              {error && <Banner status="error" title="无法加载原始文档" description={error} />}
-              {!loading && !error && text && (
-                <CodeBlock
-                  ref={codeRef}
-                  code={text}
-                  language="markdown"
-                  title={`${source?.doc_slug}.txt`}
-                  hasLineNumbers
-                  isWrapped
-                  width="100%"
-                  maxHeight="60vh"
-                  highlightLines={highlight}
-                />
-              )}
-              {!loading && !error && !text && (
-                <Text color="secondary">文档内容为空。</Text>
-              )}
             </VStack>
-          </LayoutContent>
-        }
-      />
-    </Drawer>
+          </Section>
+        </Grid>
+      )}
+
+      {compact && !loading && !error && (
+        <Section variant="muted" padding={3}>
+          <VStack gap={1}>
+            <Text size="sm" color="secondary">
+              {lines || t('source.notPrecise')}
+              {lines &&
+                (source?.approximate
+                  ? `${t('common.misc.pairSeparator')}${t('source.matchValue')}`
+                  : source?.source_line && text.split('\n')[source.source_line - 1]?.includes(quote || '')
+                    ? `${t('common.misc.pairSeparator')}${t('source.matchQuote')}`
+                    : `${t('common.misc.pairSeparator')}${t('source.matchKeyword')}`)}
+            </Text>
+            {located?.line && <Text weight="semibold">{text.split('\n')[located.line - 1]}</Text>}
+          </VStack>
+        </Section>
+      )}
+      <HStack gap={2} vAlign="end" wrap="wrap">
+        <StackItem size="fill">
+          <TextInput
+            label={t('source.searchLabel')}
+            isLabelHidden
+            placeholder={t('source.searchPlaceholder')}
+            value={search}
+            onChange={(value) => {
+              setTyped(value);
+              setCurrent(0);
+            }}
+            startIcon={<Icon icon={MagnifyingGlassIcon} size="sm" />}
+            hasClear
+            size="sm"
+          />
+        </StackItem>
+        {matches.length > 0 && (
+          <HStack gap={1} vAlign="center">
+            <Button
+              label={t('source.previous')}
+              isIconOnly
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={ChevronLeftIcon} size="sm" />}
+              onClick={() => step(-1)}
+            />
+            <Text size="sm" color="secondary" hasTabularNumbers>
+              {page + 1}/{matches.length}
+            </Text>
+            <Button
+              label={t('source.next')}
+              isIconOnly
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={ChevronRightIcon} size="sm" />}
+              onClick={() => step(1)}
+            />
+          </HStack>
+        )}
+      </HStack>
+      {!loading && text && search.trim() && matches.length === 0 && (
+        <Text size="sm" color="secondary">
+          {t('source.noFind', { keyword: search.trim() })}
+        </Text>
+      )}
+
+      {loading && (
+        <HStack hAlign="center" padding={6}>
+          <Spinner label={t('source.loading')} />
+        </HStack>
+      )}
+      {error && <Banner status="error" title={t('source.loadFailed')} description={error} />}
+      {!loading && !error && text && (
+        <CodeBlock
+          ref={codeRef}
+          code={text}
+          language="markdown"
+          title={`${source?.doc_slug}.txt`}
+          hasLineNumbers
+          isWrapped
+          width="100%"
+          maxHeight={compact ? '32vh' : '60vh'}
+          highlightLines={highlight}
+        />
+      )}
+      {!loading && !error && !text && (
+        <Text color="secondary">{t('source.empty')}</Text>
+      )}
+    </VStack>
   );
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { Divider } from '@astryxdesign/core/Divider';
 import {
@@ -10,6 +10,9 @@ import {
 import { NavIcon } from '@astryxdesign/core/NavIcon';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Button } from '@astryxdesign/core/Button';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { VStack } from '@astryxdesign/core/Stack';
 import {
   BookOpenIcon,
   SparklesIcon,
@@ -17,17 +20,20 @@ import {
   CpuChipIcon,
   ClockIcon,
   Cog6ToothIcon,
+  LanguageIcon,
 } from '@heroicons/react/24/outline';
-import type { SourceRef } from './api';
+import { api, demoWiki, type SourceRef, type ProfileStatus } from './api';
 import {
   DEFAULT_ROUTE,
   DEFAULT_WIKI_PATH,
   TABS,
   formatRoute,
   parseRoute,
+  type DemoSample,
   type Route,
   type TabKey,
 } from './route';
+import { useI18n, type Locale } from './i18n';
 import { SourceDrawer } from './components/SourceDrawer';
 import { WikiPage } from './pages/WikiPage';
 import { QueryPage } from './pages/QueryPage';
@@ -35,6 +41,8 @@ import { ConflictsPage } from './pages/ConflictsPage';
 import { RunsPage } from './pages/RunsPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SetupPage } from './pages/SetupPage';
+import { OverviewPage } from './pages/OverviewPage';
 
 const UI_KEY = 'kwiki.ui';
 
@@ -51,8 +59,46 @@ function lastView(): LastView {
   }
 }
 
+/** The language switch. Side by side where there is room; one button that changes over where the
+ * navigation is folded down to its icons. The page stays where it is, with what was typed in it. */
+function LanguageSwitch({ isFolded }: { isFolded: boolean }) {
+  const { locale, setLocale, t } = useI18n();
+  if (isFolded) {
+    const other: Locale = locale === 'zh' ? 'en' : 'zh';
+    return (
+      <Button
+        label={t('app.language.label')}
+        aria-label={t('app.language.switchTo', { language: t(other === 'zh' ? 'app.language.zh' : 'app.language.en') })}
+        isIconOnly
+        variant="ghost"
+        size="sm"
+        icon={<Icon icon={LanguageIcon} size="sm" />}
+        onClick={() => setLocale(other)}
+      />
+    );
+  }
+  return (
+    <SegmentedControl
+      value={locale}
+      onChange={(value) => setLocale(value as Locale)}
+      label={t('app.language.label')}
+      size="sm"
+      layout="fill"
+    >
+      <SegmentedControlItem value="zh" label={t('app.language.zh')} />
+      <SegmentedControlItem value="en" label={t('app.language.en')} />
+    </SegmentedControl>
+  );
+}
+
 export default function App() {
+  const { t, locale } = useI18n();
   const [saved] = useState(lastView);
+  const [bareAddress] = useState(() => !parseRoute(window.location.hash));
+  const [profile, setProfile] = useState<ProfileStatus | null>(null);
+  const [setupRun, setSetupRun] = useState<string | null>(null);
+  // Whether the navigation is folded down to its icons: the language switch goes by one button then.
+  const [isFolded, setIsFolded] = useState(false);
   // Opening the app with no route in its address brings it back where it was left.
   const reopen: Route =
     TABS.includes(saved.tab as TabKey) && saved.tab !== 'wiki'
@@ -150,6 +196,71 @@ export default function App() {
     [go],
   );
   const wikiChanged = useCallback(() => setWikiVersion((version) => version + 1), []);
+  const landed = useRef(false);
+  useEffect(() => {
+    let disposed = false;
+    void api.profileStatus(locale).then((current) => {
+      if (disposed) return;
+      setProfile(current);
+      // Where a bare address opens is decided once. The profile is read again when the language
+      // changes, for the domain's name in that language, and that must not move the reader: the page
+      // on show stays, with whatever was typed in it.
+      if (landed.current || wikiVersion !== 0 || !bareAddress) return;
+      landed.current = true;
+      if (!current.built) go({ tab: 'setup' }, true);
+      else if (!saved.tab && locale === 'en' && current.demo) go({ tab: 'demo' }, true); // the sample in the reader's language
+      else if (current.active && !saved.tab) go({ tab: 'overview' }, true);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, [wikiVersion, bareAddress, go, saved.tab, locale]);
+
+
+  useEffect(() => {
+    if (!setupRun) return;
+    let disposed = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const detail = await api.getRunDetail(setupRun);
+        if (disposed) return;
+        if (detail.status === 'completed') {
+          setSetupRun(null);
+          wikiChanged();
+          if (route.tab === 'runs' && route.param === setupRun) go({ tab: 'overview' });
+          return;
+        }
+        if (['failed', 'cancelled', 'interrupted'].includes(detail.status)) {
+          setSetupRun(null);
+          return;
+        }
+      } catch { /* retry on transient errors */ }
+      if (!disposed) timer = window.setTimeout(poll, 500);
+    };
+    void poll();
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [setupRun, route.tab, route.param, go, wikiChanged]);
+
+  // The sample the demo page shows: the one its address names, else the one written in the language
+  // on show. Each sample is a library of its own, so nothing of one is shown as another's.
+  const sample: DemoSample = route.sample ?? (locale === 'zh' ? 'engineering' : 'reading');
+  // The service started on the built-in demo: its knowledge space page shows the sample of the language
+  // on show, and opens a page of it where the sample is read, not in the wiki of the service. The
+  // engineering sample is the knowledge base the service runs, so its conflicts are the conflicts
+  // page's; another sample's are read where they are written, in that sample's own escalations page.
+  const sampleOverviewProps = useMemo(
+    () => (profile?.demo
+      ? {
+          library: demoWiki(sample),
+          title: t(`wiki.demo.banner.title.${sample}`),
+          onOpen: (path: string) => go({ tab: 'demo', sample, param: path }),
+          onBrowse: () => go({ tab: 'demo', sample }),
+          ...(sample === 'engineering' ? {} : {onConflicts: () => go({ tab: 'demo', sample, param: 'escalations.md' })}),
+        }
+      : {}),
+    // The title is said again when the language changes; `t` itself is not listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [profile?.demo, sample, go, locale],
+  );
 
   return (
     <>
@@ -157,56 +268,68 @@ export default function App() {
         contentPadding={0}
         sideNav={
           <SideNav
-            collapsible
+            collapsible={{ defaultIsCollapsed: false, onCollapsedChange: setIsFolded }}
             resizable={{ defaultWidth: 256, minWidth: 210, maxWidth: 340 }}
             header={
               <SideNavHeading
-                heading="knowledge-wiki"
-                subheading="自部署研发知识库 · Butter"
+                heading={t('app.brand')}
+                subheading={profile?.active?.display?.title ?? profile?.active?.title ?? t('app.subheading')}
                 icon={<NavIcon icon={<Icon icon={BookOpenIcon} size="sm" />} />}
               />
             }
             footer={
-              <SideNavSection title="系统设置" isHeaderHidden>
-                <SideNavItem
-                  label="配置与 Prompt"
-                  icon={Cog6ToothIcon}
-                  isSelected={tab === 'settings'}
-                  onClick={() => selectTab('settings')}
-                />
-              </SideNavSection>
+              <VStack gap={2}>
+                <SideNavSection title={t('app.nav.sectionSystem')} isHeaderHidden>
+                  <SideNavItem
+                    label={t('app.nav.settings')}
+                    icon={Cog6ToothIcon}
+                    isSelected={tab === 'settings'}
+                    onClick={() => selectTab('settings')}
+                  />
+                </SideNavSection>
+                <LanguageSwitch isFolded={isFolded} />
+              </VStack>
             }>
-            <SideNavSection title="知识工作台">
+            <SideNavSection title={t('app.nav.sectionKnowledge')}>
+              <SideNavItem label={t('app.nav.overview')} icon={BookOpenIcon} isSelected={tab === 'overview'} onClick={() => selectTab('overview')} />
+              <SideNavItem label={t(profile?.built ? 'app.nav.structure' : 'app.nav.setup')} icon={SparklesIcon}
+                isSelected={tab === 'setup'} onClick={() => selectTab('setup')} />
               <SideNavItem
-                label="知识库与图谱"
+                label={t('app.nav.wiki')}
                 icon={BookOpenIcon}
                 isSelected={tab === 'wiki'}
                 onClick={() => selectTab('wiki')}
               />
               <SideNavItem
-                label="溯源问答"
+                label={t('app.nav.query')}
                 icon={SparklesIcon}
                 isSelected={tab === 'query'}
-                endContent={<Badge label="只读" variant="yellow" />}
+                endContent={<Badge label={t('common.misc.readOnly')} variant="yellow" />}
                 onClick={() => selectTab('query')}
               />
               <SideNavItem
-                label="冲突与风险"
+                label={t('app.nav.demo')}
+                icon={BookOpenIcon}
+                isSelected={tab === 'demo'}
+                onClick={() => go({ tab: 'demo' })}
+              />
+              <SideNavItem
+                label={t('app.nav.conflicts')}
                 icon={ExclamationTriangleIcon}
                 isSelected={tab === 'conflicts'}
                 onClick={() => selectTab('conflicts')}
               />
             </SideNavSection>
             <Divider />
-            <SideNavSection title="同步与演进">
+            <SideNavSection title={t('app.nav.sectionEvolution')}>
               <SideNavItem
-                label="飞书同步与构建"
+                label={t('app.nav.runs')}
                 icon={CpuChipIcon}
                 isSelected={tab === 'runs'}
                 onClick={() => selectTab('runs')}
               />
               <SideNavItem
-                label="版本历史与 Diff"
+                label={t('app.nav.history')}
                 icon={ClockIcon}
                 isSelected={tab === 'history'}
                 onClick={() => selectTab('history')}
@@ -214,6 +337,18 @@ export default function App() {
             </SideNavSection>
           </SideNav>
         }>
+        {tab === 'setup' && <SetupPage onOpenSettings={() => selectTab('settings')}
+          onBrowse={() => profile?.built ? selectTab('wiki') : go({ tab: 'demo', param: DEFAULT_WIKI_PATH })} onOpenRun={(id) => { setSetupRun(id); selectRun(id); }} />}
+        {tab === 'overview' && <OverviewPage version={wikiVersion} onOpen={selectWikiPath}
+          onSetup={() => selectTab('setup')} onBrowse={() => selectTab('wiki')}
+          onConflicts={() => selectTab('conflicts')}
+          {...(profile?.demo ? sampleOverviewProps : {})} />}
+        {tab === 'demo' && <WikiPage key={sample} library={demoWiki(sample)} isDemo sample={sample}
+          selectedPath={route.param ?? DEFAULT_WIKI_PATH}
+          onSelectPath={(path, replace) => go({ tab: 'demo', sample: route.sample, param: path }, replace)}
+          onOpenSource={(source) => setActiveSource({ ...source, sample })}
+          onGoToBuilds={() => selectTab('setup')}
+          onOpenOtherSample={(other: DemoSample) => go({ tab: 'demo', sample: other })} wikiVersion={0} />}
         {opened.has('wiki') && (
           <WikiPage
             isHidden={tab !== 'wiki'}
@@ -229,6 +364,8 @@ export default function App() {
         )}
         {opened.has('conflicts') && (
           <ConflictsPage
+            selection={tab === 'conflicts' ? route.param : undefined}
+            select={(param) => go({tab: 'conflicts', param})}
             isHidden={tab !== 'conflicts'}
             onJumpToPath={selectWikiPath}
             onJumpToSlug={jumpToSlug}

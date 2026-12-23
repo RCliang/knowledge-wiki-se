@@ -4,8 +4,14 @@ __pycache__/
 .pytest_cache/
 .env
 config.yaml
+# the copy of the configuration that the settings page keeps before a save, secrets included
+*.yaml.bak
 .venv/
 web/node_modules/
 web/dist/
 .kwiki-server.lock
 *.tsbuildinfo
+.ralph/
+examples/demo_workspace/notify/
+examples/demo_workspace/runs/
+examples/demo_workspace/audit/

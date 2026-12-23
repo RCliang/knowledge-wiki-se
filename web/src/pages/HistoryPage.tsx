@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Layout, LayoutHeader, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
+import { Layout, LayoutHeader, LayoutContent } from '@astryxdesign/core/Layout';
+import { useMediaQuery } from '@astryxdesign/core/hooks';
+import { AdaptivePanel } from '../components/AdaptivePanel';
 import { VStack, HStack } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
@@ -14,6 +16,7 @@ import { useImperativeAlertDialog } from '@astryxdesign/core/AlertDialog';
 import { Icon } from '@astryxdesign/core/Icon';
 import { ArrowPathIcon, ArrowUturnLeftIcon } from '@heroicons/react/24/outline';
 import { api, type HistoryCommit } from '../api';
+import { useI18n } from '../i18n';
 
 export function HistoryPage({
   isHidden = false,
@@ -29,7 +32,11 @@ export function HistoryPage({
   /** Called when a rollback replaced the wiki. */
   onWikiChanged?: () => void;
 }) {
+  const { t, format, describeError } = useI18n();
   const showToast = useToast();
+  const compact = useMediaQuery('(max-width: 64rem)');
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  useEffect(() => { if (isHidden || !compact) setTimelineOpen(false); }, [isHidden, compact]);
   const confirm = useImperativeAlertDialog();
   const [commits, setCommits] = useState<HistoryCommit[]>([]);
   const [diffText, setDiffText] = useState<string>('');
@@ -45,7 +52,7 @@ export function HistoryPage({
     try {
       setCommits(await api.getHistory(100));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setLoading(false);
     }
@@ -67,10 +74,10 @@ export function HistoryPage({
     api
       .getDiff(selectedSha)
       .then((res) => {
-        if (!cancelled) setDiffText(res.diff || '(本次提交无文件文本变更)');
+        if (!cancelled) setDiffText(res.diff || t('common.misc.noDiff'));
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) setError(describeError(err));
       })
       .finally(() => {
         if (!cancelled) setLoadingDiff(false);
@@ -84,20 +91,21 @@ export function HistoryPage({
 
   const handleRollback = (commit: HistoryCommit) => {
     confirm.show({
-      title: `回滚知识库到 ${commit.sha.slice(0, 7)}？`,
-      description: `将把线上 workspace/wiki/ 回滚至“${commit.message}”（${commit.date}）。该操作会创建一条新的回滚提交，可随时恢复。`,
-      actionLabel: '确认回滚',
+      title: t('history.rollback.title', { sha: commit.sha.slice(0, 7) }),
+      description: t('history.rollback.description', { message: commit.message, date: format.dateTime(commit.date) }),
+      actionLabel: t('history.rollback.confirm'),
+      cancelLabel: t('common.action.cancel'),
       onAction: async () => {
         confirm.hide();
         try {
           const res = await api.rollback(commit.sha);
-          showToast({ body: `已回滚，新提交：${res.sha.slice(0, 7)}` });
+          showToast({ body: t('history.rollback.done', { sha: res.sha.slice(0, 7) }) });
           if (res.warning) showToast({ body: res.warning });
           onSelectSha(res.sha);
           onWikiChanged?.();
           await loadHistory();
         } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
+          setError(describeError(err));
         }
       },
     });
@@ -111,15 +119,16 @@ export function HistoryPage({
         defaultHasDividers
         header={
           <LayoutHeader padding={3} hasDivider>
-            <HStack hAlign="between" vAlign="center">
-              <HStack gap={2} vAlign="center">
-                <Heading level={2}>版本历史与 Diff 审查</Heading>
-                <Badge label={`${commits.length} 次快照`} variant="yellow" />
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Heading level={2}>{t('history.title')}</Heading>
+                <Badge label={t('common.count.commits', { n: commits.length })} variant="yellow" />
               </HStack>
-              <HStack gap={2}>
+              <HStack gap={2} wrap="wrap">
+                {compact && <Button label={t('history.timeline')} size="sm" onClick={() => setTimelineOpen(true)} />}
                 {selectedCommit && (
                   <Button
-                    label="回滚到此版本"
+                    label={t('history.rollbackHere')}
                     variant="secondary"
                     size="sm"
                     icon={<Icon icon={ArrowUturnLeftIcon} size="sm" />}
@@ -127,7 +136,8 @@ export function HistoryPage({
                   />
                 )}
                 <Button
-                  label="刷新"
+                  label={t('common.action.refresh')}
+                  isIconOnly={compact}
                   variant="ghost"
                   size="sm"
                   icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -138,17 +148,18 @@ export function HistoryPage({
           </LayoutHeader>
         }
         start={
-          <LayoutPanel width={320} hasDivider padding={3} label="Git 提交时间轴">
+          <AdaptivePanel compact={compact} open={timelineOpen} onClose={() => setTimelineOpen(false)}
+            width={320} label={t('history.timeline')}>
             <VStack gap={1.5}>
               {loading && (
                 <HStack hAlign="center" padding={4}>
-                  <Spinner size="sm" label="加载提交记录..." />
+                  <Spinner size="sm" label={t('history.loadingCommits')} />
                 </HStack>
               )}
               {!loading && commits.length === 0 && (
                 <EmptyState
-                  title="暂无 Git 快照"
-                  description="完成一次构建或飞书同步后，每次变更都会在此留存可审查的快照。"
+                  title={t('history.emptyTitle')}
+                  description={t('history.emptyDescription')}
                   isCompact
                 />
               )}
@@ -160,23 +171,23 @@ export function HistoryPage({
                     size="sm"
                     width="100%"
                     endContent={<Badge label={c.sha.slice(0, 7)} variant="neutral" />}
-                    onClick={() => onSelectSha(c.sha)}
+                    onClick={() => { setTimelineOpen(false); onSelectSha(c.sha); }}
                   />
                   <Text size="2xs" color="secondary">
-                    {c.date}
+                    {format.dateTime(c.date)}
                   </Text>
                 </VStack>
               ))}
             </VStack>
-          </LayoutPanel>
+          </AdaptivePanel>
         }
         content={
           <LayoutContent padding={5}>
             <VStack gap={4}>
-              {error && <Banner status="error" title="加载失败" description={error} />}
+              {error && <Banner status="error" title={t('common.state.loadFailed')} description={error} />}
               {loadingDiff && (
                 <HStack hAlign="center" padding={6}>
-                  <Spinner label="正在计算 Git Diff..." />
+                  <Spinner label={t('history.loadingDiff')} />
                 </HStack>
               )}
               {!loadingDiff && selectedCommit && (
@@ -185,7 +196,7 @@ export function HistoryPage({
                     <Heading level={3}>{selectedCommit.message}</Heading>
                     <Badge label={selectedCommit.sha.slice(0, 10)} variant="blue" />
                     <Text size="sm" color="secondary">
-                      {selectedCommit.date}
+                      {format.dateTime(selectedCommit.date)}
                     </Text>
                   </HStack>
                   <CodeBlock
@@ -200,7 +211,7 @@ export function HistoryPage({
                 </>
               )}
               {!loadingDiff && !selectedCommit && !loading && (
-                <EmptyState title="选择一个历史快照" description="从左侧点击任意提交查看逐行变更 Diff。" />
+                <EmptyState title={t('history.pickTitle')} description={t('history.pickDescription')} />
               )}
             </VStack>
           </LayoutContent>

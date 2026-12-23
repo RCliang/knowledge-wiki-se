@@ -21,6 +21,11 @@ def _tc(name: str, args: dict, tc_id: str = "c1"):
     return SimpleNamespace(id=tc_id, function=SimpleNamespace(name=name, arguments=json.dumps(args, ensure_ascii=False)))
 
 
+def the_question(content: str) -> str:
+    """What the user asked, without the lines a search of the wiki put under it."""
+    return content.split("\n\n【按这个问题检索到的候选】", 1)[0]
+
+
 class ScriptedLLM:
     """Stateless fake server that inspects the task/messages and drives each pipeline role cleanly."""
 

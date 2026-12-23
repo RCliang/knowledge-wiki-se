@@ -14,6 +14,7 @@ import {
 } from '@heroicons/react/24/outline';
 import type { WikiGraph } from '../api';
 import { ellipseWay, fitLabel } from '../graph';
+import { useI18n } from '../i18n';
 
 const PER_RING = 12; // one ring per this many nodes, so that there is room for their labels
 const MIN_ROOM = 100; // pixels of label however crowded a ring is: less would not name a page
@@ -26,7 +27,7 @@ export function MiniGraph({
   onExpandFull,
   height = 260,
   maxNodes = 24,
-  title = '关系图谱',
+  title,
 }: {
   graph: WikiGraph | null;
   centerId?: string;
@@ -34,8 +35,11 @@ export function MiniGraph({
   onExpandFull?: () => void;
   height?: number;
   maxNodes?: number;
+  /** The graph's name in the heading; left out, the default one is shown. */
   title?: string;
 }) {
+  const { t } = useI18n();
+  const heading = title ?? t('wiki.graph.defaultTitle');
   const [zoom, setZoom] = useState(1);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const drawing = useRef<HTMLDivElement | null>(null);
@@ -98,7 +102,7 @@ export function MiniGraph({
   if (!layout) {
     return (
       <Card variant="muted" padding={3}>
-        <EmptyState title="暂无图谱节点" description="当前页面没有关联的双向链接。" isCompact />
+        <EmptyState title={t('wiki.graph.emptyTitle')} description={t('wiki.graph.emptyBody')} isCompact />
       </Card>
     );
   }
@@ -128,14 +132,14 @@ export function MiniGraph({
         <HStack hAlign="between" vAlign="center" paddingInline={1} wrap="wrap" gap={1}>
           <HStack gap={1.5} vAlign="center">
             <Text type="label" weight="semibold" size="sm">
-              {title}
+              {heading}
             </Text>
-            <Badge label={`${layout.nodes.length} 节点`} variant="yellow" />
-            <Badge label={`${layout.edges.length} 边`} variant="blue" />
+            <Badge label={t('common.count.nodes', { n: layout.nodes.length })} variant="yellow" />
+            <Badge label={t('common.count.edges', { n: layout.edges.length })} variant="blue" />
           </HStack>
           <HStack gap={0.5} vAlign="center">
             <Button
-              label="放大"
+              label={t('wiki.graph.zoomIn')}
               isIconOnly
               variant="ghost"
               size="sm"
@@ -143,7 +147,7 @@ export function MiniGraph({
               onClick={() => setZoom((z) => Math.min(2.4, +(z + 0.25).toFixed(2)))}
             />
             <Button
-              label="缩小"
+              label={t('wiki.graph.zoomOut')}
               isIconOnly
               variant="ghost"
               size="sm"
@@ -151,7 +155,7 @@ export function MiniGraph({
               onClick={() => setZoom((z) => Math.max(0.6, +(z - 0.25).toFixed(2)))}
             />
             <Button
-              label="重置缩放"
+              label={t('wiki.graph.zoomReset')}
               isIconOnly
               variant="ghost"
               size="sm"
@@ -160,7 +164,7 @@ export function MiniGraph({
             />
             {onExpandFull && (
               <Button
-                label="全屏图谱"
+                label={t('wiki.graph.expandFull')}
                 variant="secondary"
                 size="sm"
                 icon={<Icon icon={ArrowsPointingOutIcon} size="sm" />}
@@ -174,7 +178,7 @@ export function MiniGraph({
           width="100%"
           height={height}
           role="img"
-          aria-label="Wiki 节点关系图谱">
+          aria-label={t('wiki.graph.ariaLabel')}>
           {layout.edges.map((edge, idx) => {
             const p1 = layout.positions.get(edge.source);
             const p2 = layout.positions.get(edge.target);

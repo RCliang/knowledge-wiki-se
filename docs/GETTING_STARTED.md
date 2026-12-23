@@ -1,6 +1,6 @@
 # 入门指南
 
-[English](GETTING_STARTED.en.md) · [中文](GETTING_STARTED.md) · [返回 README](../README.md)
+[English](GETTING_STARTED.en.md) · [中文](GETTING_STARTED.md) · [返回 README](../README.zh-CN.md)
 
 这份指南回答第一次运行时会遇到的问题：装什么、三种工作区的区别、怎样不接模型先看一遍、怎样用自己的资料建第一个知识库，以及出错时从哪里看起。配置项的逐项说明在 [CONFIGURATION.md](CONFIGURATION.md)，团队审计在 [AUDIT_GUIDE.md](AUDIT_GUIDE.md)，MCP、飞书、Slack 与通知在 [INTEGRATIONS.md](INTEGRATIONS.md)。
 

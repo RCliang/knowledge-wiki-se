@@ -1,6 +1,6 @@
 # 冲突审计与决策指南
 
-[English](AUDIT_GUIDE.en.md) · [中文](AUDIT_GUIDE.md) · [返回 README](../README.md)
+[English](AUDIT_GUIDE.en.md) · [中文](AUDIT_GUIDE.md) · [返回 README](../README.zh-CN.md)
 
 这份指南讲团队用法：评审前检查一份草稿，发布后看这次发生了哪些变化，并排核对原文并记录裁决，以及权限与备份。安装见 [GETTING_STARTED.md](GETTING_STARTED.md)，配置见 [CONFIGURATION.md](CONFIGURATION.md)，MCP 中对应的工具见 [INTEGRATIONS.md](INTEGRATIONS.md)。
 

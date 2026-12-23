@@ -1,6 +1,6 @@
 # 双语预发布验收 · Bilingual pre-release checks
 
-[中文](#中文) · [English](#english) · [README](../README.md) · [README in English](../README.en.md)
+[中文](#中文) · [English](#english) · [README](../README.md) · [README 中文](../README.zh-CN.md)
 
 ## 中文
 

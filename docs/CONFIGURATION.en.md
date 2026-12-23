@@ -1,6 +1,6 @@
 # Configuration guide
 
-[中文](CONFIGURATION.md) · [English](CONFIGURATION.en.md) · [Back to README](../README.en.md)
+[中文](CONFIGURATION.md) · [English](CONFIGURATION.en.md) · [Back to README](../README.md)
 
 Configuration comes from three places; in priority order from low to high: **built-in defaults < `config.yaml` < environment variables**. For installation and your first build see [GETTING_STARTED.en.md](GETTING_STARTED.en.md); for channels, notifications and MCP see [INTEGRATIONS.en.md](INTEGRATIONS.en.md).
 

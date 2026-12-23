@@ -1,6 +1,6 @@
 # Getting started
 
-[中文](GETTING_STARTED.md) · [English](GETTING_STARTED.en.md) · [Back to README](../README.en.md)
+[中文](GETTING_STARTED.md) · [English](GETTING_STARTED.en.md) · [Back to README](../README.md)
 
 This guide answers the questions you hit on a first run: what to install, how the three workspaces differ, how to look around without connecting a model, how to build your first knowledge base from your own documents, and where to start when something goes wrong. Item-by-item configuration is covered in [CONFIGURATION.en.md](CONFIGURATION.en.md), team audit in [AUDIT_GUIDE.en.md](AUDIT_GUIDE.en.md), and MCP, Feishu, Slack, and notifications in [INTEGRATIONS.en.md](INTEGRATIONS.en.md).
 

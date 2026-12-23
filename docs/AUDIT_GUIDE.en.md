@@ -1,6 +1,6 @@
 # Conflict audit and decision guide
 
-[中文](AUDIT_GUIDE.md) · [English](AUDIT_GUIDE.en.md) · [Back to README](../README.en.md)
+[中文](AUDIT_GUIDE.md) · [English](AUDIT_GUIDE.en.md) · [Back to README](../README.md)
 
 This guide covers team usage: checking a draft before review, seeing what changed this time after publication, comparing the original documents side by side and recording decisions, and permissions and backup. For installation see [GETTING_STARTED.en.md](GETTING_STARTED.en.md), for configuration see [CONFIGURATION.en.md](CONFIGURATION.en.md), and for the corresponding MCP tools see [INTEGRATIONS.en.md](INTEGRATIONS.en.md).
 

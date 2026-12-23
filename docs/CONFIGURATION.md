@@ -1,6 +1,6 @@
 # 配置指南
 
-[English](CONFIGURATION.en.md) · [中文](CONFIGURATION.md) · [返回 README](../README.md)
+[English](CONFIGURATION.en.md) · [中文](CONFIGURATION.md) · [返回 README](../README.zh-CN.md)
 
 配置来自三处，优先级从低到高：**内置默认值 < `config.yaml` < 环境变量**。安装与首次构建见 [GETTING_STARTED.md](GETTING_STARTED.md)；渠道、通知与 MCP 的配置见 [INTEGRATIONS.md](INTEGRATIONS.md)。
 

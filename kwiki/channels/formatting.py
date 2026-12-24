@@ -147,7 +147,8 @@ def format_answer(question: str, event: dict, public_url: str = "", room: int = 
 
     def number(cited) -> str:
         slug = cited.group(1)
-        return f"[{place.get(slug) or place.get(re.sub(r'-part\\d+$', '', slug)) or '?'}]"
+        base_slug = re.sub(r"-part\d+$", "", slug)
+        return f"[{place.get(slug) or place.get(base_slug) or '?'}]"
 
     body = for_card(CITED.sub(number, answer)) if text else ""
     sources = [ShownSource(n, str(source.get("title") or source.get("doc_slug") or source["doc_slug"]),

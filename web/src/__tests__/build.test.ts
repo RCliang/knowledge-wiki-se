@@ -183,8 +183,10 @@ describe('the row of a run in the list', () => {
 
   it('says when it started: the time today, the day before that', () => {
     const now = new Date(2026, 11, 12, 15, 30);
-    expect(moment('2026-12-12T07:50:24.607544+00:00', now)).toBe('15:50'); // as the browser's clock reads it
-    expect(moment('2026-12-11T07:50:24.607544+00:00', now)).toBe('2026-12-11');
+    const today = new Date(2026, 11, 12, 15, 50, 24).toISOString();
+    const yesterday = new Date(2026, 11, 11, 15, 50, 24).toISOString();
+    expect(moment(today, now)).toBe('15:50'); // as the browser's clock reads it
+    expect(moment(yesterday, now)).toBe('2026-12-11');
     expect(moment('yesterday', now)).toBe('yesterday');
   });
 

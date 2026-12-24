@@ -164,7 +164,8 @@ def answered(question: str, answer: str, sources: list, pages: list, public_url:
 
     def number(cited) -> str:
         slug = cited.group(1)
-        return f"[{place.get(slug) or place.get(re.sub(r'-part\d+$', '', slug)) or '?'}]"
+        base_slug = re.sub(r"-part\d+$", "", slug)
+        return f"[{place.get(slug) or place.get(base_slug) or '?'}]"
 
     text = for_card(CITED.sub(number, answer))
     elements = [_line(text)] if text.strip() else []

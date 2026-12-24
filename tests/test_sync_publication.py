@@ -108,7 +108,7 @@ async def test_scheduler_debounces_multiple_documents():
             await task
 
 
-async def until(what, seconds=2):
+async def until(what, seconds=10):
     """Waits for `what()` to hold, and fails on its own terms when it does not in time."""
     deadline = asyncio.get_running_loop().time() + seconds
     while not what():

@@ -6,7 +6,7 @@
 
 ## 中文
 
-### 发布说明（草案）· 通用化知识库预发布版
+### 发布说明（草案）· 通用化知识库版本
 
 将散落的文档、笔记和论文整理成可追溯、可探索、持续更新的 AI 知识库。这一版把 knowledge-wiki-se 从研发技术文档库扩展为通用知识库，并交付中英双语工作台。
 
@@ -28,7 +28,7 @@
 
 **升级说明**
 
-- 预发布代码在 `codex/general-wiki` 分支；克隆时加 `-b codex/general-wiki`。
+- 代码已合入默认分支 `main`（PR #4）；直接 `git clone https://github.com/RCliang/knowledge-wiki-se.git` 即可。
 - 已有知识库未选择领域时保持原有行为；调整领域需要先预览再确认。
 - 前端依赖的安装固定用 pnpm 10.34.7，并声明了依赖构建脚本的处理方式（`web/package.json`）；Docker 镜像构建原先在更新的 pnpm 下会失败。本机 pnpm 版本不同时只有提示，不影响安装。
 - 覆盖了 `qa_system.md` 的自定义 Prompt 部署，请同步内置模板里关于候选与缺证据的措辞。
@@ -43,14 +43,14 @@
 - [x] 2026-12-23 用真实模型完成英文阅读资料的全量发布、问答及单文档增量发布，耗时、Token、重试及生成质量差错见[双语验收记录](BILINGUAL_ACCEPTANCE.md)。
 - [x] 中英文各实拍三张图，包含真实回答的来源列表（`grounded-qa`）、带证据的推荐结果（`setup-discovery`）和增量版本 Diff（`version-diff`），两份 README 已引用。
 - [x] `docker compose up --build` 的默认示例与切换正式库：2026-12-22 已在干净副本上确认（Apple 芯片 Mac，Docker Desktop 4.88.1，arm64 镜像）。实测修掉了镜像构建在 pnpm 12 下失败的问题（`web/package.json` 固定了 pnpm 版本）。x86_64、Linux 主机和连不上 Docker Hub 的网络没有测。
-- [ ] 正式发布时决定默认分支及克隆命令。2026-12-23 保留 `codex/general-wiki` 作为双语预发布入口，暂不合并到 `main`。
+- [x] 正式发布默认分支及克隆命令：已合入 `main`（PR #4），README 与入门指南统一指向 `main`。
 
 ### 仓库首页
 
 **About（描述，中英各一）**
 
-- 中文：`将文档、笔记与论文整理成可追溯、可探索、持续更新的 AI 知识库：Markdown 知识页、关系图谱、带出处的问答与 Git 版本。兼容 OpenAI 接口，可自部署。`
-- English: `A self-hosted AI knowledge wiki built from your documents, notes and papers: connected Markdown pages, a graph, answers with sources, and Git history. Works with OpenAI-compatible models.`
+- 中文：`面向产研与专业团队的自部署 AI 知识治理工作台：将本地与飞书文档编译成可逐行溯源、自动抓跨文档冲突、带团队裁决与 Git 版本的 Markdown Wiki。兼容 OpenAI 接口。`
+- English: `Self-hosted AI knowledge wiki & governance workbench for engineering and research teams: connected Markdown pages, line-level source tracing, cross-doc conflict checks, and Git history.`
 
 **Topics**
 
@@ -62,7 +62,7 @@
 
 ## English
 
-### Release notes (draft) · general-purpose knowledge wiki, pre-release
+### Release notes (draft) · general-purpose knowledge wiki
 
 Build a self-hosted AI knowledge wiki from your documents, notes, and papers, with source citations, connections, and version history. This release turns knowledge-wiki-se from an engineering-documentation tool into a general knowledge base, with a workbench in Chinese and English.
 
@@ -84,7 +84,7 @@ Build a self-hosted AI knowledge wiki from your documents, notes, and papers, wi
 
 **Upgrading**
 
-- The pre-release code is on the `codex/general-wiki` branch; clone with `-b codex/general-wiki`.
+- The code is on the default `main` branch (PR #4); clone directly with `git clone https://github.com/RCliang/knowledge-wiki-se.git`.
 - An existing knowledge base without a domain keeps its behaviour; changing the domain takes a preview and a confirmation.
 - The front-end install is pinned to pnpm 10.34.7 and says which dependency build scripts run (`web/package.json`); the Docker image build failed under a newer pnpm. A different local pnpm only prints a notice.
 - Deployments that override `qa_system.md` should carry over the wording about retrieval candidates and missing evidence from the built-in template.
@@ -99,13 +99,13 @@ Build a self-hosted AI knowledge wiki from your documents, notes, and papers, wi
 - [x] On 2026-12-23 completed full publication, Q&A and single-document incremental publication on the English reading sample using the configured models. Timings, tokens, retries and quality issues are recorded in the [bilingual acceptance record](BILINGUAL_ACCEPTANCE.md#english).
 - [x] Captured three live interface images in each language (`grounded-qa`, `setup-discovery`, `version-diff`) and linked them from both READMEs.
 - [x] `docker compose up --build`, the default sample and the switch to a real workspace: confirmed on a clean copy on 2026-12-22 (Apple-silicon Mac, Docker Desktop 4.88.1, arm64 images). The run fixed an image build that failed under pnpm 12 (`web/package.json` now pins pnpm). Not tested: x86_64, Linux hosts, and networks that cannot reach Docker Hub.
-- [ ] Decide the default branch and clone commands for the formal release. As of 2026-12-23, the bilingual pre-release remains on `codex/general-wiki`; merging into `main` is deferred.
+- [x] Default branch and clone commands for the formal release: merged into `main` (PR #4), with READMEs and getting-started guides pointing to `main`.
 
 ### Repository front page
 
 **About**
 
-- `A self-hosted AI knowledge wiki built from your documents, notes and papers: connected Markdown pages, a graph, answers with sources, and Git history. Works with OpenAI-compatible models.`
+- `Self-hosted AI knowledge wiki & governance workbench for engineering and research teams: connected Markdown pages, line-level source tracing, cross-doc conflict checks, and Git history.`
 
 **Topics**
 

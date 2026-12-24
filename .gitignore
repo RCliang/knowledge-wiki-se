@@ -15,3 +15,6 @@ web/dist/
 examples/demo_workspace/notify/
 examples/demo_workspace/runs/
 examples/demo_workspace/audit/
+.video_agent/
+.zcode/
+skills-lock.json

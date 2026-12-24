@@ -1,6 +1,6 @@
 # README 与开源推广改版方案
 
-2026-12-23 更新 · [双语预发布验收记录](BILINGUAL_ACCEPTANCE.md)汇总 R4 实测与限制。预发布入口保留在 `codex/general-wiki`，正式发布分支另行决定。
+2026-12-24 更新 · [双语预发布验收记录](BILINGUAL_ACCEPTANCE.md)汇总 R4 实测与限制。相关改动已通过 PR #4 合入默认分支 `main`，README 与入门指南已统一指向 `main`。
 
 ## 1. 改版目标
 

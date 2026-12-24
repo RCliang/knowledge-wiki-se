@@ -2,7 +2,7 @@
 
 [English](#english) · [中文](#功能清单)
 
-这份清单盘点 `codex/general-wiki` 分支当前的代码：哪些能力可以直接使用，哪些需要先连接模型或配置凭据，哪些仍在计划中。README 与两份入门指南的措辞都以它为准。
+这份清单盘点 `main` 分支当前的代码：哪些能力可以直接使用，哪些需要先连接模型或配置凭据，哪些仍在计划中。README 与两份入门指南的措辞都以它为准。
 
 状态图例 / Status key：
 
@@ -110,13 +110,13 @@
 
 | 分支 | 内容 |
 | --- | --- |
-| `codex/general-wiki` | 当前完整的通用化版本（领域配置、创建向导、双语工作台、两套示例）。预发布版的安装说明指向这里。 |
+| `main` | GitHub 默认分支，包含当前完整的通用化版本（领域配置、创建向导、双语工作台、两套示例、冲突审计与渠道集成）。安装说明默认指向这里。 |
+| `codex/general-wiki` | 通用化双语版本的历史开发分支，已通过 PR #4 合入 `main`。 |
 | `feat/team-daily-kb` | 已合入 PR #3（2026-12-20），缺少后续的创建向导与领域配置等更新。 |
-| `main` | GitHub 默认分支，尚未包含本次双语预发布更新。请按入门指南指定预发布分支。 |
 
 ## English
 
-This list is an inventory of the `codex/general-wiki` branch as the code stands today: what works as installed, what needs a model or credentials first, and what is still planned. The READMEs and the getting-started guides word their claims from it.
+This list is an inventory of the `main` branch as the code stands today: what works as installed, what needs a model or credentials first, and what is still planned. The READMEs and the getting-started guides word their claims from it.
 
 ### Creating a knowledge base
 
@@ -212,6 +212,6 @@ This list is an inventory of the `codex/general-wiki` branch as the code stands 
 
 | Branch | What it holds |
 | --- | --- |
-| `codex/general-wiki` | The complete general-purpose version (domain profiles, setup wizard, bilingual workbench, two samples). Pre-release install instructions point here. |
+| `main` | GitHub's default branch with the complete general-purpose version (domain profiles, setup wizard, bilingual workbench, two samples, conflict audit and channel integrations). Install instructions point here. |
+| `codex/general-wiki` | Historical development branch for the general-purpose bilingual release, merged into `main` in PR #4. |
 | `feat/team-daily-kb` | Includes PR #3 (2026-12-20). Later changes such as the setup wizard and domain profiles are missing. |
-| `main` | GitHub's default branch does not yet include this bilingual pre-release. Use the branch specified in the getting-started guide. |

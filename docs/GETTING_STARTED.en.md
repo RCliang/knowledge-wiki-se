@@ -33,7 +33,7 @@ Readers on the English UI who open Knowledge space under the built-in sample see
 ### Local run
 
 ```bash
-git clone -b codex/general-wiki https://github.com/RCliang/knowledge-wiki-se.git
+git clone https://github.com/RCliang/knowledge-wiki-se.git
 cd knowledge-wiki-se
 python -m pip install -r requirements.txt
 pnpm --dir web install --frozen-lockfile

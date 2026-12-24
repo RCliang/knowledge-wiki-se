@@ -1,107 +1,88 @@
+<div align="center">
+
 # knowledge-wiki-se
 
+**A self-hosted AI knowledge wiki and governance workbench for engineering and research teams — compile scattered docs into connected Markdown pages with line-level source tracing, cross-document conflict checks, and Git history.**
+
+[![CI](https://github.com/RCliang/knowledge-wiki-se/actions/workflows/ci.yml/badge.svg)](https://github.com/RCliang/knowledge-wiki-se/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
 [![OpenAI Compatible](https://img.shields.io/badge/LLM-vLLM%20%7C%20SGLang%20%7C%20Ollama-purple.svg)](docs/GETTING_STARTED.en.md#model-endpoints)
 
-**Build a self-hosted AI knowledge wiki from your documents, notes, and papers, with source citations, connections, and version history.**
+[Quick start](#quick-start) · [Build your own](#build-your-own-knowledge-base) · [Workbench tour](docs/WORKBENCH_TOUR.en.md) · [Docs](#documentation--roadmap) · [简体中文](README.zh-CN.md)
 
-Import your documents and get connected Markdown knowledge pages. Browse them by topic, follow every claim back to the original passage, and keep track of how the knowledge changes. Works with any OpenAI-compatible model endpoint; runs on your own machine.
+<img src="assets/banner.webp" alt="knowledge-wiki-se: build a self-hosted AI knowledge wiki from your documents, with source citations, connections and version history" width="100%">
 
-[Try the demo](#quick-start) · [Build a knowledge base](#build-your-own-knowledge-base) · [Docs](#documentation--roadmap) · [简体中文](README.zh-CN.md)
+</div>
 
-![The workbench on the pre-built reading-notes sample. The table of contents and search on the left, the entity page “the-starlit-practice” in the middle, the local graph, source documents and backlinks on the right.](assets/readme/hero.en.png)
+Turn PRDs, technical designs, Feishu spaces, and research papers into an auditable Markdown knowledge base. Inspect dependencies in a graph, catch conflicting specs before review, record team decisions that live Q&A respects immediately, and verify every claim against the original passage. Works with vLLM, SGLang, Ollama, or any OpenAI-compatible model endpoint on your own infrastructure.
+
+It builds on Anthropic's open-source [knowledge-wiki](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki). Python turns local files and Feishu documents into a Markdown wiki through a five-stage pipeline.
 
 ## Why a knowledge wiki
 
-| The problem | What the knowledge base does about it |
+| Team pain point | What the knowledge base does about it |
 | --- | --- |
-| More documents, harder to keep tidy | Entities and relations are extracted from the documents and turned into connected Markdown pages and one table of contents, not a pile of summaries. |
-| Connections between notes stay invisible | Every entity has its own page and a local graph; pages link to each other, and backlinks show what points where. |
-| An AI answer cannot be checked | Every conclusion in an answer carries the source document it came from. Click it to see the passage in the original. When the knowledge base holds no evidence, the answer says “Not in the wiki”. |
-| Documents change, and the knowledge has to follow | Document-level incremental builds, Git history, diffs and rollback. Statements that disagree across documents are listed, decided by the team, and the trail is kept. |
+| Specs disagree across documents | Run a draft through the conflict check before review to surface contradictions side by side. Record team decisions on published conflicts; live Q&A reads effective decisions immediately without a rebuild. |
+| An AI answer cannot be trusted blindly | Lexical retrieval plus a read-only agent verifies claims against local snapshots. Click any citation to view the original passage highlighted side by side; when evidence is missing, it explicitly answers “Not in the wiki”. |
+| System context gets lost in scattered files | Entities and relations are compiled into connected Markdown pages, one index, backlinks, and an interactive graph — not an opaque pile of vector chunks. |
+| Documents change every week | Incremental sync and document-level builds run asynchronously in an isolated `git worktree` with static checks so live Q&A stays uninterrupted. Every release is a Git commit with line diffs and rollback. |
 
-Compared with handing documents to a chat tool, what you get is a **Markdown knowledge base** you can read, edit and hand over for years: pages on disk, history in Git, sources that lead back to the original. Answer quality depends on the source documents, the build and the model you connect.
+Compared with dropping files into a chat box or a black-box vector store, your team gets a **Markdown knowledge asset** you can audit, review, and hand over for years: pages on disk, history in Git, a trail of team decisions, and citations that lead back to the original line. Answer quality depends on the source documents, the build, and the model you connect.
 
-## What you can build
+## Who it is built for
 
-Four built-in domains cover four kinds of material. The domain decides what structure the wiki is organized by; more types can be recommended from your documents later.
+Four versioned domain profiles ship out of the box, and the setup wizard can recommend new entity types and relations from your own sample documents with verbatim quotes as evidence.
 
-| For | The usual pain | Example questions |
+| Team / use case | The usual pain | Example questions |
 | --- | --- | --- |
-| Personal learning and reading (`personal`) | Bookmarks, notes and reviews are scattered; the connections are lost | Which documents discuss the same topic? How does the author's view differ from my notes? |
-| Researchers (`research`) | Findings, study conditions and data sources are hard to compare | Which methods do these studies use? Can the findings of these two studies be compared directly? |
-| Anyone managing general documents (`general`) | More documents, harder to organize; AI answers are hard to verify | Which documents discuss the same topic? Which conclusions still lack evidence? |
-| Working teams (`engineering`) | Documents disagree; earlier decisions are hard to trace | Which services does this system depend on? Which technical statements are still to be confirmed? |
+| Engineering & product teams (`engineering`) | PRDs, architecture docs, and API specs drift out of sync; past decisions are hard to trace | Which services does this system depend on? Where does this draft contradict current specs? |
+| Research & analysis groups (`research`) | Findings, study conditions, and data definitions across papers or reports are hard to compare | Which methods do these studies use? Can the findings of these two reports be compared directly? |
+| Operations & compliance docs (`general`) | Policies, due-diligence files, and deliverables pile up; standard RAG answers are hard to audit | Which documents govern the same rule? Which conclusions still lack source evidence? |
+| Deep-dive topic corpora (`personal`) | Long-term topic collections, interviews, and study notes lose their cross-references | Which sources examine the same concept? How do two authors' positions differ? |
 
-![The setup wizard's “Choose domain” step: the four built-in domains with their types and example questions.](assets/readme/setup-domain.en.png)
+<a id="features"></a>
+<a id="a-knowledge-structure-built-from-your-documents"></a>
+<a id="knowledge-that-follows-the-documents"></a>
 
-## Features
+## What you get
 
-### A knowledge structure built from your documents
+<img src="assets/features.webp" alt="What you get: a wiki built from your documents, answers you can check, and knowledge that keeps up" width="100%">
 
-The setup wizard takes four steps: connect a model, choose a domain, import documents, confirm the structure. Select a few documents and the model recommends entity types and relations, each with a verbatim quote as evidence. Recommendations only add to the preset, and every line can be edited or removed.
+<a id="team-audit-and-decisions"></a>
 
-![The wizard recommends types and relations from six reading documents and lists the document and quote behind each suggestion.](assets/readme/setup-discovery.en.png)
+### Catch conflicting specs before review & record team decisions
 
-Check the quotes, edit the suggestions and [preview the build](assets/readme/setup-structure.en.png) before publishing.
+Run a new draft against the published knowledge base to surface contradictions side by side with their original sources. Record the team's decision on any cross-document conflict — live Q&A respects effective decisions immediately without a rebuild.
 
-### A knowledge base you can browse
+![Pre-review draft conflict check: an optional API field in the draft compared side by side against the required field in the published technical design, alongside timeout disputes and aligned review decisions.](assets/readme/diff-audit.en.png)
 
-After publication you get connected Markdown pages. The **Knowledge space** is the entry point, with recommended reading and entity and type counts; under **Wiki & graph** you can search, filter by type, and open the local graph or the full graph.
+<a id="ai-answers-with-sources"></a>
 
-![The Knowledge space: recommended reading and counts.](assets/readme/knowledge-space.en.png)
+### Verify every AI claim against the original line
 
-![The full graph: the relation network around one entity.](assets/readme/wiki-graph.en.png)
+Read-only Q&A retrieves candidate passages first and checks them in local snapshots. Click any citation to open the source drawer with the wiki sentence and the original passage highlighted side by side, or get an explicit “Not in the wiki” when evidence is absent.
 
-### AI answers with sources
+![The source drawer: a wiki claim placed side by side with line 7 of the original document, with the matched passage highlighted.](assets/readme/source-trace.en.png)
 
-A question first retrieves candidate sentences by its wording; an agent then reads and checks them in local snapshots with three read-only tools. Click a source to open the drawer: the wiki sentence and the passage of the original document side by side. When a passage cannot be located, the drawer says so and highlights by keyword instead.
+<a id="a-knowledge-base-you-can-browse"></a>
 
-![A live model answer about the 15-minute practice session, with the book and interview listed as source documents.](assets/readme/grounded-qa.en.png)
+### Browse connected Markdown pages, backlinks & graphs
 
-![The source drawer: a wiki sentence next to line 7 of the original, the located passage highlighted.](assets/readme/source-trace.en.png)
+Every extracted entity and relation becomes a plain Markdown page under Git, complete with a table of contents, local and full-screen dependency graphs, backlinks, and line-level version diffs.
 
-### Knowledge that follows the documents
+![The workbench: table of contents and search on the left, an entity page in the center, and its local graph, source documents, and backlinks on the right.](assets/readme/hero.en.png)
 
-Change a document and run an incremental build: only what changed is processed. Each publication is a Git commit; under **Version history & diff** you can read the line-by-line difference and roll back.
-
-![The real incremental build's diff shows the April reading plan change from a 40-minute Sunday session to a 50-minute Saturday session.](assets/readme/version-diff.en.png)
-
-### Team audit and decisions
-
-A new PRD makes the order API's `idempotency_key` optional, while line 9 of the technical design requires it. Put the draft through the **document conflict check** and the two sentences sit side by side before the review, with their sources.
-
-![A sample check report. The draft on the left makes the key optional; the published design on the right requires it. Below it, the order-closing timeout dispute and a caching proposal that matches the review decision. The sample material is the built-in Chinese engineering set.](assets/readme/diff-audit.en.png)
-
-After a publication, **Conflicts & risks** lists the issues that span documents and what changed in this release. The two originals are compared side by side, and the team's decision, its grounds and its scope are recorded. Answers read the decisions in effect.
-
-![The order-closing timeout compared. Line 9 of the PRD says 30 minutes on the left; line 15 of the technical design configures 900 seconds on the right.](assets/readme/conflict-review.en.png)
-
-The full procedure is in the [audit and decision guide](docs/AUDIT_GUIDE.en.md).
-
-| Workbench page | What you do there |
-| --- | --- |
-| Knowledge space | Recommended entries, entity and type counts |
-| Domain & structure | The four-step setup wizard; change the domain of an existing knowledge base |
-| Wiki & graph | Search and jump to the matching line; see citations and the local graph |
-| Ask with sources | Ask and follow up, watch the retrieval, click a source to open and locate the original |
-| Sample wiki | Browse two pre-built samples without a model |
-| Conflicts & risks | Check a draft, see release changes, compare sources and record decisions |
-| Documents & builds | Upload or delete local files, preview Feishu changes, start an incremental build, cancel or resume a run |
-| Version history & diff | Read Git commits and line-by-line Markdown differences; roll back to a revision |
-| Settings & prompts | Edit the configuration, override prompts file by file, manage channels and notifications |
-
-Page addresses can be shared, for example `#/wiki/entities/order-service.md`, `#/demo/reading/_index.md`, `#/conflicts/preview`, `#/runs/<run_id>` and `#/history/<commit>`. Each reader picks the interface language at the bottom of the navigation. The choice is kept in the browser; a first visit follows the browser's language, and English is the fallback.
+See every screen — including the four-step setup wizard with verbatim evidence, full-screen graphs, version diffs, and side-by-side conflict resolution — in the [workbench tour](docs/WORKBENCH_TOUR.en.md).
 
 ## Quick start
 
-**Without a model you can**: browse two pre-built samples, search, open the graphs, trace sources, replay the sample conflict check and try a decision. Live Q&A, building and incremental updates need a model.
+**Without a model you can** browse two pre-built samples, search, open the graphs, trace sources, replay the sample conflict check and try a decision. Live Q&A, building and incremental updates need a model.
 
-Use the [bilingual pre-release branch](https://github.com/RCliang/knowledge-wiki-se/blob/codex/general-wiki/README.md) when sharing or downloading this version. GitHub's default branch `main` does not include these features yet.
+You need Docker, or Python 3.11+, Node.js 22.13+, pnpm and Git to run it locally.
 
 ```bash
-git clone -b codex/general-wiki https://github.com/RCliang/knowledge-wiki-se.git
+git clone https://github.com/RCliang/knowledge-wiki-se.git
 cd knowledge-wiki-se
 ```
 
@@ -114,7 +95,7 @@ docker compose up --build
 ```
 
 <details>
-<summary>Or run it locally (Python 3.11+, Node.js 22.13+, pnpm, Git)</summary>
+<summary>Or run it locally</summary>
 
 ```bash
 python -m pip install -r requirements.txt
@@ -146,34 +127,16 @@ Installation details, the three kinds of workspace and answers to common problem
 5. Confirm and build. Then open the Knowledge space, browse the graph, ask questions and open the sources.
 6. Change one document, run an incremental build and look at the difference in the version history.
 
-On the command line, set `profile: personal` (or `general`, `research`, `engineering`) with `profile_version: 1` and use the usual `preprocess`, `build` and `query` commands. To change the domain of an existing knowledge base, run `python -m kwiki -c config.yaml profile preview --profile research` and then `profile apply --preview-id <preview id>`.
-
-Step by step in the [getting-started guide](docs/GETTING_STARTED.en.md); every setting in the [configuration guide](docs/CONFIGURATION.en.md).
+Step by step in the [getting-started guide](docs/GETTING_STARTED.en.md), which also covers the [command line](docs/GETTING_STARTED.en.md#cli-workflow); every setting, including [choosing a domain](docs/CONFIGURATION.en.md#choosing-a-domain), is in the [configuration guide](docs/CONFIGURATION.en.md).
 
 ## How it works
-
-```mermaid
-flowchart LR
-    A["Documents: files, notes, papers, Feishu"] --> B["Import and batching"]
-    B --> C["Domain: four presets, or recommended from the documents"]
-    C --> D["Five-stage build: extract → resolve → analyze → organize"]
-    D --> E["Checks: type validation, static checks, publication preview"]
-    E --> F[("Markdown wiki under Git")]
-    F --> G["Browse, search, graph"]
-    F --> H["Answers with sources: web, Feishu, Slack, MCP"]
-    F --> I["Conflict audit, team decisions"]
-    A -. a document changes .-> B
-    F -. incremental build .-> D
-```
 
 - **Storage is an open format.** The wiki is a folder of Markdown files in the workspace, versioned with Git. Every fact carries a `[source: document | as-of: date]` citation that leads back to the original.
 - **Builds run apart.** A build runs asynchronously in its own `git worktree` and passes type validation and static checks before publication; live Q&A and browsing are not interrupted.
 - **Q&A is read-only.** The agent uses only `list_dir`, `read_file` and `grep_search` to read and verify in local snapshots, attaches the source document to every conclusion, and where sources conflict, presents both sides.
 - **Incremental means per document.** The corpus snapshot is compared to find added, modified and deleted documents; only those are built again, then the wiki is diffed.
 
-This project builds on Anthropic's open-source [knowledge-wiki](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki). Python turns local files and Feishu documents into a Markdown wiki through a five-stage pipeline, and connects to vLLM, SGLang, Ollama or any other OpenAI-compatible endpoint.
-
-![knowledge-wiki-se architecture](assets/architecture.png)
+The same flow as a diagram, and the architecture drawing, are at the end of the [workbench tour](docs/WORKBENCH_TOUR.en.md#two-views-of-the-pipeline).
 
 ## Integrations
 
@@ -192,6 +155,7 @@ Every entry point shares one Q&A core and one queue. DingTalk, WeCom, Discord, T
 | Guide | What it covers |
 | --- | --- |
 | [Getting started](docs/GETTING_STARTED.en.md) | Install, model, first build, Docker, troubleshooting |
+| [Workbench tour](docs/WORKBENCH_TOUR.en.md) | Every page of the workbench, with screenshots: wizard, graph, answers with sources, version diff, conflict review |
 | [Configuration](docs/CONFIGURATION.en.md) | Settings, domains, prompts, image transcription, retention |
 | [Audit and decisions](docs/AUDIT_GUIDE.en.md) | Draft check, decisions, permissions, backup |
 | [Integrations](docs/INTEGRATIONS.en.md) | MCP, Feishu, Slack, event notifications |
@@ -227,6 +191,9 @@ pnpm --dir web run build
 pnpm --dir web exec astryx doctor --built dist
 ```
 
+<details>
+<summary>Project layout</summary>
+
 ```text
 knowledge-wiki-se/
 ├── kwiki/                 # Python engine and FastAPI service
@@ -258,6 +225,8 @@ knowledge-wiki-se/
 ├── docs/                  # getting-started, configuration, audit and integration guides; design notes
 └── tests/                 # offline unit tests and end-to-end FakeLLM tests
 ```
+
+</details>
 
 ### Thanks and license
 

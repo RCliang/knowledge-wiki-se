@@ -47,7 +47,7 @@
 
 后端双语与原有流程回归 138 项通过，循环检测、工具和中断处理 14 项通过，索引及发布检查 33 项通过，构建取消、恢复与保留策略 4 项通过（部分测试范围重叠）。前端 101 项测试、TypeScript 类型检查、生产构建及 Astryx doctor（27 项通过、0 失败）均通过。构建仍有单个 JavaScript 包体积较大的提示。
 
-两条体验路径已在本地走通。真实模型在这个小样本上的循环修改、耗时、Token 消耗、原文引用和历史归因问题仍需关注。当前结果可以支撑预发布功能展示，质量与成本应继续按三领域评测方法测量。正式发布分支另行决定。
+两条体验路径已在本地走通。真实模型在这个小样本上的循环修改、耗时、Token 消耗、原文引用和历史归因问题仍需关注。当前结果可以支撑功能展示，质量与成本应继续按三领域评测方法测量。验收后该分支已通过 PR #4 合入默认分支 `main`。
 
 ## English
 
@@ -93,4 +93,4 @@ The update uploaded one edited document under its original name (`+0 ~1 -0`). Th
 
 138 backend tests covering bilingual and existing flows passed. A further 14 runner, tool and incomplete-task checks, 33 index and publication checks, and 4 cancellation, resume and retention tests passed (some coverage overlaps). All 101 front-end tests passed, along with TypeScript checking, the production build and Astryx doctor (27 passes, zero failures). The bundler still warns about a large JavaScript chunk.
 
-Both user paths completed locally. The observed loops, substantial token use, inaccurate citations and historical attribution errors are recorded for evaluation. This check supports a functional pre-release demonstration. Quality and cost across domains still need evaluation, and the formal release branch is to be decided separately.
+Both user paths completed locally. The observed loops, substantial token use, inaccurate citations and historical attribution errors are recorded for evaluation. This check supports a functional demonstration. Quality and cost across domains still need evaluation. Following this check, the branch was merged into `main` in PR #4.

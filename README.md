@@ -11,9 +11,9 @@
 
 [Quick start](#quick-start) · [Build your own](#build-your-own-knowledge-base) · [Workbench tour](docs/WORKBENCH_TOUR.en.md) · [Docs](#documentation--roadmap) · [简体中文](README.zh-CN.md)
 
-**[Download the English demo (50s, MP4)](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-en.mp4)** · My draft says 45 minutes. The review says 60. Follow the citation to line 7 and correct the draft.
+**50-second demo · Did I misquote the review?** My draft says 45 minutes. Follow the citation to line 7 to see why I changed it to 60.
 
-[中文演示 · 研发文档冲突与裁决 (50s, MP4)](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-zh.mp4)
+https://github.com/user-attachments/assets/d739974a-2d65-4669-8685-a0bf0cd192b5
 
 <img src="assets/banner.webp" alt="knowledge-wiki-se: build a self-hosted AI knowledge wiki from your documents, with source citations, connections and version history" width="100%">
 

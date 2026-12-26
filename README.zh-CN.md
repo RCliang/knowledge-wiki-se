@@ -11,9 +11,9 @@
 
 [体验 Demo](#快速开始) · [创建知识库](#创建自己的知识库) · [文档](#文档与路线图) · [English](README.md)
 
-**[下载 50 秒演示视频（MP4）](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-zh.mp4)** · 需求写 30 分钟，技术方案写 900 秒。用内置示例核对原文、记录裁决，跟着[快速开始](#快速开始)即可复现。
+**50 秒演示 · 下单 18 分钟后，还能付款吗？** 需求写 30 分钟，技术方案写 900 秒。看看如何并排核对原文、记录团队裁决。
 
-[英文演示 · 读书笔记溯源与草稿纠错（50 秒，MP4）](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-en.mp4)
+https://github.com/user-attachments/assets/935476ac-e78c-4f33-978c-a3c8508da644
 
 ![工作台：一份研发资料的示例知识库。左侧是目录与检索，中间是实体页「订单服务」，右侧是局部关系图、引用源文档与反向链接。](assets/readme/hero.png)
 

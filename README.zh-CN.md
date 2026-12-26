@@ -13,6 +13,8 @@
 
 **[下载 50 秒演示视频（MP4）](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-zh.mp4)** · 需求写 30 分钟，技术方案写 900 秒。用内置示例核对原文、记录裁决，跟着[快速开始](#快速开始)即可复现。
 
+[英文演示 · 读书笔记溯源与草稿纠错（50 秒，MP4）](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-en.mp4)
+
 ![工作台：一份研发资料的示例知识库。左侧是目录与检索，中间是实体页「订单服务」，右侧是局部关系图、引用源文档与反向链接。](assets/readme/hero.png)
 
 ## 为什么使用

@@ -11,7 +11,9 @@
 
 [Quick start](#quick-start) · [Build your own](#build-your-own-knowledge-base) · [Workbench tour](docs/WORKBENCH_TOUR.en.md) · [Docs](#documentation--roadmap) · [简体中文](README.zh-CN.md)
 
-**[Download the 50-second demo](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-zh.mp4)** · Compare a 30-minute timeout with a 900-second setting and record the team's decision. MP4 · Chinese captions.
+**[Download the English demo (50s, MP4)](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-en.mp4)** · My draft says 45 minutes. The review says 60. Follow the citation to line 7 and correct the draft.
+
+[中文演示 · 研发文档冲突与裁决 (50s, MP4)](https://github.com/RCliang/knowledge-wiki-se/releases/download/v0.1.0/knowledge-wiki-se-demo-zh.mp4)
 
 <img src="assets/banner.webp" alt="knowledge-wiki-se: build a self-hosted AI knowledge wiki from your documents, with source citations, connections and version history" width="100%">
 

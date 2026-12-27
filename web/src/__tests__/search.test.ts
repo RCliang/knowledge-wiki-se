@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { SearchHit } from '../api';
-import { groupHits, isBlockOf, markTerms, plainLine, termsOf } from '../search';
+import type { RuleRef, SearchHit } from '../api';
+import { groupHits, isBlockOf, markTerms, plainLine, rulesAt, termsOf } from '../search';
 
 const hit = (path: string, line: number, text = `line ${line}`): SearchHit => ({ path, line, text });
 
@@ -10,6 +10,26 @@ describe('search hits page by page', () => {
     expect(groups.map((group) => group.path)).toEqual(['a.md', 'b.md', 'c.md']);
     expect(groups[0].hits.map((each) => each.line)).toEqual([4, 2]); // as they came
     expect(groupHits([])).toEqual([]);
+  });
+
+  it('carries each page the rule references that stand among its lines, and none from elsewhere', () => {
+    const refs: RuleRef[] = [
+      { path: 'a.md', line: 2, issue_ids: ['one'] }, { path: 'z.md', line: 7, issue_ids: ['elsewhere'] },
+      { path: 'b.md', line: 1, issue_ids: ['two', 'three'] },
+    ];
+    const groups = groupHits([hit('b.md', 1), hit('a.md', 4), hit('a.md', 2)], refs);
+    expect(groups.map((group) => group.ruleRefs)).toEqual([[{ path: 'a.md', line: 2, issue_ids: ['one'] }],
+      [{ path: 'b.md', line: 1, issue_ids: ['two', 'three'] }]]);
+    // the issues are the service's, in its order
+    expect(rulesAt(groups[0], 2)).toEqual(['one']);
+    expect(rulesAt(groups[0], 4)).toEqual([]); // a hit where no rule stands
+    expect(rulesAt(groups[1], 1)).toEqual(['two', 'three']);
+  });
+
+  it('has no rule references to carry when the service sent none', () => {
+    const [group] = groupHits([hit('a.md', 1)]);
+    expect(group.ruleRefs).toEqual([]);
+    expect(rulesAt(group, 1)).toEqual([]);
   });
 });
 

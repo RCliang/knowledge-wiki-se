@@ -196,6 +196,10 @@ export default function App() {
     [go],
   );
   const wikiChanged = useCallback(() => setWikiVersion((version) => version + 1), []);
+  // The ways from a page's rule summary into the conflicts page, by the routes it already has: the
+  // record of one issue's decisions, and the pre-review check of a new document.
+  const openIssue = useCallback((issueId: string) => go({ tab: 'conflicts', param: `all/live/${issueId}` }), [go]);
+  const checkDocument = useCallback(() => go({ tab: 'conflicts', param: 'preview' }), [go]);
   const landed = useRef(false);
   useEffect(() => {
     let disposed = false;
@@ -357,10 +361,13 @@ export default function App() {
             onOpenSource={setActiveSource}
             onGoToBuilds={() => selectTab('runs')}
             wikiVersion={wikiVersion}
+            onOpenIssue={openIssue}
+            onCheckDocument={checkDocument}
           />
         )}
         {opened.has('query') && (
-          <QueryPage isHidden={tab !== 'query'} onJumpToSlug={jumpToSlug} onOpenSource={setActiveSource} />
+          <QueryPage isHidden={tab !== 'query'} onJumpToSlug={jumpToSlug} onJumpToPath={selectWikiPath}
+            onOpenSource={setActiveSource} wikiVersion={wikiVersion} />
         )}
         {opened.has('conflicts') && (
           <ConflictsPage
@@ -370,6 +377,7 @@ export default function App() {
             onJumpToPath={selectWikiPath}
             onJumpToSlug={jumpToSlug}
             onOpenSource={setActiveSource}
+            onDecided={wikiChanged}
           />
         )}
         {opened.has('runs') && (

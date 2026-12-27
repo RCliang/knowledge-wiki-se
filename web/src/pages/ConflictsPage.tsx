@@ -17,17 +17,20 @@ import { WikiMarkdown } from '../components/WikiMarkdown';
 import { IssueReview, summary } from '../components/IssueReview';
 import { AuditPreview } from '../components/AuditPreview';
 
-const changes: Change[] = ['added', 'changed', 'returned', 'removed', 'missing'];
+const changes: Change[] = ['added', 'changed', 'returned', 'removed', 'missing', 'index_migrated'];
 const statuses: Status[] = ['open', 'acknowledged', 'resolved'];
 const current = (item: Issue) => item.change !== 'removed' && item.change !== 'missing';
 
-export function ConflictsPage({isHidden, selection, select, onJumpToPath, onJumpToSlug, onOpenSource}: {
+export function ConflictsPage({isHidden, selection, select, onJumpToPath, onJumpToSlug, onOpenSource, onDecided}: {
   isHidden: boolean;
   selection?: string;
   select: (selection?: string) => void;
   onJumpToPath: (path: string) => void;
   onJumpToSlug: (slug: string) => void;
   onOpenSource: (source: SourceRef) => void;
+  /** Called once a decision is saved: what the open pages and the search on show say of the rules
+   * is then read again, here and in the other pages of this app. */
+  onDecided?: () => void;
 }) {
   const { t, describeError } = useI18n();
   const [mode, revision, id] = (selection || 'all').split('/');
@@ -90,10 +93,11 @@ export function ConflictsPage({isHidden, selection, select, onJumpToPath, onJump
       <VStack gap={4} maxWidth={1180}>
         {error && <Banner status="error" title={t('common.state.loadFailed')} description={error} />}
         {!data && !error && <Spinner label={t('conflicts.list.loading')} />}
-        {data && (mode === 'preview' ? <AuditPreview data={data} /> : <>
+        {data && (mode === 'preview' ? <AuditPreview data={data} onOpenIssue={(issueId) => select('all/live/' + issueId)} /> : <>
           {data.historical && <Banner status="info" title={t('conflicts.list.historicalTitle', {revision: data.revision.slice(4, 14)})}
             description={t('conflicts.list.historicalNote')} />}
-          {id ? detail ? <IssueReview key={id + ':' + detail.seq} data={data} item={detail} reload={reload} jump={onJumpToPath} />
+          {id ? detail ? <IssueReview key={id + ':' + detail.seq} data={data} item={detail} reload={reload} jump={onJumpToPath}
+            onDecided={onDecided} />
             : <Banner status="warning" title={t('conflicts.list.issueMissing')} /> : <>
             {data.demo && <Banner status="info" title={t('conflicts.list.demoNote')} />}
             <VStack gap={2}>
@@ -106,7 +110,7 @@ export function ConflictsPage({isHidden, selection, select, onJumpToPath, onJump
                 + (!data.historical ? t('common.misc.pairSeparator') + t('common.count.references', {n: data.count}) : '')}</Text>
               <HStack gap={2} wrap="wrap">
                 <Button label={t('conflicts.list.allCurrent')} variant={mode === 'all' ? 'primary' : 'secondary'} onClick={() => select(address('all'))} />
-                {changes.map(key => <Button key={key} label={changeName(key) + ' ' + data.summary[key]}
+                {changes.map(key => <Button key={key} label={changeName(key) + ' ' + (data.summary[key] ?? 0)}
                   variant={mode === key ? 'primary' : 'secondary'} onClick={() => select(address(key))} />)}
               </HStack>
             </VStack>

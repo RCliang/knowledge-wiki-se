@@ -20,7 +20,7 @@ export const integrations: TranslationOf<typeof zhIntegrations> = {
     default: 'Not set',
   },
   mcp: {
-    intro: 'The knowledge base serves MCP tools ({endpoint}) for bots, agents and workflows to call. A read-only token can ask questions and read; an operate token can also build and sync. Neither grants channel management.',
+    intro: 'The knowledge base serves MCP tools ({endpoint}) for bots, agents and workflows to call. A read-only token can ask questions and read, and can check a rule’s team stance directly with get_rule_context (no model); an operate token can also build and sync. Neither grants channel management.',
     readTokenSource: 'Read-only token: {source}',
     operateTokenSource: 'Operate token: {source}',
     publicUrlSource: 'public_url: {source}',
@@ -45,6 +45,7 @@ export const integrations: TranslationOf<typeof zhIntegrations> = {
     exampleCursor: 'Cursor · .cursor/mcp.json',
     exampleClaude: 'Claude Code',
     examplePython: 'Python',
+    exampleRule: 'Python · look up one rule (no model)',
     standing: {
       both: 'Read-only + operate tokens',
       readOnly: 'Read-only token only',

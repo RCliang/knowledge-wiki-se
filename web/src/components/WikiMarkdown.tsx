@@ -16,10 +16,18 @@ import { useI18n } from '../i18n';
 const FRONTMATTER_RE = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 const INLINE_TOKEN_RE = /(\[\[[^\]|#]+(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]|\[source:\s*[^\]|]+(?:\|\s*as-of:\s*[^\]]+)?\])/g;
 
-/** A line of the page's markdown, to be set off from the rest: where a search hit points. */
+/** A line of the page's markdown, to be set off from the rest: where a search hit points. The issues
+ * a hit found standing at that line, when any, open by default in the rule summary. */
 export interface PageFocus {
   line: number;
   text: string;
+  issueIds?: string[];
+}
+
+/** A line of the page's markdown where an issue stands, and the issues standing there. */
+export interface RuleLine {
+  line: number;
+  issueIds: string[];
 }
 
 /** Whether the table row being drawn is the one a hit points at; its cells cannot tell on their own. */
@@ -124,18 +132,14 @@ function transformChildren(
   return children;
 }
 
-function extractPlainText(node: ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(extractPlainText).join('');
-  return '';
-}
-
 export function WikiMarkdown({
   markdown,
   sources = [],
   focus = null,
   onSelectSlug,
   onSelectSource,
+  ruleLines = [],
+  onLocateRule,
 }: {
   markdown: string;
   sources?: SourceRef[];
@@ -143,6 +147,11 @@ export function WikiMarkdown({
   focus?: PageFocus | null;
   onSelectSlug?: (slug: string) => void;
   onSelectSource?: (source: SourceRef) => void;
+  /** Where the page's issues stand, by the line of the markdown: a conflict line that is one of
+   * their places is marked as the original record and offers the way to its rule in the summary.
+   * A line that cannot be found as drawn binds nothing — the summary stands at the page alone. */
+  ruleLines?: RuleLine[];
+  onLocateRule?: (issueId: string) => void;
 }) {
   const { t } = useI18n();
   const pairSeparator = t('common.misc.pairSeparator');
@@ -150,6 +159,38 @@ export function WikiMarkdown({
   const clean = stripFrontmatter(markdown);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const hit = (node: ReactNode) => focus !== null && isBlockOf(sentenceText(node), focus.text);
+  const lines = markdown.split('\n');
+  const recordLabel = t('wiki.rule.originalRecord');
+  const rulesIn = (block: string): string[] => {
+    if (!onLocateRule || !block.includes('CONFLICT:') || !ruleLines.length) return [];
+    const found: string[] = [];
+    for (const { line, issueIds } of ruleLines) {
+      const text = lines[line - 1];
+      if (text?.includes('CONFLICT:') && isBlockOf(block, text)) found.push(...issueIds);
+    }
+    return [...new Set(found)];
+  };
+  // A conflict line stays as it was written, said to be the record, with the way up to its rule.
+  const conflict = (block: string, drawn: ReactNode) => {
+    const ids = rulesIn(block);
+    return (
+      <VStack gap={1}>
+        {ids.length > 0 && (
+          <Text type="label" size="sm" color="secondary">
+            {recordLabel}
+          </Text>
+        )}
+        <Banner
+          status="warning"
+          title={conflictTitle}
+          description={drawn}
+          endContent={ids.length > 0 ? (
+            <Button size="sm" variant="secondary" label={t('wiki.rule.toSummary')} onClick={() => onLocateRule?.(ids[0])} />
+          ) : undefined}
+        />
+      </VStack>
+    );
+  };
 
   useEffect(() => {
     if (focus === null) return;
@@ -185,17 +226,12 @@ export function WikiMarkdown({
             </Marked>
           ),
           p: ({ children }) => {
-            const plain = extractPlainText(children);
             const cite = (node: ReactNode) =>
               transformChildren(node, sources, sentenceText(node), pairSeparator, onSelectSlug, onSelectSource);
             return (
               <Marked isMarked={hit(children)}>
-                {plain.includes('CONFLICT:') ? (
-                  <Banner
-                    status="warning"
-                    title={conflictTitle}
-                    description={cite(children)}
-                  />
+                {sentenceText(children).includes('CONFLICT:') ? (
+                  conflict(sentenceText(children), cite(children))
                 ) : (
                   <Text as="p" display="block">
                     {cite(children)}
@@ -215,17 +251,12 @@ export function WikiMarkdown({
             </VStack>
           ),
           li: ({ children }) => {
-            const plain = extractPlainText(children);
             const cite = (node: ReactNode) =>
               transformChildren(node, sources, sentenceText(node), pairSeparator, onSelectSlug, onSelectSource);
             return (
               <Marked isMarked={hit(children)}>
-                {plain.includes('CONFLICT:') ? (
-                  <Banner
-                    status="warning"
-                    title={conflictTitle}
-                    description={cite(children)}
-                  />
+                {sentenceText(children).includes('CONFLICT:') ? (
+                  conflict(sentenceText(children), cite(children))
                 ) : (
                   <Text as="p" display="block">
                     • {cite(children)}

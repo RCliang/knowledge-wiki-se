@@ -17,7 +17,7 @@ export const integrations = {
     default: '未设置',
   },
   mcp: {
-    intro: '知识库作为 MCP 工具（{endpoint}）供机器人、智能体与工作流调用。只读令牌可提问与阅读；运维令牌还可构建与同步。两者均不授予渠道管理权。',
+    intro: '知识库作为 MCP 工具（{endpoint}）供机器人、智能体与工作流调用。只读令牌可提问与阅读，也可用 get_rule_context 直接核对一条规则的团队口径（不调用模型）；运维令牌还可构建与同步。两者均不授予渠道管理权。',
     readTokenSource: '只读令牌：{source}',
     operateTokenSource: '运维令牌：{source}',
     publicUrlSource: 'public_url：{source}',
@@ -42,6 +42,7 @@ export const integrations = {
     exampleCursor: 'Cursor · .cursor/mcp.json',
     exampleClaude: 'Claude Code',
     examplePython: 'Python',
+    exampleRule: 'Python · 查一条规则（不调用模型）',
     standing: {
       both: '只读 + 运维令牌',
       readOnly: '仅只读令牌',

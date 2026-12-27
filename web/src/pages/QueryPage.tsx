@@ -26,12 +26,13 @@ import {
   ClipboardDocumentIcon,
   ArrowPathIcon,
 } from '@heroicons/react/24/outline';
-import { api, type IntegrationsSummaryEntry, type SourceRef, type StreamEvent } from '../api';
+import { api, type AnswerBasis, type CarriedIssue, type EvidenceStatus, type IntegrationsSummaryEntry, type ReadingSnapshot, type SourceRef, type StreamEvent } from '../api';
 import { channelName, shownState } from '../integrations';
 import { WikiMarkdown } from '../components/WikiMarkdown';
 import { citationQuote } from '../locate';
 import { useI18n } from '../i18n';
 import { currentLocale, translate, type Locale } from '../i18n/core';
+import { decisionLine, movedSince, slimBasis, stanceOf, titleOf } from '../rules';
 
 const KEPT_TURNS = 20; // turns kept on the page and in the browser
 const HISTORY_TURNS = 5; // earlier turns a follow-up question is sent with
@@ -62,6 +63,8 @@ interface QATurn {
   answer: string;
   sources: SourceRef[];
   outlinks: string[];
+  /** The wiki pages the answer names, by path: where its related issues are looked for. */
+  pages: string[];
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -73,8 +76,28 @@ interface QATurn {
   error?: string;
   /** While queued: how many questions are waiting ahead of this one. */
   ahead?: number;
+  /** What the answer was said from, as its final event carried it: the version, and the issues on
+   * the pages the answer names, as they stood when it was generated. Kept in the browser as a
+   * summary alone. */
+  basis?: AnswerBasis;
   /** The agent's steps. Bulky, and over once the answer is in: never kept in the browser. */
   traces: TraceStep[];
+}
+
+/** What the final event of an answer says it was said from; only what the event carries. */
+function basisOf(event: StreamEvent): AnswerBasis {
+  const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
+  const list = (value: unknown) => (Array.isArray(value) ? (value as CarriedIssue[]) : undefined);
+  return {
+    snapshot: (event.snapshot as ReadingSnapshot | undefined) ?? undefined,
+    conflicts: list(event.conflicts),
+    decisions: list(event.decisions),
+    knowledge_revision: text(event.knowledge_revision),
+    build_run_id: text(event.build_run_id),
+    decision_version: text(event.decision_version),
+    verification_status: (event.verification_status as EvidenceStatus | undefined) ?? undefined,
+    unanswered: typeof event.unanswered === 'boolean' ? event.unanswered : undefined,
+  };
 }
 
 function storageKey(text: string): string {
@@ -103,7 +126,10 @@ function loadTurns(key: string, locale: Locale = currentLocale()): QATurn[] {
 
 function saveTurns(key: string, turns: QATurn[]): void {
   try {
-    localStorage.setItem(key, JSON.stringify(turns.map(({ traces, ...turn }) => turn)));
+    // The steps are not kept; of the basis, only the summary and the pointers — never a passage of
+    // a source, a token, or the record of how an issue came to be decided.
+    localStorage.setItem(key, JSON.stringify(turns.map(({ traces, basis, ...turn }) => (
+      { ...turn, ...(basis ? { basis: slimBasis(basis) } : {}) }))));
   } catch {
     // Storage is full or unavailable: the conversation then lasts this visit.
   }
@@ -117,15 +143,92 @@ function scrollerOf(element: HTMLElement): HTMLElement | null {
   return null;
 }
 
+/** The basis of one answer, as its event carried it: whether the model answered, the version it was
+ * said from and how the evidence stood over the whole library, and — apart from that — how each
+ * issue it named stands. Shown separately, because they say different things. An answer from before
+ * the basis was kept says so; it is never read as free of conflict. */
+function AnswerBasis({ basis, pages, sources, stance, onJumpToPath }: {
+  basis: AnswerBasis | undefined;
+  /** The wiki pages the answer names, as paths. */
+  pages: string[];
+  sources: SourceRef[];
+  stance: ReturnType<typeof stanceOf>;
+  onJumpToPath?: (path: string) => void;
+}) {
+  const { t } = useI18n();
+  const snapshot = basis?.snapshot;
+  const issues = (title: string, named: CarriedIssue[] | undefined, settled: boolean) => (
+    <VStack gap={1}>
+      <Text type="label" size="sm" color="secondary">
+        {`${title}${t('common.misc.pairSeparator')}${named?.length ?? 0}`}
+      </Text>
+      {!named?.length ? (
+        <Text size="sm" color="secondary">{t('common.misc.none')}</Text>
+      ) : (
+        named.map((issue) => (
+          <VStack key={issue.issue_id} gap={0.5}>
+            <HStack gap={2} wrap="wrap" vAlign="center">
+              <Text size="sm" weight="semibold">{titleOf(issue) || issue.issue_id.slice(0, 8)}</Text>
+              <Text type="label" size="sm">
+                {t(issue.stale ? 'wiki.rule.status.review' : issue.status === 'resolved' ? 'wiki.rule.status.resolved'
+                  : issue.status === 'acknowledged' ? 'wiki.rule.status.acknowledged' : 'wiki.rule.status.open')}
+              </Text>
+            </HStack>
+            {settled && issue.current_decision && (
+              <Text size="sm">{decisionLine(issue.current_decision, t('wiki.rule.scopeUnspecified'))}</Text>
+            )}
+            {issue.paths?.[0] && onJumpToPath && (
+              <HStack>
+                <Button size="sm" variant="ghost" label={issue.paths[0]} onClick={() => onJumpToPath(issue.paths[0])} />
+              </HStack>
+            )}
+          </VStack>
+        ))
+      )}
+    </VStack>
+  );
+  return (
+    <VStack gap={3}>
+      <Text size="sm">
+        {t(stance === 'answered' ? 'query.basis.modelAnswered' : stance === 'unanswered' ? 'query.basis.modelUnanswered' : 'query.basis.modelFailed')}
+      </Text>
+      {snapshot ? (
+        <VStack gap={1}>
+          <Text type="label" size="sm" color="secondary">{t('query.basis.version')}</Text>
+          <Text size="sm">{t('query.basis.revision', { revision: snapshot.knowledge_revision.slice(0, 16) })}</Text>
+          <Text size="sm">{t('query.basis.decisionSeq', { n: snapshot.decision_seq })}</Text>
+          <Text size="sm">{t(`query.basis.verification.${snapshot.verification_status}`)}</Text>
+        </VStack>
+      ) : (
+        <Text size="sm" color="secondary">{t('query.basis.notRecorded')}</Text>
+      )}
+      <Text size="sm" color="secondary">{t('query.basis.coverage')}</Text>
+      {pages.length === 0 && <Text size="sm">{t('query.basis.noPages')}</Text>}
+      <Text type="label" size="sm" color="secondary">
+        {`${t('query.basis.citations')}${t('common.misc.pairSeparator')}${sources.length}`}
+      </Text>
+      {issues(t('query.basis.conflicts'), basis?.conflicts, false)}
+      {issues(t('query.basis.decisions'), basis?.decisions, true)}
+    </VStack>
+  );
+}
+
 export function QueryPage({
   isHidden = false,
   onJumpToSlug,
+  onJumpToPath,
   onOpenSource,
+  wikiVersion = 0,
 }: {
   /** The page stays mounted while another one is shown, so an answer in progress is not cut off. */
   isHidden?: boolean;
   onJumpToSlug: (slug: string) => void;
+  /** Opens a wiki page by its path: where an issue the answer names stands. */
+  onJumpToPath?: (path: string) => void;
   onOpenSource: (source: SourceRef) => void;
+  /** Changes whenever this app saw the wiki published or rolled back — or a decision saved. The
+   * answer on show is then compared with what stands now, and told of a change, never rewritten. */
+  wikiVersion?: number;
 }) {
   const showToast = useToast();
   const { t, locale, describeError } = useI18n();
@@ -205,6 +308,35 @@ export function QueryPage({
   const last = turns[turns.length - 1];
   const answering = !!last && IN_PROGRESS.includes(last.status);
 
+  // Whether what is published and decided now differs from what the latest answer was said from:
+  // asked when this app saw a change, and when the reader comes back to the page. The answer stays
+  // as it was, with the basis it was generated from; the reader is told they can ask again.
+  const [moved, setMoved] = useState(false);
+  const latestDone = useMemo(() => [...turns].reverse().find((turn) => turn.status === 'done'), [turns]);
+  useEffect(() => {
+    if (isHidden) return;
+    let active = true;
+    const check = async () => {
+      try {
+        const now = await api.getWikiRevision();
+        if (active) setMoved(movedSince(latestDone?.basis?.snapshot, now));
+      } catch {
+        // not told this time: nothing is said about a change
+      }
+    };
+    void check();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void check();
+    };
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [isHidden, wikiVersion, latestDone]);
+
   // Keep a growing answer in view while the reader is at its end, and jump to a question just asked.
   // A reader who scrolled up to read something earlier is left there.
   useEffect(() => {
@@ -228,7 +360,7 @@ export function QueryPage({
     follow.current = true;
     setInput('');
     const id = replacing ?? `${Date.now()}`;
-    const turn: QATurn = { id, question, status: 'streaming', answer: '', sources: [], outlinks: [], traces: [] };
+    const turn: QATurn = { id, question, status: 'streaming', answer: '', sources: [], outlinks: [], pages: [], traces: [] };
     setTurns((prev) =>
       replacing ? prev.map((t) => (t.id === replacing ? turn : t)) : [...prev.slice(1 - KEPT_TURNS), turn],
     );
@@ -285,9 +417,11 @@ export function QueryPage({
                 answer: String(event.text ?? ''),
                 sources: Array.isArray(event.sources) ? (event.sources as SourceRef[]) : [],
                 outlinks: Array.isArray(event.outlinks) ? (event.outlinks as string[]) : [],
+                pages: Array.isArray(event.pages) ? (event.pages as string[]) : [],
                 usage: (event.usage as QATurn['usage']) || undefined,
                 truncated: event.stop_reason === 'budget',
                 ahead: undefined,
+                basis: basisOf(event),
               }));
             }
           } else if (event.type === 'queued') {
@@ -541,6 +675,9 @@ export function QueryPage({
                         description={t('query.truncatedBody')}
                       />
                     )}
+                    {moved && latestDone?.id === turn.id && (
+                      <Banner status="info" title={t('query.basis.changed')} />
+                    )}
 
                     {turn.answer && (
                       <WikiMarkdown
@@ -549,6 +686,27 @@ export function QueryPage({
                         onSelectSlug={onJumpToSlug}
                         onSelectSource={(source) => onOpenSource(source)}
                       />
+                    )}
+
+                    {/* What the answer was said from, as it stood when it was generated: the version,
+                        whether the model answered, and the issues on the pages the answer names. */}
+                    {turn.status === 'done' && (
+                      <>
+                        <Divider />
+                        <Collapsible
+                          defaultIsOpen={false}
+                          trigger={
+                            <Text size="sm" color="secondary" weight="medium">
+                              {t('query.basis.title')}
+                            </Text>
+                          }
+                        >
+                          <Card variant="muted" padding={3}>
+                            <AnswerBasis basis={turn.basis} pages={turn.pages ?? []} sources={turn.sources}
+                              stance={stanceOf(turn.status, turn.answer, turn.basis?.unanswered)} onJumpToPath={onJumpToPath} />
+                          </Card>
+                        </Collapsible>
+                      </>
                     )}
 
                     {turn.status === 'done' && turn.sources.length > 0 && (

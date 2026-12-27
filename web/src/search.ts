@@ -1,18 +1,27 @@
-import type { SearchHit } from './api';
+import type { RuleRef, SearchHit } from './api';
 import { escapeRegExp } from './locate';
 
 export interface HitGroup {
   path: string;
   hits: SearchHit[];
+  /** The rule references among these hits: the lines that are a current issue's place, as the
+   * service named them. Absent from an older service or a static sample. */
+  ruleRefs: RuleRef[];
 }
 
-/** Search hits page by page, the pages with the most hits first. */
-export function groupHits(hits: SearchHit[]): HitGroup[] {
+/** Search hits page by page, the pages with the most hits first, each with the rule references that
+ * stand among its lines. */
+export function groupHits(hits: SearchHit[], ruleRefs: RuleRef[] = []): HitGroup[] {
   const groups = new Map<string, SearchHit[]>();
   for (const hit of hits) groups.set(hit.path, [...(groups.get(hit.path) ?? []), hit]);
   return [...groups.entries()]
-    .map(([path, pageHits]) => ({ path, hits: pageHits }))
+    .map(([path, pageHits]) => ({ path, hits: pageHits, ruleRefs: ruleRefs.filter((ref) => ref.path === path) }))
     .sort((a, b) => b.hits.length - a.hits.length || a.path.localeCompare(b.path));
+}
+
+/** The issues standing at a line of a group, when that line is one of their places. */
+export function rulesAt(group: HitGroup, line: number): string[] {
+  return group.ruleRefs.find((ref) => ref.line === line)?.issue_ids ?? [];
 }
 
 /** The words a search was made of: the service looks for lines that hold all of them. */

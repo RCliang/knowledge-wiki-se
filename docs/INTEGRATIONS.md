@@ -33,10 +33,11 @@ mcp_operate_token: "…"  # 还能发起构建和同步，和上面不能相同
 | :--- | :--- | :--- |
 | `ask_question` | 向知识库提一个问题，立刻返回问询号（`question_id`）；追问时把此前几轮放进 `history` | 只读 |
 | `get_answer` | 用问询号取回答；没答完时最多等 50 秒，也可以稍后再取 | 只读 |
-| `search_wiki` | 按关键词找页面和命中的行 | 只读 |
-| `read_wiki_page` | 读一页的正文、出处、冲突和裁决状态 | 只读 |
+| `search_wiki` | 按关键词找页面和命中的行；`rule_refs` 指出其中哪些命中的行是某条规则（冲突议题）所在的位置，`snapshot` 是这次读取依据的版本 | 只读 |
+| `read_wiki_page` | 读一页的正文、出处、冲突和裁决状态；`issues` 是这一页上的规则议题，各带当前有效的裁决 | 只读 |
 | `list_conflicts` | 去重议题、发布差异、裁决历史、原始冲突行和高优风险清单 | 只读 |
-| `get_wiki_status` | 有没有构建、当前版本、语料里还没进入知识库的变动、最近一次构建 | 只读 |
+| `get_rule_context` | 查一条规则的团队口径：有效的裁决、是否适用于所问范围、待复核原因、原文定位和版本快照。不调用模型，不写入任何东西 | 只读 |
+| `get_wiki_status` | 有没有构建、当前版本（`revision` 和最新裁决序号 `decision_seq`）、语料里还没进入知识库的变动、最近一次构建 | 只读 |
 | `list_runs`、`get_run` | 构建历史，一次构建的进度、失败原因和报告 | 只读 |
 | `start_build` | 发起构建；全量重建要同时传 `confirm_full=true` | 操作 |
 | `sync_feishu` | 预览或同步飞书文档，同步后接着增量构建 | 操作 |
@@ -44,10 +45,173 @@ mcp_operate_token: "…"  # 还能发起构建和同步，和上面不能相同
 **怎么表现的**：
 
 - 排队与网页、飞书机器人共用 `qa_concurrency`。
+- `search_wiki`、`read_wiki_page`、`list_conflicts`、`get_rule_context`、`get_wiki_status` 读知识库时不调用模型，也不写入任何东西，只读令牌就够。
+- 每次读取都带 `snapshot`：`knowledge_revision`（知识版本）、`decision_seq`（最新裁决序号）、`effective_decision_digest`（有效裁决的摘要）和 `verification_status`（全库证据核验状态）。两次读取的 `snapshot` 相同，依据就相同。只改裁决、不重建时 `revision` 不变而 `decision_seq` 递增，所以判断期间有没有变化要比较整个 `snapshot`，或者看 `get_wiki_status` 的 `decision_seq`。
 - 一次问答通常要几十秒到几分钟，而 MCP 客户端等一次调用常在 60 秒左右就超时，所以提问分两步：`ask_question` 立刻返回，`get_answer` 最多等 50 秒，没好就返回当前状态（排队中第几个，或者正在查），再取一次。回答在服务的内存里保留一小时，服务重启就没了。
 - `get_answer` 返回里的 `unanswered` 为 `true`，表示回答以「知识库中未收录」或 "Not in the wiki" 开头：知识库里没有这部分内容。
+- `get_answer` 的回答里也带同一个 `snapshot`，以及回答所引用页面上的议题（`conflicts`、`decisions`）和它们的原文定位（`source_details`）。这是回答生成时的依据，之后再取还是原来的，可以和直接读取到的 `snapshot` 比较。
 
-用官方 Python SDK（2.x）写的调用示例，和官方文档里带请求头的写法一致：
+### 核对一条规则：三次调用，不调用模型
+
+团队对一处口径冲突裁决之后，智能体不必问模型，三次调用就能拿到“团队口径是什么、对这次问题适不适用、依据在哪”：
+
+| 顺序 | 调用 | 从结果里取什么 |
+| :--- | :--- | :--- |
+| 1 | `search_wiki(query="order.close_timeout_sec")` | 命中的页面；`rule_refs` 是规则所在的那几行和它们的议题 ID；`snapshot` |
+| 2 | `read_wiki_page(path="entities/order-service.md")` | 核对议题 ID、议题原文、出现位置和来源。候选不止一条、分不清时请人来选 |
+| 3 | `get_rule_context(issue_id=<上一步确认的 ID>, scope="普通订单")` | `snapshot` 是否与前两步一致、`applicable_decision`、`review_reasons`、证据定位 |
+
+接法和下面的问答示例一样（官方 Python SDK 2.x）。令牌从环境变量读，不写进代码和日志：
+
+```python
+import asyncio
+import os
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+URL = "http://127.0.0.1:8080/mcp"
+TOKEN = os.environ["KW_MCP_TOKEN"]  # 只读令牌：从环境变量读，不写进代码和日志
+SCOPE = "普通订单"                  # 这次问题涉及的适用范围
+
+
+async def rule_of(client: Client, query: str, scope: str) -> None:
+    async def call(name: str, **arguments) -> dict:
+        result = await client.call_tool(name, arguments)
+        if result.is_error:  # 服务拒绝了这次调用，原因在正文里
+            raise RuntimeError(result.content[0].text)
+        return result.structured_content
+
+    # 1. 找到页面，以及命中的行里哪些是规则（冲突议题）所在的位置
+    found = await call("search_wiki", query=query)
+    if not found["rule_refs"]:
+        print("没有命中规则行：换个关键词再搜，或用 list_conflicts 看全部议题。")
+        return
+    path = found["rule_refs"][0]["path"]
+    # 2. 读这一页，确认是哪条议题；分不清时请人来选
+    page = await call("read_wiki_page", path=path)
+    ids = list(dict.fromkeys(i for ref in found["rule_refs"] if ref["path"] == path for i in ref["issue_ids"]))
+    if len(ids) != 1:
+        print(f"这一页上有 {len(ids)} 条候选议题，请人确认是哪一条：{ids}")
+        return
+    # 3. 查这条规则：不调用模型
+    rule = await call("get_rule_context", issue_id=ids[0], scope=scope)
+    if rule["snapshot"] != page["snapshot"]:
+        print("读取期间知识库或裁决变了：从第 1 步重新读。")
+        return
+    decided = rule["applicable_decision"]
+    if decided is None:  # 未裁决，或不适用于所问范围：两方口径并列，不替人下结论
+        print(f"暂不能给出唯一结论（{', '.join(rule['review_reasons'])}）：")
+        for source in rule["sources"]:
+            print(f"  {source['title']}：{source.get('quote') or source.get('value')}")
+        return
+    print(f"按「{decided['scope'] or '未注明范围'}」的团队规则，{rule['topic'][1]} 为 {decided['conclusion']}（{decided['reason']}）。")
+
+
+async def main() -> None:
+    async with httpx2.AsyncClient(
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        timeout=httpx2.Timeout(30.0, read=300.0),
+    ) as http_client:
+        transport = streamable_http_client(URL, http_client=http_client)
+        async with Client(transport) as client:
+            await rule_of(client, "order.close_timeout_sec", SCOPE)
+
+
+try:
+    asyncio.run(main())
+except Exception as exc:  # 令牌无效或缺失：服务回 401，SDK 把它包在异常组里
+    print(f"连不上服务，检查地址和 KW_MCP_TOKEN：{exc!r}")
+```
+
+结果有两种。
+
+**未裁决**：`current_decision` 和 `applicable_decision` 都是 `null`，`review_reasons` 里有 `unresolved`。智能体应把两方口径并列说出来，不替人挑一个。上面脚本此时打印：
+
+```text
+暂不能给出唯一结论（unresolved, evidence_pending）：
+  PRD_订单重构_v2.md：- 用户下单后若 **30 分钟** 内未完成支付，系统应自动关闭订单并释放库存。
+  订单服务架构设计_v2.md：- 延迟关单队列配置：`order.close_timeout_sec=900`（15 分钟自动关单）。
+```
+
+**已裁决**，且所问范围与裁决声明的一致：`scope_match` 为 `exact`，`applicable_decision` 与 `current_decision` 是同一条裁决。`get_rule_context` 的返回（略去 `text`、`change`、`seq`、`evidence_hash` 四个字段，其余照原样）：
+
+```json
+{
+  "issue_id": "38dd3cc9ac4735de2126d32a",
+  "topic": ["setting", "order.close_timeout_sec"],
+  "active": true,
+  "status": "resolved",
+  "stale": false,
+  "ambiguous": false,
+  "evidence_status": "pending",
+  "requested_scope": "普通订单",
+  "scope_match": "exact",
+  "review_reasons": ["evidence_pending"],
+  "current_decision": {
+    "seq": 1,
+    "conclusion": "30 分钟",
+    "reason": "采用产品需求",
+    "scope": "普通订单",
+    "actor": "reviewer",
+    "at": "2026-12-27T12:25:17.417997+00:00"
+  },
+  "applicable_decision": {
+    "seq": 1,
+    "conclusion": "30 分钟",
+    "reason": "采用产品需求",
+    "scope": "普通订单",
+    "actor": "reviewer",
+    "at": "2026-12-27T12:25:17.417997+00:00"
+  },
+  "occurrences": [
+    {"path": "entities/order-service.md", "line": 21},
+    {"path": "escalations.md", "line": 10}
+  ],
+  "sources": [
+    {
+      "doc_slug": "prd-order-v2",
+      "title": "PRD_订单重构_v2.md",
+      "quote": "- 用户下单后若 **30 分钟** 内未完成支付，系统应自动关闭订单并释放库存。",
+      "value": "30 分钟",
+      "source_line": 9,
+      "approximate": true
+    },
+    {
+      "doc_slug": "design-order-v2",
+      "title": "订单服务架构设计_v2.md",
+      "quote": "- 延迟关单队列配置：`order.close_timeout_sec=900`（15 分钟自动关单）。",
+      "value": "order.close_timeout_sec=900",
+      "source_line": 15,
+      "approximate": true
+    }
+  ],
+  "snapshot": {
+    "knowledge_revision": "files:10:1796993811068518058",
+    "decision_seq": 1,
+    "effective_decision_digest": "877c06656e15870c4c4e8b97",
+    "verification_status": "pending"
+  }
+}
+```
+
+据此可以说“按普通订单的团队规则，未支付 30 分钟后自动关单；下单后第 18 分钟尚未达到超时条件”。同时要说清两点：设计文档仍写着 900 秒；团队裁决不代表生产环境已同步，`verification_status` 或 `evidence_status` 不是 `standard` 时，生产环境是否同步没有证据。`approximate` 为 `true` 的来源，行号是审计按取值估算的，引用前对照原文复核。`occurrences` 里的 `line` 是 Wiki 行号，`source_line` 是原始资料的行号，不要混用。
+
+**会遇到的四种情况**：
+
+| 情况 | 看到什么 | 怎么处理 |
+| :--- | :--- | :--- |
+| 令牌无效或缺失 | HTTP 401；SDK 抛出异常（`ExceptionGroup`，里面是 `MCPError`） | 检查地址和 `KW_MCP_TOKEN`。令牌只能放在 `Authorization: Bearer` 请求头里 |
+| 议题不存在 | `result.is_error` 为真，正文是 `Error executing tool get_rule_context: no issue of that id is on record` | 议题 ID 从 `rule_refs`、`issues` 或 `list_conflicts` 里取。不是 24 位小写十六进制的 ID 同样是 `is_error` |
+| 范围不匹配 | `scope_match` 为 `mismatch`（没传 `scope` 时是 `unspecified`）；`current_decision` 仍是那条裁决，但 `applicable_decision` 为 `null`，`review_reasons` 里有 `scope_mismatch` | 不要把裁决说成对所问范围成立：说明裁决策明的范围，缺的范围请人确认 |
+| 版本变化 | 第 3 步的 `snapshot` 与前两步不同：重建后 `knowledge_revision` 变，只改裁决时 `decision_seq` 变 | 从第 1 步重新读 |
+
+**没有命中时**：`rule_refs` 为空只说明命中的行里没有规则，不代表知识库里没有这条规则。换个关键词再搜（配置项名、文档里的原词），或者用 `list_conflicts` 看全部议题。不要把第一条搜索片段当作规则。
+
+**什么时候才用 `ask_question`**：要把多个页面的内容综合成一段回答，或者需要自然语言解释时，再用 `ask_question` → `get_answer`。这条路径会调用模型，通常要几十秒；回答里带同样的 `snapshot`，可以和直接读取到的比较。
+
+用官方 Python SDK（2.x）写的问答示例，和官方文档里带请求头的写法一致：
 
 ```python
 import asyncio

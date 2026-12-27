@@ -105,6 +105,18 @@ export const conflicts: TranslationOf<typeof zhConflicts> = {
     sideADraft: 'A · Draft under review',
     sideBPublished: 'B · Published source',
     noSources: 'No source text to check against',
+    /** Comparing a draft with the decision in force: an issue the retrieval matched is a candidate
+     * only; the reviewer names the rule to compare against. */
+    ruleCompare: 'Compare with the decision in force',
+    ruleCandidate: 'Issue matched by retrieval (a candidate only)',
+    rulePick: 'Choose the rule to compare with',
+    rulePendingTitle: 'Association to be confirmed',
+    rulePendingBody: 'The retrieval matched no current issue, or more than one; choose which rule this passage is to be compared with.',
+    ruleCurrent: 'Current decision',
+    ruleUnsettled: 'No settled conclusion',
+    ruleDraft: 'Proposed change (draft)',
+    ruleNotInForce: 'The draft is not in force and does not replace the current rule.',
+    ruleBackToDecision: 'Back to the current decision',
   },
   history: {
     title: 'Decision history',

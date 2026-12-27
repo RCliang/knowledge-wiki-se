@@ -100,7 +100,8 @@ PRD 要求下单后 **30 分钟** 未支付才关单，技术方案的 `order.cl
 | `POST /api/audits/preview` | 传入 `{"text":"未支付订单 20 分钟后自动关单","retrieve_only":true}` 可仅检索证据；`replay: true` 回放示例。 |
 | `GET /api/demo/{sample}/audits/replay` | 回放某个示例（`engineering` 或 `reading`）自己的草稿，引文按该示例的原文现场定位；不依赖服务运行的知识库。 |
 | `POST /api/wiki/conflicts/{issue_id}/events` | 提交处理状态、结论和依据。服务端校验 `revision`、`evidence_hash` 和 `seq`，并发冲突返回 409。 |
+| `GET /api/wiki/rules/{issue_id}` | 查一条规则的团队口径，可带 `?scope=<适用范围>`：当前有效的裁决、是否适用于该范围、待复核原因、原文定位和版本 `snapshot`。不调用模型。 |
 
-MCP 的 `list_conflicts` 返回同一套议题、发布变化与裁决历史；`read_wiki_page` 带该页的冲突与状态；`ask_question` / `get_answer` 的回答带 `decision_version` 与 `verification_status`。
+MCP 的 `list_conflicts` 返回同一套议题、发布变化与裁决历史；`read_wiki_page` 带该页的冲突、状态和各议题当前有效的裁决；`get_rule_context` 对应上面的 `/api/wiki/rules/{issue_id}`（三次调用的写法见[集成指南](INTEGRATIONS.md#7-用-mcp-接入)）；`ask_question` / `get_answer` 的回答带 `decision_version`、`verification_status` 和同一个 `snapshot`。
 
 </details>

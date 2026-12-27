@@ -41,14 +41,22 @@ import {
 } from '../api';
 import { DEMO_SAMPLES, type DemoSample } from '../route';
 import { useI18n } from '../i18n';
-import { WikiMarkdown, type PageFocus } from '../components/WikiMarkdown';
+import { WikiMarkdown, type PageFocus, type RuleLine } from '../components/WikiMarkdown';
+import { RuleSummary } from '../components/RuleSummary';
 import { MiniGraph } from '../components/MiniGraph';
 import { citationQuote } from '../locate';
 import { FULL_GRAPH_MAX, findPages, hub, neighbourhood } from '../graph';
-import { groupHits, markTerms, termsOf } from '../search';
+import { groupHits, markTerms, rulesAt, termsOf } from '../search';
 
 /** Pages opened before keep what was loaded for them, the most recent this many. */
 const KEPT_PAGES = 60;
+
+/** A page as it was read, with the reading it belongs to: one whose reading is not the current one
+ * is kept for its body, but what it says of the rules is not shown as current. */
+interface PageRead {
+  data: WikiPageData;
+  reading: number;
+}
 
 function remember<K, V>(store: Map<K, V>, key: K, value: V): void {
   store.delete(key);
@@ -73,6 +81,8 @@ export function WikiPage({
   isDemo = false,
   sample,
   onOpenOtherSample,
+  onOpenIssue,
+  onCheckDocument,
 }: {
   /** Shown as hidden rather than unmounted when another page is open, so nothing here is lost. */
   isHidden?: boolean;
@@ -81,7 +91,7 @@ export function WikiPage({
   onSelectPath: (path: string, replace?: boolean) => void;
   onOpenSource: (source: SourceRef) => void;
   onGoToBuilds: () => void;
-  /** Changes whenever this app saw the wiki published or rolled back. */
+  /** Changes whenever this app saw the wiki published or rolled back — or a decision saved. */
   wikiVersion: number;
   library?: WikiLibrary;
   isDemo?: boolean;
@@ -89,6 +99,10 @@ export function WikiPage({
   sample?: DemoSample;
   /** Given when another pre-built sample can be opened in place of this one. */
   onOpenOtherSample?: (sample: DemoSample) => void;
+  /** Opens the record of an issue's decisions, by the route the conflicts page already has. */
+  onOpenIssue?: (issueId: string) => void;
+  /** Opens the pre-review check for a new document. */
+  onCheckDocument?: () => void;
 }) {
   const showToast = useToast();
   const { t, locale, describeError } = useI18n();
@@ -104,75 +118,139 @@ export function WikiPage({
     onOpenOtherSample && sample ? (DEMO_SAMPLES.find((one) => one !== sample) ?? null) : null;
   const [tree, setTree] = useState<WikiTree | null>(null);
   const [treeError, setTreeError] = useState<string | null>(null);
-  const [page, setPage] = useState<WikiPageData | null>(null);
+  const [page, setPage] = useState<PageRead | null>(null);
   // Every graph that arrives is kept in `cache`; the state only makes the page show it.
   const [, setGraph] = useState<WikiGraph | null>(null);
   const [graphPending, setGraphPending] = useState(true);
   const [failed, setFailed] = useState<{ path: string; message: string } | null>(null);
   // What was loaded for pages already opened, and for the graphs shown around them.
-  const cache = useRef({ pages: new Map<string, WikiPageData>(), graphs: new Map<string, WikiGraph>() });
+  const cache = useRef({ pages: new Map<string, PageRead>(), graphs: new Map<string, WikiGraph>() });
   const seenPage = useRef(false);
   const [entityFilter, setEntityFilter] = useState<string>('');
   const [showAllTypes, setShowAllTypes] = useState(false);
   const [hops, setHops] = useState<number>(1);
   const [focus, setFocus] = useState<(PageFocus & { path: string }) | null>(null);
+  // The issue whose rule the reader asked to see from within the page's body.
+  const [located, setLocated] = useState<string | null>(null);
+
+  // --- search ------------------------------------------------------------------------------------
+  const [searchQuery, setSearchQuery] = useState('');
+  const [search, setSearch] = useState<SearchState | null>(null);
+  const searchSerial = useRef(0);
+  const searchTimer = useRef<number | undefined>(undefined);
+
+  const runSearch = useCallback(async (text: string) => {
+    const query = text.trim();
+    const serial = ++searchSerial.current;
+    if (!query) {
+      setSearch(null);
+      return;
+    }
+    try {
+      const result = await library.searchWiki(query);
+      // A search that comes back after a newer one, or after the reader moved on, shows nothing.
+      if (serial === searchSerial.current) setSearch({ query, result });
+    } catch (err) {
+      if (serial === searchSerial.current) setSearch({ query, error: describeError(err) });
+    }
+  }, [describeError, library]);
+
+  // Searched as the reader types, after a short pause. Enter searches at once.
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      searchSerial.current += 1;
+      setSearch(null);
+      return;
+    }
+    searchTimer.current = window.setTimeout(() => runSearch(searchQuery), 250);
+    return () => window.clearTimeout(searchTimer.current);
+  }, [searchQuery, runSearch]);
 
   // --- the table of contents ---------------------------------------------------------------------
-  // The revision of what is on show, and the one being loaded for it meanwhile.
+  // The revision of what is on show, the newest decision's number beside it, and the revision
+  // being loaded for it meanwhile.
   const shownRevision = useRef<string | null>(null);
+  const shownSeq = useRef<number | null>(null);
   const loadingRevision = useRef<string | null>(null);
+  // Bumped whenever what a page shows must be read again: the wiki was published or rolled back, or
+  // a decision moved under it. A page read before the bump keeps its body but not its word on the rules.
+  const [reading, setReading] = useState(0);
+  const readAgain = useCallback(() => setReading((n) => n + 1), []);
+
   // Read on opening, on Refresh, and whenever the wiki turned out to have changed. What was loaded for
   // the wiki before is dropped only once the new table of contents is in: a read that fails leaves the
   // page as it was, and the page on show is then asked for again only by the new table of contents.
   const loadTree = useCallback(async () => {
     try {
-      const next = await library.getWikiTree();
+      const [next, standing] = await Promise.all([
+        library.getWikiTree(),
+        library.getWikiRevision().catch(() => null), // an older service, or none reached: the revision alone
+      ]);
       cache.current.pages.clear();
       cache.current.graphs.clear();
       setTreeError(null);
+      shownRevision.current = next.revision;
+      shownSeq.current = standing?.decision_seq ?? null;
+      loadingRevision.current = null;
       setTree(next);
+      readAgain();
     } catch (err) {
       setTreeError(describeError(err));
       loadingRevision.current = null; // let the next check ask for the tree again
     }
-  }, [describeError]);
+  }, [describeError, library, readAgain]);
 
   // Loaded once, and again on Refresh. It is also read again when the wiki turned out to have changed.
   useEffect(() => {
     loadTree();
   }, [loadTree]);
 
-  useEffect(() => {
-    shownRevision.current = tree?.revision ?? null;
-    loadingRevision.current = null;
-  }, [tree]);
-
   const checkRevision = useCallback(async () => {
     try {
-      const { revision } = await library.getWikiRevision();
+      const standing = await library.getWikiRevision();
       // Once per change: a second signal that arrives while the new wiki is still loading changes nothing.
-      if (shownRevision.current !== null && shownRevision.current !== revision && loadingRevision.current !== revision) {
-        loadingRevision.current = revision;
+      if (shownRevision.current !== null && shownRevision.current !== standing.revision && loadingRevision.current !== standing.revision) {
+        loadingRevision.current = standing.revision;
         loadTree();
+        return;
+      }
+      // The wiki is where it was, and a decision moved under it — saved here, or in another window:
+      // the pages are read again for what they say of the rules, and the search on show is made
+      // again. The contents are the contents still, and stay.
+      const seq = standing.decision_seq ?? null;
+      if (seq !== null && shownSeq.current !== null && seq !== shownSeq.current) {
+        shownSeq.current = seq;
+        cache.current.pages.clear();
+        readAgain();
+        runSearch(searchQuery);
       }
     } catch {
       // not told this time: the next check asks again
     }
-  }, [loadTree]);
+    // `runSearch` is the search's own and stable for the library; `t` is not listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadTree, library]);
 
-  // A build of this app published a new wiki, or a rollback replaced it.
+  // A build of this app published a new wiki, a rollback replaced it, or a decision was saved.
   const versionAtStart = useRef(wikiVersion);
   useEffect(() => {
     if (wikiVersion !== versionAtStart.current) checkRevision();
   }, [wikiVersion, checkRevision]);
 
-  // Back on this page, or back to the window: the wiki may have changed meanwhile, from the command
-  // line or on the Feishu schedule.
+  // Back on this page, or back to the window: the wiki — or a decision under it — may have changed
+  // meanwhile, from the command line, on the Feishu schedule, or in another window.
   useEffect(() => {
     if (isHidden) return;
     checkRevision();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') checkRevision();
+    };
     window.addEventListener('focus', checkRevision);
-    return () => window.removeEventListener('focus', checkRevision);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('focus', checkRevision);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [isHidden, checkRevision]);
 
   const allPages = useMemo(() => (tree ? tree.groups.flatMap((g) => g.pages) : []), [tree]);
@@ -184,15 +262,19 @@ export function WikiPage({
     if (!tree || !known) return;
     let cancelled = false;
     const now = cache.current;
-    if (!now.pages.has(selectedPath)) {
+    // A page is read when nothing is kept for it, or when what is kept belongs to a reading before
+    // the current one. The request that is on its way when the reading moves is let go of: a late
+    // answer from before never takes the place of what is read now.
+    if (now.pages.get(selectedPath)?.reading !== reading) {
       setFailed(null);
       library
         .getWikiPage(selectedPath)
         .then((data) => {
           if (cancelled) return;
-          remember(now.pages, selectedPath, data);
+          const read = { data, reading };
+          remember(now.pages, selectedPath, read);
           seenPage.current = true;
-          setPage(data);
+          setPage(read);
         })
         .catch((err: Error) => {
           if (!cancelled) setFailed({ path: selectedPath, message: describeError(err) });
@@ -217,7 +299,7 @@ export function WikiPage({
     return () => {
       cancelled = true;
     };
-  }, [tree, known, selectedPath, hops]);
+  }, [tree, known, selectedPath, hops, reading, library, describeError]);
 
   // The page is gone, from a link that predates a rebuild or an address saved earlier: the first page
   // is opened in its place, without adding to the browser's history. It waits until this page is the
@@ -232,11 +314,37 @@ export function WikiPage({
   }, [isHidden, tree, paths, known, selectedPath, onSelectPath, t]);
 
   const cachedPage = known ? cache.current.pages.get(selectedPath) : undefined;
-  const shown = cachedPage ?? page;
+  const read = cachedPage ?? page;
+  const shown = read?.data;
+  // Whether what is kept for the page on show was read for the reading now on show. Until it is,
+  // its body may be shown — it is the page still — but not what it says of the rules.
+  const rulesCurrent = read != null && read.reading === reading;
+  // The read for the page on show failed: the body kept from before stays, and the rules are said
+  // to be unavailable, never guessed.
+  const rulesFailed = read != null && !rulesCurrent && failed?.path === selectedPath;
   // The page asked for is on its way, and the one before it is still on show.
   const stale =
     known && cachedPage === undefined && shown !== undefined && failed?.path !== selectedPath;
   const cachedGraph = known ? cache.current.graphs.get(`${selectedPath}|${hops}`) : undefined;
+
+  // The rules of the page on show: the issues the service sent, where they stand in this page's
+  // own lines, and the one a search hit led to. None of it from a reading that is not the current one.
+  const hasConflicts = !!shown && (shown.conflicts?.length > 0 || shown.markdown.includes('CONFLICT:'));
+  const focusId = focus !== null && focus.path === shown?.path ? (focus.issueIds?.[0] ?? null) : null;
+  const ruleLines = useMemo<RuleLine[]>(() => {
+    const at = new Map<number, Set<string>>();
+    if (!shown || !rulesCurrent) return [];
+    for (const issue of shown.issues ?? []) {
+      for (const place of issue.occurrences ?? []) {
+        if (place.path !== shown.path) continue;
+        if (!at.has(place.line)) at.set(place.line, new Set());
+        at.get(place.line)?.add(issue.issue_id);
+      }
+    }
+    return [...at].map(([line, ids]) => ({ line, issueIds: [...ids] }));
+    // `rulesCurrent` is what the reading makes of the page on show.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown, rulesCurrent]);
 
   // What is on show while a page loads is the page before it: kept, set back, and not to be clicked.
   const articleRef = useRef<HTMLDivElement | null>(null);
@@ -262,39 +370,7 @@ export function WikiPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPath]);
 
-  // --- search ------------------------------------------------------------------------------------
-  const [searchQuery, setSearchQuery] = useState('');
-  const [search, setSearch] = useState<SearchState | null>(null);
-  const searchSerial = useRef(0);
-  const searchTimer = useRef<number | undefined>(undefined);
-
-  const runSearch = useCallback(async (text: string) => {
-    const query = text.trim();
-    const serial = ++searchSerial.current;
-    if (!query) {
-      setSearch(null);
-      return;
-    }
-    try {
-      const result = await library.searchWiki(query);
-      if (serial === searchSerial.current) setSearch({ query, result });
-    } catch (err) {
-      if (serial === searchSerial.current) setSearch({ query, error: describeError(err) });
-    }
-  }, [describeError]);
-
-  // Searched as the reader types, after a short pause. Enter searches at once.
-  useEffect(() => {
-    if (!searchQuery.trim()) {
-      searchSerial.current += 1;
-      setSearch(null);
-      return;
-    }
-    searchTimer.current = window.setTimeout(() => runSearch(searchQuery), 250);
-    return () => window.clearTimeout(searchTimer.current);
-  }, [searchQuery, runSearch]);
-
-  const groups = search?.result ? groupHits(search.result.hits) : [];
+  const groups = search?.result ? groupHits(search.result.hits, search.result.rule_refs) : [];
   const listed = new Set(groups.map((group) => group.path));
   const byPath = useMemo(() => new Map(allPages.map((p) => [p.path, p])), [allPages]);
   /** A page's name and, when it differs, the slug it is linked by. */
@@ -305,9 +381,11 @@ export function WikiPage({
   const others = search?.result ? search.result.pages.filter((path) => !listed.has(path)) : [];
   const terms = termsOf(search?.query ?? '');
 
-  const openHit = (hit: SearchHit) => {
+  /** A hit opens its page at its line; the issues standing at that line are the rules it leads to. */
+  const openHit = (hit: SearchHit, issueIds: string[] = []) => {
     onSelectPath(hit.path);
-    setFocus({ path: hit.path, line: hit.line, text: hit.text });
+    setLocated(null);
+    setFocus({ path: hit.path, line: hit.line, text: hit.text, issueIds });
   };
 
   // --- the tree ----------------------------------------------------------------------------------
@@ -538,8 +616,12 @@ export function WikiPage({
                               )}
                             </Text>
                           }
-                          description={t('common.misc.line', { n: hit.line })}
-                          onClick={() => openHit(hit)}
+                          description={
+                            rulesAt(group, hit.line).length > 0
+                              ? `${t('common.misc.line', { n: hit.line })}${t('common.misc.pairSeparator')}${t('wiki.rule.relatedRule')}`
+                              : t('common.misc.line', { n: hit.line })
+                          }
+                          onClick={() => openHit(hit, rulesAt(group, hit.line))}
                         />
                       ))}
                     </List>
@@ -739,12 +821,31 @@ export function WikiPage({
                   </VStack>
                 </Card>
 
+                {/* What the rules on this page stand at, under the title and before the body. Shown
+                    only for a reading that is current, or to say that the read failed: never a
+                    ruling from before a change as if it stood now. The static samples send no
+                    issues, and show no summary. */}
+                {!isDemo && shown && (rulesCurrent || rulesFailed) && (
+                  <RuleSummary
+                    issues={rulesCurrent ? shown.issues : undefined}
+                    hasConflicts={hasConflicts}
+                    focusId={focusId}
+                    locateId={located}
+                    onRetry={rulesFailed ? readAgain : undefined}
+                    onOpenSource={onOpenSource}
+                    onOpenIssue={rulesCurrent ? onOpenIssue : undefined}
+                    onCheckDocument={rulesCurrent ? onCheckDocument : undefined}
+                  />
+                )}
+
                 <WikiMarkdown
                   markdown={shown.markdown}
                   sources={shown.sources}
                   focus={focus !== null && focus.path === shown.path ? focus : null}
                   onSelectSlug={resolveSlugToPath}
                   onSelectSource={onOpenSource}
+                  ruleLines={ruleLines}
+                  onLocateRule={!isDemo && rulesCurrent ? setLocated : undefined}
                 />
               </VStack>
             )}

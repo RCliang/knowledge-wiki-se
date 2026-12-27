@@ -117,6 +117,8 @@ function McpCard({ onSaved }: { onSaved: () => void }) {
         <pre style={{ margin: 0, padding: 12, background: 'var(--sys-color-surface-variant, #f5f5f5)', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>{examples.claude}</pre>
         <Text size="sm" color="secondary">{t('integrations.mcp.examplePython')}</Text>
         <pre style={{ margin: 0, padding: 12, background: 'var(--sys-color-surface-variant, #f5f5f5)', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>{examples.python}</pre>
+        <Text size="sm" color="secondary">{t('integrations.mcp.exampleRule')}</Text>
+        <pre style={{ margin: 0, padding: 12, background: 'var(--sys-color-surface-variant, #f5f5f5)', borderRadius: 8, overflowX: 'auto', fontSize: 12 }}>{examples.rule}</pre>
       </VStack>
     </VStack>
   );

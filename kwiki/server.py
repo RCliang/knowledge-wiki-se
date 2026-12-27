@@ -37,6 +37,7 @@ from .incremental import doc_changes
 from .mcp import Base, Endpoint
 from .pipeline import default_client_factory
 from .query import clip_history
+from .readings import Readings, rule_candidates, rule_standing
 from .storage import read_json, write_text
 from .sync.base import recover, synchronize
 from .sync.feishu import FeishuConnector
@@ -334,6 +335,18 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             return sessions.get(request.cookies.get("kwiki_demo"), []) if request else []
         return audit.events(cfg)
 
+    def decision_seq(cfg, request=None):
+        """The newest decision's number for whoever is asking, read without the log: what a page
+        polls to learn that a decision moved while the wiki did not."""
+        if demo(cfg):
+            return len(sessions.get(request.cookies.get("kwiki_demo"), [])) if request else 0
+        return audit.latest_seq(cfg)
+
+    def reader_of(cfg, request=None):
+        """Who a reading is kept apart for: on the demo each browser session decides on its own, and
+        MCP — which carries no browser cookie — reads the decisions of no session."""
+        return request.cookies.get("kwiki_demo") if demo(cfg) and request else None
+
     def published_room(cfg):
         if (cfg.wiki_dir / ".git").exists():
             try:
@@ -343,6 +356,13 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             if rid:
                 return cfg.runs_dir / rid / "stage/data_room"
         return cfg.docs_dir.parent
+
+    # What the REST routes and the MCP tools both read through: one way of reading, fixed under the
+    # view lock, with no model and nothing written.
+    readings = Readings(config=config, builds=builds, decisions=decisions, decision_seq=decision_seq,
+                        reader=reader_of, room_of=published_room, references=references, demo=demo,
+                        token_required=lambda: bool(os.environ.get("KW_AUDIT_TOKENS")),
+                        sample=lambda: preview.SAMPLE if demo(config()) else "")
 
     class DraftCreate(BaseModel):
         profile_id: str = "general"
@@ -721,35 +741,15 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             return {**browse.tree(lint.load_wiki(cfg.wiki_dir)), "revision": browse.revision(cfg.wiki_dir)}
 
     @api.get("/api/wiki/revision")
-    def wiki_revision():
-        """Lets the browser tell whether the wiki it shows is still the published one."""
-        with builds.view_lock:
-            return {"revision": browse.revision(config().wiki_dir)}
-
-    def list_conflicts(request=None, revision=None):
-        cfg = config()
-        with builds.view_lock:
-            files = lint.load_wiki(cfg.wiki_dir)
-            room = published_room(cfg)
-            rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-            snap = audit.current(cfg, files, room)
-            historical = bool(revision and revision != snap["revision"])
-            if historical:
-                if not revision.startswith("git:"):
-                    raise refused(404, "audit.revision_unavailable", "该历史版本不可用")
-                commit = worktree.revision(cfg.wiki_dir, revision[4:])
-                snap = read_json(audit.index_path(cfg, "git:" + commit))
-                if not snap:
-                    raise refused(404, "audit.index_missing", "该历史版本没有审计索引")
-            raw = ({"count": 0, "items": [], "escalations": ""} if historical
-                   else browse.conflicts(files, references(room), rid))
-            return {**raw, **audit.view(snap, [] if historical else decisions(cfg, request)),
-                    "historical": historical, "demo": demo(cfg), "sample": preview.SAMPLE if demo(cfg) else "",
-                    "token_required": bool(os.environ.get("KW_AUDIT_TOKENS")) and not demo(cfg)}
+    def wiki_revision(request: Request):
+        """Lets the browser tell whether the wiki it shows is still the published one, and whether
+        a decision moved under it since. The request is the real one: on the demo the decisions a
+        reader sees are their session's own."""
+        return readings.revision(request)
 
     @api.get("/api/wiki/conflicts")
     def conflicts_api(request: Request, revision: str | None = None):
-        return list_conflicts(request, revision)
+        return readings.conflicts(request, revision)
 
     @api.post("/api/wiki/conflicts/{key}/events")
     def decide(key: str, body: Decision, request: Request, response: Response):
@@ -784,10 +784,10 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
         def collect():
             with builds.view_lock:
-                room = published_room(cfg)
-                rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-                pages = lint.load_wiki(cfg.wiki_dir)
-                state = audit.view(audit.current(cfg, pages, room), decisions(cfg, request))
+                # The draft is checked against what is published and decided as of one read: the
+                # snapshot the passages are matched to is the one the candidates are named from.
+                standing = readings.standing(request)
+                room, rid, pages, state = standing.room, standing.rid, standing.files, standing.read
                 refs = references(room)
                 if body.replay:
                     if not demo(cfg) or body.text != preview.SAMPLE or rid or state["decision_version"]:
@@ -795,9 +795,11 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
                     rows, skipped = preview.replay(room, refs, rid), 0
                 else:
                     rows, skipped = preview.candidates(body.text, audit.annotate(pages, state), room, refs, rid)
-                return state, rows, skipped
+                    for row in rows:
+                        row["rule_candidates"] = rule_candidates(standing, row.pop("wiki", []))
+                return standing, rows, skipped
 
-        state, rows, skipped = await asyncio.to_thread(collect)
+        standing, rows, skipped = await asyncio.to_thread(collect)
         mode = "replay" if body.replay else "retrieval"
         if not body.replay and not body.retrieve_only:
             ticket = answers.gate.enter(cfg.qa_concurrency)
@@ -811,22 +813,25 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
         for row in rows:
             row.pop("context", None)
         checked = sum(r["kind"] != "unknown" for r in rows)
-        return dict(revision=state["revision"], decision_version=state["decision_version"], mode=mode,
+        # What the candidate issues stand at, from the same read: a comparison in the preview shows
+        # the decision in force on the issue the reviewer names, never one read later — and a ruling
+        # that no longer holds only as history.
+        asked = {candidate["issue_id"] for row in rows for candidate in row.get("rule_candidates", [])}
+        rules = {issue["issue_id"]: rule_standing(issue) for issue in standing.live if issue["issue_id"] in asked}
+        return dict(revision=standing.revision, decision_version=standing.read["decision_version"],
+                    snapshot=standing.snapshot, rules=rules, mode=mode,
                     rows=rows, checked=checked, unchecked=len(rows) - checked + skipped, skipped=skipped)
 
     @api.get("/api/wiki/page/{path:path}")
-    def page(path: str, request: Request = None):
-        cfg = config()
-        with builds.view_lock:
-            files = lint.load_wiki(cfg.wiki_dir)
-            if path not in files:
-                raise refused(404, "wiki.page_not_found", "page not found")
-            room = published_room(cfg)
-            rid = room.parent.parent.name if room != cfg.docs_dir.parent else None
-            state = audit.view(audit.current(cfg, files, room), decisions(cfg, request))
-            issues = [i for i in state["issues"] if i["change"] not in ("removed", "missing")
-                      and any(p["path"] == path for p in i["occurrences"])]
-            return {**browse.page(files, path, references(room), rid), "issues": issues}
+    def page(path: str, request: Request):
+        return readings.page(path, request)
+
+    @api.get("/api/wiki/rules/{issue_id}")
+    def rule(issue_id: str, request: Request, scope: str | None = None):
+        """One issue asked about as a rule: the decision in force, whether it covers `scope`, the
+        evidence and the version — read alone, with no model. Invalid arguments are refused as 422,
+        an id nothing on record answers to as 404; an issue gone from the wiki is answered, inactive."""
+        return readings.rule(issue_id, scope, request)
 
     @api.get("/api/wiki/graph")
     def graph(entity_type: str | None = None, center: str | None = None, hops: int = Query(1, ge=0, le=10)):
@@ -834,9 +839,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             return browse.graph(lint.load_wiki(config().wiki_dir), center, hops, entity_type)
 
     @api.get("/api/wiki/search")
-    def search(q: str = Query(min_length=1)):
-        with builds.view_lock:
-            return browse.search(lint.load_wiki(config().wiki_dir), q)
+    def search(request: Request, q: str = Query(min_length=1)):
+        return readings.search(q, request)
 
     @api.get("/api/wiki/history")
     def history(limit: int = Query(100, ge=1, le=1000)):
@@ -1146,7 +1150,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
 
     def _mcp_examples(base: str) -> dict:
         """The copy-and-paste examples for a caller, with the token a stand-in: the page fills the
-        real one only when it has just been made."""
+        real one only when it has just been made. `rule` is the way an agent checks a rule with no
+        model: find, read, then ask about the rule by its issue."""
         url = f"{base}/mcp" if base else "/mcp"
         return {
             "cursor": json.dumps({"mcpServers": {"kwiki": {
@@ -1155,6 +1160,21 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
             "python": ('import requests\n\nreply = requests.post(' + json.dumps(url) + ',\n'
                        '    headers={"Authorization": "Bearer <TOKEN>"},\n'
                        '    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})'),
+            "rule": ('import requests\n\n'
+                     'def call(name, **arguments):\n'
+                     '    reply = requests.post(' + json.dumps(url) + ',\n'
+                     '        headers={"Authorization": "Bearer <TOKEN>", "Accept": "application/json"},\n'
+                     '        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",\n'
+                     '              "params": {"name": name, "arguments": arguments}})\n'
+                     '    result = reply.json()["result"]\n'
+                     '    return result["structuredContent"] if "structuredContent" in result else result["content"][0]["text"]\n\n'
+                     '# 1. Find the page and the lines a rule stands at; no hit: change the words, or list_conflicts.\n'
+                     'found = call("search_wiki", query="<QUERY>")\n'
+                     '# 2. Read the page and confirm which issue is meant before going on.\n'
+                     'page = call("read_wiki_page", path="<PATH>")\n'
+                     '# 3. The rule as the team settled it, for the scope asked about. applicable_decision is null\n'
+                     '#    when it does not apply: then do not apply it, and read review_reasons.\n'
+                     'rule = call("get_rule_context", issue_id="<ISSUE_ID>", scope="<SCOPE>")'),
         }
 
     @api.get("/api/integrations/mcp")
@@ -1665,7 +1685,8 @@ def create_app(config_path=None, client_factory=default_client_factory, connecto
     mcp = Endpoint(
         Base(built=lambda: config().wiki_dir.is_dir(),
              history=lambda turns: clip_history(turns, config().qa_history_turns, config().qa_history_chars),
-             ask=answer, search=search, page=page, conflicts=list_conflicts, revision=wiki_revision,
+             ask=answer, search=readings.search, page=readings.page, conflicts=readings.conflicts,
+             rule=readings.rule, revision=readings.revision,
              changes=corpus_changes, runs=runs, run=detail,
              building=lambda: builds.active is not None and not builds.active.done(),
              start=start_build, sync=sync_feishu),

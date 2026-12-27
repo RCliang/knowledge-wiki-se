@@ -114,14 +114,23 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
   }, [source]);
 
   const quote = source?.quote;
+  // The line the audit gave for the passage: a number, or nothing when it could not place the passage.
+  const given = source?.source_line ?? null;
   const located = useMemo(
     () => {
-      const line = source?.source_line;
-      if (line && quote && text.split('\n')[line-1]?.includes(quote)) {
-        return {line, from: line, to: line, keyword: ''};
+      if (!text) return null;
+      const rows = text.split('\n');
+      // An estimated line is pointed at as it stands, and said below to be an estimate; one the
+      // document does not have is not a place at all.
+      if (given && source?.approximate) {
+        return rows[given-1] !== undefined ? {line: given, from: given, to: given, keyword: '', estimated: true} : null;
       }
-      return text && quote ? locateQuote(text.split('\n'), quote) : null;
-    }, [text, quote, source?.source_line],
+      if (given && quote && rows[given-1]?.includes(quote)) {
+        return { line: given, from: given, to: given, keyword: '', estimated: false };
+      }
+      const found = quote ? locateQuote(rows, quote) : null;
+      return found ? { ...found, estimated: false } : null;
+    }, [text, quote, given, source?.approximate],
   );
   const search = typed ?? (located && located.line === null ? located.keyword : '');
   const matches = useMemo(() => (text ? findLines(text, search) : []), [text, search]);
@@ -142,9 +151,11 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
   const step = (by: number) => setCurrent((c) => (page + by + matches.length) % matches.length);
   const passage = located?.line ? text.split('\n').slice(located.from - 1, located.to).join('\n') : '';
   const lines = located?.line
-    ? located.from === located.to
-      ? t('common.misc.line', { n: located.from })
-      : t('common.misc.lines', { from: located.from, to: located.to })
+    ? located.estimated
+      ? t('source.approxLine', { n: located.from })
+      : located.from === located.to
+        ? t('common.misc.line', { n: located.from })
+        : t('common.misc.lines', { from: located.from, to: located.to })
     : '';
 
   return (
@@ -153,6 +164,7 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
         <HStack gap={2} wrap="wrap" vAlign="center">
           <Badge label={source.doc_slug} variant="blue" />
           {source.run_id && <Badge label={`snapshot: ${source.run_id.slice(0, 8)}`} variant="neutral" />}
+          {source.approximate && given && <Badge label={t('source.approxLine', { n: given })} variant="yellow" />}
         </HStack>
       )}
 
@@ -161,7 +173,7 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
           <Section variant="muted" padding={3}>
             <VStack gap={1}>
               <Text type="label" size="sm" color="secondary">
-                {t('source.wikiSentence')}
+                {source.passage ? t('source.passageOfSource') : t('source.wikiSentence')}
               </Text>
               <Text size="sm">{quote}</Text>
             </VStack>
@@ -169,14 +181,19 @@ export function SourceReader({source, compact=false}: {source: SourceRef | null;
           <Section variant="muted" padding={3}>
             <VStack gap={1}>
               <Text type="label" size="sm" color="secondary">
-                {located?.line ? t('source.passageByKeyword', { lines }) : t('source.passage')}
+                {located?.line
+                  ? (located.estimated ? t('source.passageEstimated', { n: located.from }) : t('source.passageByKeyword', { lines }))
+                  : t('source.passage')}
               </Text>
               {loading && <Spinner size="sm" />}
               {!loading && located?.line && <Text size="sm">{passage}</Text>}
               {!loading && !located?.line && !error && (
                 <Text size="sm" color="secondary">
-                  {t('source.notLocated')}
-                  {search ? t('source.notLocatedKeyword', { keyword: search }) : t('source.notLocatedHint')}
+                  {/* No line to point at: the document is open all the same, and the reader finds the place. */}
+                  {given === null
+                    ? t('source.noLine')
+                    : <>{t('source.notLocated')}
+                        {search ? t('source.notLocatedKeyword', { keyword: search }) : t('source.notLocatedHint')}</>}
                 </Text>
               )}
             </VStack>

@@ -42,6 +42,8 @@ WAIT_ROOM = 50  # seconds get_answer waits at most: callers give up waiting arou
 READ, OPERATE = "read", "operate"  # what a token lets its caller do
 INSTRUCTIONS = ("这是团队的知识库。回答问题用 ask_question 提问、get_answer 取回答，回答里的出处可以直接转给提问的人；"
                 "知识库没有的内容，回答会以「知识库中未收录」或 “Not in the wiki” 开头。要自己查资料，用 search_wiki 找、read_wiki_page 读。"
+                "要核对一条规则的团队口径，用 get_rule_context：给出议题 ID 和问题涉及的适用范围，直接拿到有效的裁决、是否适用于该范围、"
+                "原文定位和版本快照，不调用模型；applicable_decision 为空时不要套用规则，按 review_reasons 说明缺什么。"
                 "构建和同步会改动知识库，只在被明确要求时做。")
 
 _role = contextvars.ContextVar("kwiki_mcp_role", default=None)  # the token the request being served brought
@@ -59,7 +61,8 @@ class Base:
     search: Callable  # (query)
     page: Callable  # (path)
     conflicts: Callable
-    revision: Callable  # {"revision": the commit of what is published}
+    rule: Callable  # (issue_id, scope): one issue as a rule is asked about, read alone
+    revision: Callable  # {"revision": the commit of what is published, "decision_seq": the newest decision's number}
     changes: Callable  # how the documents on hand differ from those behind the wiki
     runs: Callable  # (limit): the most recent runs
     run: Callable  # (run_id): one run with its metrics and report
@@ -90,6 +93,26 @@ class Ticket:
     asked_at: float = 0.0
     settled_at: float = 0.0  # when it came out done or failed
     settled: asyncio.Event = field(default_factory=asyncio.Event)
+    # What the answer was said from, as its event carried it: the snapshot of knowledge and decisions,
+    # the issues on the pages the answer names, and the versions beside them. Kept as it came, so
+    # taking the answer again tells the same, whatever was decided since.
+    basis: dict = field(default_factory=dict)
+    source_details: list = field(default_factory=list)  # where the evidence of those issues is written
+
+
+def located(event: dict) -> list:
+    """The located evidence of the issues an answer names, one entry per passage, apart from
+    `sources`, which stays the short list of documents it always was."""
+    seen, details = set(), []
+    for issue in [*(event.get("conflicts") or []), *(event.get("decisions") or [])]:
+        for source in issue.get("sources") or []:
+            place = (source.get("doc_slug"), source.get("source_line"), source.get("quote"))
+            if place[1:] == (None, None) or place in seen:
+                continue
+            seen.add(place)
+            details.append({key: source[key] for key in ("doc_slug", "title", "source_line", "quote", "approximate")
+                            if key in source})
+    return details
 
 
 def told(ticket: Ticket) -> dict:
@@ -101,7 +124,8 @@ def told(ticket: Ticket) -> dict:
         out["steps"] = ticket.steps
     if ticket.state == "done":
         out.update(answer=ticket.answer, unanswered=unanswered(ticket.answer), sources=ticket.sources,
-                   pages=ticket.pages, steps=ticket.steps, seconds=ticket.seconds)
+                   pages=ticket.pages, steps=ticket.steps, seconds=ticket.seconds,
+                   source_details=ticket.source_details, **ticket.basis)
     return out
 
 
@@ -169,6 +193,11 @@ class Questions:
                                       for source in event.get("sources") or []]
                     ticket.pages = list(event.get("pages") or [])
                     ticket.seconds = (event.get("usage") or {}).get("seconds")
+                    # Taken from the event as it came: no later reading of what is decided now.
+                    ticket.basis = {key: event[key] for key in
+                                    ("snapshot", "conflicts", "decisions", "knowledge_revision", "build_run_id",
+                                     "decision_version", "verification_status") if key in event}
+                    ticket.source_details = located(event)
             if not answered:
                 raise RuntimeError("这次没有得到回答")
             ticket.state = "done"
@@ -277,27 +306,42 @@ def tool_server(base: Base, questions: Questions) -> MCPServer:
             raise ToolError(str(exc)) from exc
 
     @server.tool(description="在知识库里按关键词找：给出的每个关键词都要出现在同一行才算命中。返回命中的页面和行，"
-                             "适合先定位、再用 read_wiki_page 读整页。")
+                             "适合先定位、再用 read_wiki_page 读整页。rule_refs 列出其中是某条规则（冲突议题）所在行的命中及其议题 ID，"
+                             "snapshot 是这次读取的版本；只按名称命中的页面没有行，要读页才知道它有哪些规则。")
     def search_wiki(query: Annotated[str, Field(min_length=1, max_length=500)]) -> dict[str, Any]:
         return _took(base.search, query.strip())
 
     @server.tool(description="读知识库的一页：正文（Markdown）、它引用的文档、其中的口径冲突、链入和链出的页面。"
-                             "path 来自 search_wiki 的 pages 或 get_answer 的 pages。")
+                             "path 来自 search_wiki 的 pages 或 get_answer 的 pages。issues 是这一页上的规则议题，"
+                             "各带当前有效的裁决（current_decision，含结论、范围、理由、裁决人、时间）、是否仍有效（active）、"
+                             "证据状态和待复核原因（review_reasons）；页面没有提问范围，所以 applicable_decision 不在这里判断。")
     def read_wiki_page(path: Name) -> dict[str, Any]:
         return _took(base.page, path.strip())
 
     @server.tool(description="列出知识库冲突和风险。issues 为去重议题，含出处、处理状态和裁决历史，"
-                             "conflict_delta 是发布变化，count/items 为原始引用行。仅采纳仍有效的已裁决结论。")
+                             "conflict_delta 是发布变化，count/items 为原始引用行。每个议题带当前有效的裁决（current_decision）"
+                             "和它是否仍有效；仅采纳 active 且 current_decision 非空的结论，stale 的议题要复核证据。")
     def list_conflicts() -> dict[str, Any]:
         return _took(base.conflicts)
 
-    @server.tool(description="知识库的现状：有没有构建、当前版本、语料里有哪些文档的变动还没进入知识库、最近一次构建的结果、"
-                             "此刻是否正在构建。发起构建之后可以用它看构建结束了没有。")
+    @server.tool(description="查一条规则的团队口径，不调用模型、不写入任何东西。issue_id 来自 search_wiki 的 rule_refs、"
+                             "read_wiki_page 的 issues 或 list_conflicts；scope 是本次问题涉及的适用范围（如某类订单），可省略。"
+                             "一次返回：议题原文、当前有效的裁决 current_decision（结论、范围、理由、裁决人、时间）、"
+                             "对所问范围是否适用（scope_match 与 applicable_decision）、待复核原因 review_reasons、"
+                             "原文来源及定位（source_line 是原始资料行，approximate 表示估算定位）和版本 snapshot。"
+                             "applicable_decision 为 null 时不要套用规则，按 review_reasons 说明所缺依据；"
+                             "团队裁决不代表生产部署或实时运行状态。")
+    def get_rule_context(issue_id: Annotated[str, Field(min_length=1, max_length=200)], scope: str = "") -> dict[str, Any]:
+        return _took(base.rule, issue_id.strip(), scope)
+
+    @server.tool(description="知识库的现状：有没有构建、当前版本（revision 与最新裁决序号 decision_seq）、语料里有哪些文档的变动还没进入知识库、"
+                             "最近一次构建的结果、此刻是否正在构建。发起构建之后可以用它看构建结束了没有。")
     def get_wiki_status() -> dict[str, Any]:
         built = base.built()
         changes = _took(base.changes)
         titles = changes.get("titles") or {}
-        return {"built": built, "revision": _took(base.revision)["revision"] if built else None,
+        standing = _took(base.revision) if built else {}
+        return {"built": built, "revision": standing.get("revision"), "decision_seq": standing.get("decision_seq"),
                 "changes": {group: [titles.get(slug, slug) for slug in changes.get(group, [])]
                             for group in ("added", "modified", "deleted")},
                 "building": base.building(), "run": next(iter(_took(base.runs, 1)), None)}

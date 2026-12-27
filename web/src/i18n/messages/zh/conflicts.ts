@@ -107,6 +107,17 @@ export const conflicts = {
     sideADraft: 'A　待评审草稿',
     sideBPublished: 'B　已发布原文',
     noSources: '暂无可核对的原文',
+    /** 草稿与现行决定的对比：检索命中的议题只是候选，由评审者选定要比较哪一条。 */
+    ruleCompare: '与现行决定对比',
+    ruleCandidate: '检索命中的议题（仅作候选）',
+    rulePick: '选择要比较的议题',
+    rulePendingTitle: '待确认关联',
+    rulePendingBody: '检索没有命中任何现行议题，或命中了多条；请选择这条草稿要和哪条规则比较。',
+    ruleCurrent: '当前决定',
+    ruleUnsettled: '尚无统一结论',
+    ruleDraft: '拟改为（草稿）',
+    ruleNotInForce: '草稿未生效，不会覆盖现行规则。',
+    ruleBackToDecision: '返回查看原决定',
   },
   /** 议题的决策演进时间线。 */
   history: {

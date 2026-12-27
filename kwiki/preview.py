@@ -77,6 +77,9 @@ def candidates(text, pages, room, refs, rid):
         if len(claim) > 600:
             continue
         hits = index.search(claim, limit=5)
+        # Where in the wiki each passage was matched to, kept by line: the service names from these
+        # the issues that stand there, as candidates for the reviewer to compare against.
+        wiki = [{"path": h.path, "number": h.number} for h in hits]
         evidence, context = [], []
         for h in hits:
             line = pages[h.path].splitlines()[h.number - 1]
@@ -96,7 +99,7 @@ def candidates(text, pages, room, refs, rid):
         # reader's language; a model's reason is kept as the model wrote it.
         code, reason = (("audit.unjudged", "尚未判断冲突") if evidence
                         else ("audit.no_evidence", "未召回可核对的原文"))
-        rows.append(dict(claim=claim, title=claim, sources=evidence[:6], context=context,
+        rows.append(dict(claim=claim, title=claim, sources=evidence[:6], context=context, wiki=wiki,
                          kind="unknown", reason=reason, reason_code=code))
     return rows, len(pieces) - len(rows)
 

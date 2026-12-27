@@ -33,10 +33,11 @@ Use a long random string for the tokens (`openssl rand -hex 32`), not a passphra
 | :--- | :--- | :--- |
 | `ask_question` | Ask the knowledge base one question; returns the question id (`question_id`) immediately; for follow-ups, put the earlier turns into `history` | read-only |
 | `get_answer` | Fetch the answer for a question id; if it is not ready, waits up to 50 seconds, or you can fetch again later | read-only |
-| `search_wiki` | Find pages and the matching lines by keyword | read-only |
-| `read_wiki_page` | Read a page's body, sources, conflicts, and decision status | read-only |
+| `search_wiki` | Find pages and the matching lines by keyword; `rule_refs` names the lines found where a rule (a conflict issue) stands, and `snapshot` is the version this reading was made from | read-only |
+| `read_wiki_page` | Read a page's body, sources, conflicts, and decision status; `issues` are the rule issues on this page, each with the decision in force on it | read-only |
 | `list_conflicts` | Deduplicated conflict issues, release changes, decision history, original conflict lines, and the high-priority escalations | read-only |
-| `get_wiki_status` | Whether a build exists, the current version, changes in the corpus that have not yet entered the knowledge base, and the most recent build | read-only |
+| `get_rule_context` | Look up a rule as the team settled it: the decision in force, whether it covers the scope asked about, what waits to be reviewed, where the evidence is, and the version snapshot. Calls no model and writes nothing | read-only |
+| `get_wiki_status` | Whether a build exists, the current version (`revision` and the newest decision's number, `decision_seq`), changes in the corpus that have not yet entered the knowledge base, and the most recent build | read-only |
 | `list_runs`, `get_run` | Build history; one build's progress, failure reason, and report | read-only |
 | `start_build` | Start a build; a full rebuild additionally requires passing `confirm_full=true` | operate |
 | `sync_feishu` | Preview or sync Feishu documents, then continue with an incremental build after syncing | operate |
@@ -44,10 +45,174 @@ Use a long random string for the tokens (`openssl rand -hex 32`), not a passphra
 **How it behaves**:
 
 - Queueing shares `qa_concurrency` with the web page and the Feishu bot.
+- `search_wiki`, `read_wiki_page`, `list_conflicts`, `get_rule_context`, and `get_wiki_status` call no model and write nothing when they read the knowledge base; the reading token is enough for them.
+- Every reading carries a `snapshot`: `knowledge_revision` (the version of the knowledge), `decision_seq` (the newest decision's number), `effective_decision_digest` (a digest of the decisions in force), and `verification_status` (how the evidence stands over the whole library). Two readings with the same `snapshot` were made from the same knowledge and the same decisions. When a decision alone changes, `revision` stays and `decision_seq` moves on; so to tell whether anything changed in between, compare the whole `snapshot`, or read `decision_seq` from `get_wiki_status`.
 - One Q&A round usually takes tens of seconds to a few minutes, while MCP clients often time out a single call after about 60 seconds. Asking therefore runs in two steps: `ask_question` returns immediately, and `get_answer` waits up to 50 seconds; if the answer is not ready it returns the current state (its position in the queue, or that retrieval is in progress) and you fetch again. Answers stay in the service's memory for one hour and are gone after a restart.
 - When `unanswered` is `true` in the `get_answer` response, the answer starts with 「知识库中未收录」 ("Not in the wiki"): the knowledge base does not cover that content.
+- An answer from `get_answer` carries the same `snapshot`, beside the issues on the pages the answer names (`conflicts`, `decisions`) and where their evidence is written (`source_details`). That is what the answer was generated from; fetching it again gives the same, and it can be compared with a `snapshot` read directly.
 
-Example calls written with the official Python SDK (2.x), matching the header-based style of the official documentation:
+### Checking a rule: three calls, no model
+
+Once the team has ruled on a conflict, an agent need not ask the model. Three calls give it what the team's rule is, whether it covers the question at hand, and where the evidence is:
+
+| Step | Call | What to take from the result |
+| :--- | :--- | :--- |
+| 1 | `search_wiki(query="order.close_timeout_sec")` | The pages found; `rule_refs`, the lines where a rule stands and their issue ids; `snapshot` |
+| 2 | `read_wiki_page(path="entities/order-service.md")` | Check the issue id, the issue's text, where it stands, and its sources. When more than one candidate could be meant and they cannot be told apart, a person chooses |
+| 3 | `get_rule_context(issue_id=<the id confirmed above>, scope="普通订单")` | Whether `snapshot` matches the first two steps; `applicable_decision`; `review_reasons`; where the evidence is |
+
+Connect the same way as in the Q&A example below (official Python SDK 2.x). The token comes from the environment, never from the code:
+
+```python
+import asyncio
+import os
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+URL = "http://127.0.0.1:8080/mcp"
+TOKEN = os.environ["KW_MCP_TOKEN"]  # the reading token, read from the environment
+SCOPE = "普通订单"                  # the scope this question is about, as the ruling named it
+
+
+async def rule_of(client: Client, query: str, scope: str) -> None:
+    async def call(name: str, **arguments) -> dict:
+        result = await client.call_tool(name, arguments)
+        if result.is_error:  # the service refused the call; the reason is the text
+            raise RuntimeError(result.content[0].text)
+        return result.structured_content
+
+    # 1. Find the page, and which of the lines found are where a rule stands.
+    found = await call("search_wiki", query=query)
+    if not found["rule_refs"]:
+        print("No rule among the lines found: search with other words, or list every issue with list_conflicts.")
+        return
+    path = found["rule_refs"][0]["path"]
+    # 2. Read the page and confirm which issue is meant; when it is not clear, a person chooses.
+    page = await call("read_wiki_page", path=path)
+    ids = list(dict.fromkeys(i for ref in found["rule_refs"] if ref["path"] == path for i in ref["issue_ids"]))
+    if len(ids) != 1:
+        print(f"{len(ids)} candidate issues on this page; a person has to choose: {ids}")
+        return
+    # 3. Ask about the rule. No model is called.
+    rule = await call("get_rule_context", issue_id=ids[0], scope=scope)
+    if rule["snapshot"] != page["snapshot"]:
+        print("The knowledge base or a decision changed while reading: start again from step 1.")
+        return
+    decided = rule["applicable_decision"]
+    if decided is None:  # undecided, or not for this scope: both sides, and no conclusion of our own
+        print(f"No single conclusion yet ({', '.join(rule['review_reasons'])}):")
+        for source in rule["sources"]:
+            print(f"  {source['title']}: {source.get('quote') or source.get('value')}")
+        return
+    print(f"By the team's rule for {decided['scope'] or 'the scope it named'}, {rule['topic'][1]} is "
+          f"{decided['conclusion']} ({decided['reason']}).")
+
+
+async def main() -> None:
+    async with httpx2.AsyncClient(
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        timeout=httpx2.Timeout(30.0, read=300.0),
+    ) as http_client:
+        transport = streamable_http_client(URL, http_client=http_client)
+        async with Client(transport) as client:
+            await rule_of(client, "order.close_timeout_sec", SCOPE)
+
+
+try:
+    asyncio.run(main())
+except Exception as exc:  # a missing or unknown token: 401, wrapped by the SDK
+    print(f"Could not connect; check the address and KW_MCP_TOKEN: {exc!r}")
+```
+
+There are two outcomes.
+
+**Undecided**: `current_decision` and `applicable_decision` are both `null`, and `review_reasons` holds `unresolved`. The agent gives both sides and picks neither. The script above then prints:
+
+```text
+No single conclusion yet (unresolved, evidence_pending):
+  PRD_订单重构_v2.md: - 用户下单后若 **30 分钟** 内未完成支付，系统应自动关闭订单并释放库存。
+  订单服务架构设计_v2.md: - 延迟关单队列配置：`order.close_timeout_sec=900`（15 分钟自动关单）。
+```
+
+**Decided**, and the scope asked about is the one the ruling named: `scope_match` is `exact`, and `applicable_decision` is the same decision as `current_decision`. What `get_rule_context` returns (`text`, `change`, `seq`, and `evidence_hash` left out; the rest as it came):
+
+```json
+{
+  "issue_id": "38dd3cc9ac4735de2126d32a",
+  "topic": ["setting", "order.close_timeout_sec"],
+  "active": true,
+  "status": "resolved",
+  "stale": false,
+  "ambiguous": false,
+  "evidence_status": "pending",
+  "requested_scope": "普通订单",
+  "scope_match": "exact",
+  "review_reasons": ["evidence_pending"],
+  "current_decision": {
+    "seq": 1,
+    "conclusion": "30 分钟",
+    "reason": "采用产品需求",
+    "scope": "普通订单",
+    "actor": "reviewer",
+    "at": "2026-12-27T12:25:17.417997+00:00"
+  },
+  "applicable_decision": {
+    "seq": 1,
+    "conclusion": "30 分钟",
+    "reason": "采用产品需求",
+    "scope": "普通订单",
+    "actor": "reviewer",
+    "at": "2026-12-27T12:25:17.417997+00:00"
+  },
+  "occurrences": [
+    {"path": "entities/order-service.md", "line": 21},
+    {"path": "escalations.md", "line": 10}
+  ],
+  "sources": [
+    {
+      "doc_slug": "prd-order-v2",
+      "title": "PRD_订单重构_v2.md",
+      "quote": "- 用户下单后若 **30 分钟** 内未完成支付，系统应自动关闭订单并释放库存。",
+      "value": "30 分钟",
+      "source_line": 9,
+      "approximate": true
+    },
+    {
+      "doc_slug": "design-order-v2",
+      "title": "订单服务架构设计_v2.md",
+      "quote": "- 延迟关单队列配置：`order.close_timeout_sec=900`（15 分钟自动关单）。",
+      "value": "order.close_timeout_sec=900",
+      "source_line": 15,
+      "approximate": true
+    }
+  ],
+  "snapshot": {
+    "knowledge_revision": "files:10:1796993811068518058",
+    "decision_seq": 1,
+    "effective_decision_digest": "877c06656e15870c4c4e8b97",
+    "verification_status": "pending"
+  }
+}
+```
+
+From this the agent may say: "By the team's rule for ordinary orders, an unpaid order closes 30 minutes after it was placed; at minute 18 the timeout has not been reached." Two things are to be said with it: the design document still says 900 seconds, and a team ruling is not evidence that production was updated — when `verification_status` or `evidence_status` is not `standard`, whether production matches is unknown. A source with `approximate: true` has a line number the audit estimated from the value; check it against the document before quoting it. The `line` in `occurrences` is a line of the wiki; `source_line` is a line of the original document. Do not mix them up.
+
+**Four things that come up**:
+
+| What | What you see | What to do |
+| :--- | :--- | :--- |
+| Missing or unknown token | HTTP 401; the SDK raises (`ExceptionGroup`, holding an `MCPError`) | Check the address and `KW_MCP_TOKEN`. The token goes only into the `Authorization: Bearer` request header |
+| No such issue | `result.is_error` is true, and the text is `Error executing tool get_rule_context: no issue of that id is on record` | Take issue ids from `rule_refs`, `issues`, or `list_conflicts`. An id that is not 24 lowercase hexadecimal characters is an `is_error` too |
+| Scope mismatch | `scope_match` is `mismatch` (`unspecified` when no `scope` was passed); `current_decision` is still the decision, but `applicable_decision` is `null` and `review_reasons` holds `scope_mismatch` | Do not present the decision as holding for the scope asked about: say which scope the ruling named, and have a person confirm the one that is missing |
+| The version changed | The `snapshot` of step 3 differs from the first two steps: `knowledge_revision` moved after a rebuild, `decision_seq` moved after a decision alone | Read again from step 1 |
+
+**When nothing is found**: an empty `rule_refs` means only that no rule stands on the lines found, not that the knowledge base has no such rule. Search with other words (the name of the setting, a word from the document), or look at every issue with `list_conflicts`. Never take the first search snippet as the rule.
+
+**When to use `ask_question`**: only to draw several pages together into one answer, or when a natural-language explanation is needed — `ask_question` → `get_answer`. That path calls the model and usually takes tens of seconds; the answer carries the same `snapshot`, so it can be compared with what was read directly.
+
+Example calls for Q&A written with the official Python SDK (2.x), matching the header-based style of the official documentation:
 
 ```python
 import asyncio

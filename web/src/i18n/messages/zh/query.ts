@@ -43,4 +43,26 @@ export const query = {
   inputPlaceholder: '输入关于资料的问题，可以继续追问',
   ask: '提问',
   staleTurnError: '页面在回答完成前已关闭，这一轮没有结果。',
+  /** 回答之下的“回答依据”：回答生成时的引用、相关议题、裁决与版本。 */
+  basis: {
+    title: '回答依据',
+    notRecorded: '未记录',
+    citations: '引用',
+    conflicts: '相关未决项',
+    decisions: '相关裁决',
+    version: '生成时版本',
+    coverage: '相关议题只来自回答所引用的页面，不覆盖全部检索材料。',
+    noPages: '未定位到关联页面',
+    revision: '知识版本 {revision}',
+    decisionSeq: '裁决序号 {n}',
+    verification: {
+      standard: '全库核验：证据均已核对',
+      pending: '全库核验：仍有证据待核对',
+      unknown: '全库核验：没有核验记录',
+    },
+    modelAnswered: '模型：已回答',
+    modelUnanswered: '模型：知识库中未收录',
+    modelFailed: '模型：没有给出回答',
+    changed: '知识库已变化，可重新提问。以上回答保留生成时的依据。',
+  },
 } as const;

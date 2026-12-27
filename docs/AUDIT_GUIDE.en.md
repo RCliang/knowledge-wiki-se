@@ -98,7 +98,8 @@ Beyond the decision token and the maintainer token, endpoints for browsing, Q&A,
 | `POST /api/audits/preview` | Passing `{"text":"未支付订单 20 分钟后自动关单","retrieve_only":true}` retrieves evidence only; `replay: true` replays the sample. |
 | `GET /api/demo/{sample}/audits/replay` | The fixed replay of a sample's own draft (`engineering` or `reading`), its quotes read from that sample's documents; available whichever knowledge base the service runs. |
 | `POST /api/wiki/conflicts/{issue_id}/events` | Submits the handling status, conclusion, and rationale. The server validates `revision`, `evidence_hash`, and `seq`; a concurrent conflict returns 409. |
+| `GET /api/wiki/rules/{issue_id}` | Looks up a rule as the team settled it, optionally with `?scope=<scope>`: the decision in force, whether it covers that scope, what waits to be reviewed, where the evidence is, and the version `snapshot`. Calls no model. |
 
-MCP's `list_conflicts` returns the same set of issues, release changes, and decision history; `read_wiki_page` includes that page's conflicts and status; answers from `ask_question` / `get_answer` carry `decision_version` and `verification_status`.
+MCP's `list_conflicts` returns the same set of issues, release changes, and decision history; `read_wiki_page` includes that page's conflicts, status, and the decision in force on each issue; `get_rule_context` is the counterpart of `/api/wiki/rules/{issue_id}` above (the three-call recipe is in the [integration guide](INTEGRATIONS.en.md#7-用-mcp-接入)); answers from `ask_question` / `get_answer` carry `decision_version`, `verification_status`, and the same `snapshot`.
 
 </details>

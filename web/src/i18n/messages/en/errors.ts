@@ -95,6 +95,9 @@ export const errors: TranslationOf<typeof zhErrors> = {
   },
   wiki: {
     page_not_found: 'This wiki page cannot be found.',
+    rule_not_found: 'No issue of that id is on record; pick it again from the search results or the conflicts list.',
+    rule_id_invalid: 'The issue id is malformed: it should be 24 lowercase hexadecimal characters.',
+    scope_too_long: 'The scope is too long: at most 300 characters.',
   },
   sample: {
     unknown: 'There is no such sample.',

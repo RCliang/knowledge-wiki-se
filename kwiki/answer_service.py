@@ -158,11 +158,17 @@ class AnswerService:
                             # version from knowledge of another: the knowledge as it stood, which run
                             # its corpus came from, the decisions in force, and what still waits to
                             # be checked. The conflicts and decisions named are the ones on the pages
-                            # the answer itself names.
+                            # the answer itself names; a decision gone stale is among the conflicts,
+                            # its old ruling marked as history. `snapshot` is the same reading a rule
+                            # is asked by, so the Web and an agent can compare what they were told.
                             event["knowledge_revision"] = pinned.knowledge_revision
                             event["build_run_id"] = rid
                             event["decision_version"] = pinned.decision_version
                             event["verification_status"] = pinned.verification_status
+                            event["snapshot"] = pinned.snapshot
+                            # Said by the service, as every entrance says it: whether the model
+                            # answered that the wiki holds nothing on the question.
+                            event["unanswered"] = query.unanswered(event["text"])
                             on = set(pages)
                             event["conflicts"] = [c for c in pinned.conflicts if on.intersection(c["paths"])]
                             event["decisions"] = [d for d in pinned.decisions if on.intersection(d["paths"])]

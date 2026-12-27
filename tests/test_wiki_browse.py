@@ -96,7 +96,13 @@ async def test_the_service_tells_the_browser_what_it_is_showing(tmp_path):
         assert all({"path", "slug", "entity_type", "name", "aliases", "description"} <= set(page)
                    for group in tree["groups"] for page in group["pages"])
         blank = (await api.get("/api/wiki/search", params={"q": "   "})).json()
-        assert blank == {"pages": [], "hits": [], "truncated": False}
+        assert (blank["pages"], blank["hits"], blank["truncated"], blank["rule_refs"]) == ([], [], False, [])
+        assert set(blank["snapshot"]) == {"knowledge_revision", "decision_seq", "effective_decision_digest",
+                                          "verification_status"}
         first = tree["groups"][0]["pages"][0]
         by_slug = (await api.get("/api/wiki/search", params={"q": first["slug"]})).json()
-        assert first["path"] in by_slug["pages"] and set(by_slug) == {"pages", "hits", "truncated"}
+        assert first["path"] in by_slug["pages"]
+        assert set(by_slug) == {"pages", "hits", "truncated", "snapshot", "rule_refs"}
+        # The build put no conflict anywhere: no line is a rule's place, and nothing is decided.
+        assert by_slug["rule_refs"] == [] and by_slug["snapshot"]["decision_seq"] == 0
+        assert by_slug["snapshot"]["knowledge_revision"] == revision

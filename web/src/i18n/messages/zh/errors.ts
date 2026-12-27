@@ -91,6 +91,9 @@ export const errors = {
   },
   wiki: {
     page_not_found: '找不到这个 Wiki 页面。',
+    rule_not_found: '没有这个议题的记录，请从搜索结果或冲突清单里重新选取。',
+    rule_id_invalid: '议题 ID 格式不对：应为 24 位小写十六进制。',
+    scope_too_long: '适用范围过长：最多 300 个字符。',
   },
   sample: {
     unknown: '没有这个示例。',

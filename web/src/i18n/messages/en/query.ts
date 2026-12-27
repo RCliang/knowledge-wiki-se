@@ -46,4 +46,27 @@ export const query: TranslationOf<typeof zhQuery> = {
   inputPlaceholder: 'Ask about the documents; follow-up questions are welcome',
   ask: 'Ask',
   staleTurnError: 'The page was closed before the answer finished; this turn has no result.',
+  /** The “answer basis” under an answer: the citations, related issues, decisions and version as
+   * they stood when the answer was generated. */
+  basis: {
+    title: 'Answer basis',
+    notRecorded: 'Not recorded',
+    citations: 'Citations',
+    conflicts: 'Related open issues',
+    decisions: 'Related decisions',
+    version: 'Version at generation',
+    coverage: 'Related issues come from the pages the answer cites alone, not from every retrieved source.',
+    noPages: 'No related page was located',
+    revision: 'Knowledge revision {revision}',
+    decisionSeq: 'Decision number {n}',
+    verification: {
+      standard: 'Library check: all evidence checked',
+      pending: 'Library check: some evidence still to be checked',
+      unknown: 'Library check: no record of checking',
+    },
+    modelAnswered: 'Model: answered',
+    modelUnanswered: 'Model: not in the wiki',
+    modelFailed: 'Model: no answer given',
+    changed: 'The knowledge base has changed; you can ask again. The answer above keeps the basis it was generated from.',
+  },
 };

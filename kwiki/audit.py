@@ -3,10 +3,11 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +16,8 @@ from . import browse, lint, preprocess, worktree
 from .storage import read_json, write_json, write_text
 
 META = re.compile(r"<!--\s*audit:\s*(.*?)\s*-->")
+ISSUE_ID = re.compile(r"[0-9a-f]{24}")  # a conflict's identity, as `digest` gives it
+SCOPE_MAX = 300  # characters a scope is given in, as the decision form allows
 SETTING = re.compile(r"([a-zA-Z][\w-]*(?:\.[\w-]+)+)\s*=\s*(\d+(?:\.\d+)?)")
 NUMBER = re.compile(r"(不少于|至少|不超过|最多|>=|<=|>|<|=)?\s*(\d+(?:\.\d+)?)\s*(分钟|秒|次|小时|min\b|s\b|ms\b)?")
 SCALE = {"分钟": 60, "min": 60, "小时": 3600, "秒": 1, "s": 1, "ms": Decimal(".001")}
@@ -276,6 +279,47 @@ def events(cfg):
             return []
         return [dict(json.loads(data), seq=seq) for seq, data in db.execute("SELECT seq,data FROM events ORDER BY seq")]
 
+def latest_seq(cfg) -> int:
+    """The number of the newest decision on record, read on its own: what a page polls to tell
+    whether the decisions moved, without loading the log or reading the wiki. 0 when none is."""
+    path = cfg.workspace / "audit/decisions.sqlite3"
+    if not path.is_file():
+        return 0
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT MAX(seq) FROM events").fetchone()[0] or 0
+    except sqlite3.Error:  # a store with no table of events yet
+        return 0
+
+
+class Kept:
+    """Readings kept from one request to the next, apart by all they were read from. A reading goes
+    under every dimension that could change it — the workspace, who is asking, the issue, the scope
+    asked, the revision, the newest event's number and the digest of the decisions in force — so one
+    behind a changed decision is not found again, nor one behind an event that moved the number
+    alone. The newest stay; the oldest give way."""
+
+    def __init__(self, size=256):
+        self._size, self._entries, self._lock = size, OrderedDict(), threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            if key not in self._entries:
+                return None
+            self._entries.move_to_end(key)
+            return self._entries[key]
+
+    def put(self, key, value):
+        with self._lock:
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._size:
+                self._entries.popitem(last=False)
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
 
 def decision(snap, key, body, actor):
     item = snap["issues"].get(key)
@@ -327,22 +371,132 @@ def view(snap, history):
             "decision_version": history[-1]["seq"] if history else 0}
 
 
+IN_FORCE = ("seq", "conclusion", "reason", "scope", "actor", "at")  # what a decision in force is read by
+REVIEW_NOTE = "[裁决待复核]"  # marks, in an answer's private copy, a ruling that no longer holds
+REVIEW_REASONS = ("inactive", "stale", "ambiguous", "unresolved", "scope_unspecified", "scope_mismatch",
+                  "evidence_pending", "evidence_unknown")
+
+
+def scope_match(decision, requested):
+    """Whether a decision in force covers what was asked: `exact` when both scopes are given and
+    equal as whole texts, `mismatch` when they differ, `unspecified` when either is missing or blank.
+    Nothing is inferred — no synonym, no wider or narrower term — so a mismatch means cover cannot be
+    confirmed. With no decision in force it is `not_applicable`."""
+    if not decision:
+        return "not_applicable"
+    wanted, declared = (requested or "").strip(), (decision.get("scope") or "").strip()
+    if not wanted or not declared:
+        return "unspecified"
+    return "exact" if wanted == declared else "mismatch"
+
+
+def evidence_status_of(item):
+    """How the evidence of one issue stands: checked in the structured form the audit reads
+    (`standard`), waiting to be (`pending`), or of a record from before the flag was kept (`unknown`)."""
+    if "verified" not in item:
+        return "unknown"
+    return "standard" if item["verified"] else "pending"
+
+
+def in_force(item, active):
+    """The decision in force on an issue, or None. Only the latest event counts, and only while the
+    issue is current, its evidence and epoch are the ones the event was made against, and the evidence
+    is not ambiguous: a record that no longer meets them is history, never a fallback to an earlier
+    ruling."""
+    last = item["history"][-1] if item["history"] else None
+    if not active or last is None or last["status"] != "resolved" or item["stale"] or item["ambiguous"]:
+        return None
+    return {**{key: last[key] for key in IN_FORCE}, "seq": last.get("seq", 0)}
+
+
+def review_reasons(item, match):
+    """Why what is in force cannot simply be applied, each reason that holds. The scope reasons are
+    about a decision in force alone. An empty list means: a decision in force, exact for the scope
+    asked, on checked evidence."""
+    reasons = []
+    if not item["active"]:
+        reasons.append("inactive")
+    if item["stale"]:
+        reasons.append("stale")
+    if item["ambiguous"]:
+        reasons.append("ambiguous")
+    if item["active"] and not item["stale"] and not item["ambiguous"] and not item["current_decision"]:
+        reasons.append("unresolved")
+    if item["current_decision"] and match in ("unspecified", "mismatch"):
+        reasons.append("scope_" + match)
+    if item["evidence_status"] in ("pending", "unknown"):
+        reasons.append("evidence_" + item["evidence_status"])
+    return reasons
+
+
+def in_scope(item, scope):
+    """The same issue, read for a question about `scope`: whether the decision in force applies to it,
+    and what still stands in the way."""
+    current = item["current_decision"]
+    match = scope_match(current, scope)
+    return dict(item, requested_scope=scope, scope_match=match,
+                applicable_decision=current if match == "exact" else None,
+                review_reasons=review_reasons(item, match))
+
+
+def project(snap, history, scope=None):
+    """The one reading of what is decided now, from one snapshot and the events visible beside it:
+    `audit.view` as it always was, and on every issue the decision in force and whether it applies to
+    `scope`. Page, single issue, answer annotation and digest all read this, so none tells of a
+    ruling the others do not.
+
+    `active` says whether the issue is in the current snapshot: one that is gone, or only in a
+    revision since replaced, keeps its history and is never settled. `by_id` indexes the issues.
+    `snapshot` names what the reading was made from: the knowledge revision, the newest event's
+    number, a digest of the decisions in force, and how the evidence stands over the whole library."""
+    state = view(snap, history)
+    by_id, settled = {}, []
+    for item in state["issues"]:
+        active = item["issue_id"] in snap["issues"]
+        read = dict(item, active=active, evidence_status=evidence_status_of(item),
+                    current_decision=in_force(item, active))
+        read = in_scope(read, scope)
+        by_id[item["issue_id"]] = read
+        if read["current_decision"]:
+            settled.append(read)
+    settled.sort(key=lambda issue: issue["issue_id"])
+    seq = max((event.get("seq", 0) for event in history), default=0)
+    snapshot = {"knowledge_revision": snap["revision"], "decision_seq": seq,
+                "effective_decision_digest": digest([(issue["issue_id"], issue["history"]) for issue in settled]),
+                "verification_status": _verification(state["issues"])}
+    return {**state, "issues": list(by_id.values()), "by_id": by_id, "snapshot": snapshot}
+
+
 def annotate(pages, state):
-    """Project current decisions only into a private copy. Keep original line numbers intact."""
-    # Only our own projection can create this marker, including on pages without an active decision.
-    pages = {path: body.replace("[人工裁决]", "[原文备注]") for path, body in pages.items()}
+    """Project current decisions only into a private copy. Keep original line numbers intact. A
+    ruling that no longer holds is marked for review by its state alone — its terms are not written,
+    so nothing in the copy can be mistaken for a decision in force."""
+    # Only our own projection can create these markers, including on pages without an active decision.
+    pages = {path: body.replace("[人工裁决]", "[原文备注]").replace(REVIEW_NOTE, "[原文备注]")
+             for path, body in pages.items()}
     edits = defaultdict(dict)
     for item in state["issues"]:
-        if item["status"] != "resolved" or item["change"] in ("removed", "missing"):
+        active = item["active"] if "active" in item else item["change"] not in ("removed", "missing")
+        current = item.get("current_decision")
+        if current is None and "current_decision" not in item:
+            # A bare `view`: the rule it was read by, for a caller that has not moved to `project`.
+            current = in_force(item, active)
+        last = item["history"][-1] if item["history"] else None
+        if current is not None:
+            note = "[人工裁决] " + json.dumps({k: current[k] for k in ("conclusion", "reason", "scope", "actor", "at")},
+                                            ensure_ascii=False)
+        elif active and last is not None and last["status"] == "resolved":
+            note = REVIEW_NOTE + " " + json.dumps(
+                {"status": "stale" if item["stale"] else "ambiguous",
+                 "note": "旧裁决已失效，仅作历史记录；须复核证据后重新裁决，不要采用"}, ensure_ascii=False)
+        else:
             continue
-        last = item["history"][-1]
-        note = {k: last[k] for k in ("conclusion", "reason", "scope", "actor", "at")}
         for pos in item["occurrences"]:
-            edits[pos["path"]][pos["line"]] = json.dumps(note, ensure_ascii=False)
+            edits[pos["path"]][pos["line"]] = note
     for path, lines in edits.items():
         body = pages[path].splitlines(keepends=True)
         for n, note in lines.items():
-            body[n-1] = body[n-1].rstrip("\r\n") + " [人工裁决] " + note + "\n"
+            body[n-1] = body[n-1].rstrip("\r\n") + " " + note + "\n"
         pages[path] = "".join(body)
     return pages
 
@@ -360,6 +514,7 @@ class Pinned:
                                 # "unknown" records from before the flag was kept
     conflicts: list             # the issues not settled, for whoever shows the answer
     decisions: list             # the issues settled, as they were applied
+    snapshot: dict = field(default_factory=dict)  # what the view was pinned from, as `project` names it
 
     @property
     def version(self) -> str:
@@ -376,16 +531,20 @@ def _verification(issues) -> str:
 
 
 def _carried(issue) -> dict:
-    """An issue as an answer event can carry it: where it is and what it says, without the record of
-    how it came to be decided."""
-    carried = {key: issue[key] for key in ("issue_id", "topic", "text", "status", "stale")}
+    """An issue as an answer event can carry it: where it is and what it says, with the decision in
+    force beside the latest record of handling — which is history once it is no longer in force."""
+    carried = {key: issue[key] for key in ("issue_id", "topic", "text", "status", "stale", "active",
+                                            "ambiguous", "evidence_status", "current_decision")}
     carried["paths"] = sorted({place["path"] for place in issue["occurrences"]})
-    carried["sources"] = [{key: source.get(key) for key in ("doc_slug", "title", "url", "quote", "source_line")}
-                          for source in issue["sources"]]
+    carried["sources"] = [{key: source[key] for key in
+                           ("doc_slug", "title", "url", "quote", "source_line", "approximate")
+                           if key in source} for source in issue["sources"]]
     if issue["history"]:
         last = issue["history"][-1]
         carried["decision"] = {key: last.get(key) for key in
                                ("status", "conclusion", "reason", "scope", "actor", "at")}
+        if not issue["current_decision"]:
+            carried["decision"]["historical"] = True
     return carried
 
 
@@ -396,17 +555,18 @@ def pin_view(cfg, destination, history=None, *, pages=None, revision=None) -> Pi
         raise FileNotFoundError(f"wiki directory does not exist: {cfg.wiki_dir}")
     pages = lint.load_wiki(cfg.wiki_dir) if pages is None else pages
     snap = current(cfg, pages, revision=revision)
-    state = view(snap, events(cfg) if history is None else history)
+    state = project(snap, events(cfg) if history is None else history)
     pages = annotate(pages, state)
     destination.mkdir(parents=True, exist_ok=True)
     for name, value in pages.items():
         write_text(destination / name, value)
-    settled = [issue for issue in state["issues"] if issue["status"] == "resolved"]
+    live = [issue for issue in state["issues"] if issue["active"]]
     return Pinned(pages, snap["revision"],
-                  digest([(issue["issue_id"], issue["history"]) for issue in settled]),
-                  _verification(state["issues"]),
-                  [_carried(issue) for issue in state["issues"] if issue["status"] != "resolved"],
-                  [_carried(issue) for issue in settled])
+                  state["snapshot"]["effective_decision_digest"],
+                  state["snapshot"]["verification_status"],
+                  [_carried(issue) for issue in live if not issue["current_decision"]],
+                  [_carried(issue) for issue in live if issue["current_decision"]],
+                  state["snapshot"])
 
 
 def pin(cfg, destination, history=None):

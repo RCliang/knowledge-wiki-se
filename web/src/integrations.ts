@@ -86,14 +86,34 @@ export function mcpEndpoint(publicUrl: string, here: string): { url: string; pre
   return { url: `${here.replace(/\/$/, '')}/mcp`, previewOnly: true };
 }
 
-/** What the MCP tools are reached with, in the three ways a caller sets them up. The token is the
- * one this page has just made, or a stand-in for the reader to replace. */
-export function mcpExamples(url: string, token = '<TOKEN>'): { cursor: string; claude: string; python: string } {
+/** What the MCP tools are reached with, in the ways a caller sets them up: the three examples there
+ * always were, and the three calls by which an agent checks a rule without a model. The token is
+ * the one this page has just made, or a stand-in for the reader to replace. */
+export function mcpExamples(url: string, token = '<TOKEN>'): { cursor: string; claude: string; python: string; rule: string } {
   return {
     cursor: JSON.stringify({ mcpServers: { kwiki: { url, headers: { Authorization: `Bearer ${token}` } } } },
                             null, 2),
     claude: `claude mcp add --transport http kwiki ${url} --header "Authorization: Bearer ${token}"`,
     python: `import requests\n\nreply = requests.post(${JSON.stringify(url)},\n    headers={"Authorization": "Bearer " + ${JSON.stringify(token)}},\n    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})`,
+    rule: [
+      'import requests',
+      '',
+      'def call(name, **arguments):',
+      `    reply = requests.post(${JSON.stringify(url)},`,
+      `        headers={"Authorization": "Bearer " + ${JSON.stringify(token)}, "Accept": "application/json"},`,
+      '        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",',
+      '              "params": {"name": name, "arguments": arguments}})',
+      '    result = reply.json()["result"]',
+      '    return result["structuredContent"] if "structuredContent" in result else result["content"][0]["text"]',
+      '',
+      '# 1. Find the page and the lines a rule stands at; no hit: change the words, or list_conflicts.',
+      'found = call("search_wiki", query="<QUERY>")',
+      '# 2. Read the page and confirm which issue is meant before going on.',
+      'page = call("read_wiki_page", path="<PATH>")',
+      '# 3. The rule as the team settled it, for the scope asked about. applicable_decision is null',
+      '#    when it does not apply: then do not apply it, and read review_reasons.',
+      'rule = call("get_rule_context", issue_id="<ISSUE_ID>", scope="<SCOPE>")',
+    ].join('\n'),
   };
 }
 

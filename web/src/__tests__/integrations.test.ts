@@ -61,7 +61,7 @@ describe('where the MCP tools are reached', () => {
       .toEqual({ url: 'http://localhost:5173/mcp', previewOnly: true });
   });
 
-  it('gives the three examples a caller copies, with the token it was given', () => {
+  it('gives the examples a caller copies, with the token it was given', () => {
     const examples = mcpExamples('https://kb.example.com/mcp', 'tok-123');
     expect(examples.cursor).toContain('"url": "https://kb.example.com/mcp"');
     expect(examples.cursor).toContain('"Authorization": "Bearer tok-123"');
@@ -69,6 +69,23 @@ describe('where the MCP tools are reached', () => {
     expect(examples.python).toContain('requests.post("https://kb.example.com/mcp"');
     // a caller without a token yet is told to bring one
     expect(mcpExamples('https://kb.example.com/mcp').python).toContain('<TOKEN>');
+  });
+
+  it('shows the three calls by which a rule is checked with no model, each named as the tools are', () => {
+    const { rule } = mcpExamples('https://kb.example.com/mcp', 'tok-123');
+    expect(rule).toContain('requests.post("https://kb.example.com/mcp"');
+    expect(rule).toContain('+ "tok-123"');
+    // find, read, then ask about the rule — in that order, each through tools/call
+    const calls = [...rule.matchAll(/call\("([a-z_]+)"/g)].map((found) => found[1]);
+    expect(calls).toEqual(['search_wiki', 'read_wiki_page', 'get_rule_context']);
+    expect(rule).toContain('"method": "tools/call"');
+    // what a caller has to bring: the words, the page, the issue and the scope are theirs to fill in
+    expect(rule).toContain('<QUERY>');
+    expect(rule).toContain('<PATH>');
+    expect(rule).toContain('<ISSUE_ID>');
+    expect(rule).toContain('<SCOPE>');
+    // never the model: no question is asked along the way
+    expect(rule).not.toContain('ask_question');
   });
 });
 

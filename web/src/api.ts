@@ -41,9 +41,13 @@ export interface SourceRef {
    * passage it was written from. */
   quote?: string;
   demo?: boolean;
-  source_line?: number;
+  /** A line of the original document the passage is at; null when the audit could not place it. */
+  source_line?: number | null;
   approximate?: boolean;
   value?: string;
+  /** True when the quote is the source document's own passage — a rule's evidence, as the audit
+   * recorded it — rather than a sentence of the wiki that cites the document. */
+  passage?: boolean;
   /** Which pre-built sample the document is from, when it is from one rather than the workspace. */
   sample?: DemoSample;
 }
@@ -54,6 +58,60 @@ export interface HistoryTurn {
   answer: string;
 }
 
+/** What one reading was made from — the same for a page, a search, a rule and an answer, on the web
+ * and over MCP: the knowledge revision, the newest decision's number, a digest of the decisions in
+ * force, and how the evidence stands over the whole library. Two readings with the same snapshot
+ * were made from the same knowledge and the same decisions. */
+export interface ReadingSnapshot {
+  knowledge_revision: string;
+  decision_seq: number;
+  effective_decision_digest: string;
+  /** `standard` nothing waits to be checked, `pending` something does, `unknown` from before the flag was kept. */
+  verification_status: EvidenceStatus;
+}
+export type EvidenceStatus = 'standard' | 'pending' | 'unknown';
+/** Whether the decision in force covers the scope asked: equal as whole texts (`exact`), different
+ * (`mismatch`), either missing (`unspecified`), or no decision to apply (`not_applicable`). */
+export type ScopeMatch = 'exact' | 'mismatch' | 'unspecified' | 'not_applicable';
+/** Why what is in force cannot simply be applied, each reason that holds; empty means it can be. */
+export type ReviewReason = 'inactive' | 'stale' | 'ambiguous' | 'unresolved' | 'scope_unspecified'
+  | 'scope_mismatch' | 'evidence_pending' | 'evidence_unknown';
+/** A ruling in force on an issue: what was concluded, for what scope, on what grounds, by whom and when. */
+export interface CurrentDecision {
+  seq: number;
+  conclusion: string;
+  reason: string;
+  scope: string;
+  actor: string;
+  at: string;
+}
+/** How an issue stands as a rule: the decision in force, whether it covers the scope asked (a page
+ * asks about none), and what stands in the way of applying it. */
+export interface RuleReading {
+  active: boolean;
+  evidence_status: EvidenceStatus;
+  current_decision: CurrentDecision | null;
+  applicable_decision: CurrentDecision | null;
+  scope_match: ScopeMatch;
+  requested_scope: string | null;
+  review_reasons: ReviewReason[];
+}
+/** One issue as a rule is asked about by its id: the reading, where it stands in the wiki and where
+ * its evidence is written. A `source_line` is a line of the original document; `approximate` marks
+ * one the audit estimated. */
+export interface RuleContext extends RuleReading {
+  issue_id: string;
+  topic: string[];
+  text: string;
+  status: Status;
+  stale: boolean;
+  ambiguous: boolean;
+  change: Change | null;
+  occurrences: {path: string; line: number}[];
+  sources: (SourceRef & {approximate?: boolean; value?: string})[];
+  snapshot: ReadingSnapshot;
+}
+
 export interface WikiPageData {
   path: string;
   markdown: string;
@@ -62,6 +120,11 @@ export interface WikiPageData {
   backlinks: string[];
   conflicts: string[];
   sources: SourceRef[];
+  /** The issues standing on this page as they are now, each with the decision in force on it. An
+   * older service, or a static sample, sends none: nothing is then inferred from their absence. */
+  issues?: Issue[];
+  /** What the page was read from; absent from an older service or a static sample. */
+  snapshot?: ReadingSnapshot;
 }
 
 export interface WikiGraphNode {
@@ -90,8 +153,9 @@ export interface ConflictItem {
 }
 
 /** How a publication changed an issue, and how it stands: named in messages under `conflicts` by
- * these keys (`changeName`, `statusName` in labels.ts). */
-export type Change = 'added' | 'changed' | 'returned' | 'removed' | 'missing';
+ * these keys (`changeName`, `statusName` in labels.ts). `index_migrated` is an issue that stood only
+ * in the index, listed as moved rather than gone. */
+export type Change = 'added' | 'changed' | 'returned' | 'removed' | 'missing' | 'index_migrated';
 export type Status = 'open' | 'acknowledged' | 'resolved';
 export interface Decision {
   status: Status;
@@ -110,10 +174,30 @@ export interface Issue extends ConflictItem {
   occurrences: {path: string; line: number}[];
   publications: {change: Change | 'baseline'; revision: string; at: string; evidence: string; rollback: boolean}[];
   stale: boolean;
-  verified: boolean;
+  /** Absent from an index made before the flag was kept: then the evidence is not known to be checked. */
+  verified?: boolean;
   ambiguous: boolean;
   seq: number;
-  history: (Decision & {seq: number; actor: string; at: string; revision: string; evidence: string})[];
+  history: (Decision & {seq: number; actor: string; at: string; revision: string; evidence: string; historical?: boolean})[];
+  /** The reading of a service that projects decisions; absent from an older one. */
+  active?: boolean;
+  evidence_status?: EvidenceStatus;
+  current_decision?: CurrentDecision | null;
+  applicable_decision?: CurrentDecision | null;
+  scope_match?: ScopeMatch;
+  requested_scope?: string | null;
+  review_reasons?: ReviewReason[];
+}
+/** An issue as a draft check names it, for comparing a draft against what is in force: the reading
+ * without the record of how it came to be decided — save for the latest ruling once it is no longer
+ * in force, which rides along marked `historical`. */
+export type RuleStanding = Pick<Issue, 'issue_id' | 'topic' | 'text' | 'status' | 'stale' | 'ambiguous' | 'active'
+  | 'change' | 'evidence_status' | 'current_decision' | 'applicable_decision' | 'scope_match' | 'review_reasons' | 'occurrences'>
+  & { decision?: Pick<Issue['history'][number], 'seq' | 'conclusion' | 'reason' | 'scope' | 'actor' | 'at'> & { historical?: boolean } };
+export interface RuleCandidate {
+  issue_id: string;
+  path: string;
+  line: number;
 }
 export interface AuditReport {
   revision: string;
@@ -124,11 +208,17 @@ export interface AuditReport {
   skipped: number;
   /** The draft a sample was replayed from; a live check has none. */
   sample?: string;
+  /** What the check was made against, as a rule asked at the same moment would be told. */
+  snapshot?: ReadingSnapshot;
+  /** The issues the passages were matched to, as they stand; a candidate to compare against, never a finding. */
+  rules?: Record<string, RuleStanding>;
   rows: {
     kind: 'new' | 'existing' | 'consistent' | 'change' | 'unknown'; title: string; claim: string;
     /** What the service itself says of a passage is named by `reason_code`, so that the page can say
      * it in the reader's language; a reason the model wrote is kept as it came. */
     reason: string; reason_code?: string; sources: SourceRef[];
+    /** The current issues standing where the passage was matched in the wiki. */
+    rule_candidates?: RuleCandidate[];
   }[];
 }
 export interface ConflictsResponse {
@@ -140,6 +230,8 @@ export interface ConflictsResponse {
   rollback: boolean;
   historical: boolean;
   decision_version: number;
+  /** What the list was read from; absent from an older service. */
+  snapshot?: ReadingSnapshot;
   issues: Issue[];
   summary: Record<Change, number>;
   issue_count: number;
@@ -155,6 +247,20 @@ export interface SearchHit {
   text: string;
 }
 
+/** The wiki's revision, and from a newer service the newest decision's number beside it. */
+export interface WikiRevision {
+  revision: string;
+  decision_seq?: number;
+}
+
+/** A line a search returned that is where a current issue stands, with the issues standing there. */
+export interface RuleRef {
+  path: string;
+  /** The line of the page's markdown, counted from 1. */
+  line: number;
+  issue_ids: string[];
+}
+
 export interface SearchResult {
   /** Every page with a match, in its path, name or text. */
   pages: string[];
@@ -162,6 +268,10 @@ export interface SearchResult {
   hits: SearchHit[];
   /** True when matching lines were left out. */
   truncated: boolean;
+  /** The returned lines that are a rule's place; a page listed by name alone has none. */
+  rule_refs?: RuleRef[];
+  /** What the search was read from; absent from an older service or a static sample. */
+  snapshot?: ReadingSnapshot;
 }
 
 export interface HistoryCommit {
@@ -351,7 +461,7 @@ export interface McpStanding {
   public_url: McpField & { value: string };
   read: McpField;
   operate: McpField;
-  examples: { cursor: string; claude: string; python: string };
+  examples: { cursor: string; claude: string; python: string; rule?: string };
 }
 
 /** One registered notification target as the page shows it: its alias, what it takes, its
@@ -391,6 +501,48 @@ export interface McpForm {
   value?: string | null;
   generate?: boolean;
   clear?: boolean;
+}
+
+/** An issue as an answer event carries it: where it stands and what it says, with the decision in
+ * force beside the latest record of handling — which is history (`historical`) once it is no longer
+ * in force. */
+export interface CarriedIssue {
+  issue_id: string;
+  topic: string[];
+  text: string;
+  status: Status;
+  stale: boolean;
+  active?: boolean;
+  ambiguous?: boolean;
+  evidence_status?: EvidenceStatus;
+  current_decision?: CurrentDecision | null;
+  paths: string[];
+  /** Absent from a turn as the browser keeps it: a passage of a source is not stored. */
+  sources?: (Pick<SourceRef, 'doc_slug' | 'title' | 'url'> & { quote?: string; source_line?: number | null; approximate?: boolean })[];
+  decision?: Decision & { seq: number; actor: string; at: string; historical?: boolean };
+}
+/** What an answer was said from, as its final event carries it. The issues are the ones on the pages
+ * the answer itself names — not every source the retrieval saw — and they are as they stood when
+ * the answer was generated. */
+export interface AnswerBasis {
+  snapshot?: ReadingSnapshot;
+  conflicts?: CarriedIssue[];
+  decisions?: CarriedIssue[];
+  knowledge_revision?: string;
+  build_run_id?: string | null;
+  decision_version?: string;
+  verification_status?: EvidenceStatus;
+  /** True when the model answered that the wiki holds nothing on the question — said by the service,
+   * which decides it for every entrance. Absent from an older service's events. */
+  unanswered?: boolean;
+}
+/** Where the evidence of those issues is written, as an agent's ticket carries it beside `sources`. */
+export interface SourceDetail {
+  doc_slug: string;
+  title?: string;
+  source_line?: number | null;
+  quote?: string;
+  approximate?: boolean;
 }
 
 export interface StreamEvent {
@@ -527,7 +679,14 @@ export const api = {
 
   getWikiTree: () => request<WikiTree>('/api/wiki/tree'),
 
-  getWikiRevision: () => request<{ revision: string }>('/api/wiki/revision'),
+  /** What the wiki is at, and — from a service that keeps decisions — the newest decision's number:
+   * a decision alone moves that number, and what a page shows is then asked for again. */
+  getWikiRevision: () => request<WikiRevision>('/api/wiki/revision'),
+
+  /** One issue asked about as a rule, read alone (no model): what is in force, whether it covers
+   * `scope`, what stands in the way, and the evidence. */
+  getRule: (issueId: string, scope?: string) =>
+    request<RuleContext>('/api/wiki/rules/' + encodeURIComponent(issueId) + (scope ? '?scope=' + encodeURIComponent(scope) : '')),
 
   getConflicts: (revision?: string) => request<ConflictsResponse>('/api/wiki/conflicts' +
     (revision ? '?revision=' + encodeURIComponent(revision) : '')),

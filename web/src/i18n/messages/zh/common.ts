@@ -57,6 +57,7 @@ export const common = {
     returned: '再次出现',
     removed: '− 已消除',
     missing: '本版未检出',
+    index_migrated: '索引迁移',
   },
   /** 一个议题的处理状态。 */
   issueStatus: {

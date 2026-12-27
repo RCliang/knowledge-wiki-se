@@ -60,6 +60,7 @@ export const common: TranslationOf<typeof zhCommon> = {
     returned: 'Came back',
     removed: '− Resolved',
     missing: 'Not detected in this release',
+    index_migrated: 'Moved out of the index',
   },
   /** Where handling an issue stands. */
   issueStatus: {

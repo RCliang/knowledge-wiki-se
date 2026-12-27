@@ -22,8 +22,8 @@ from test_pipeline_e2e import ScriptedLLM, _resp, the_question
 from test_question_answering import Held, Recorder, service
 
 READ, OPERATE = "read-token-0123456789", "operate-token-0123456789"
-TOOLS = ["ask_question", "get_answer", "search_wiki", "read_wiki_page", "list_conflicts", "get_wiki_status",
-         "list_runs", "get_run", "start_build", "sync_feishu"]
+TOOLS = ["ask_question", "get_answer", "search_wiki", "read_wiki_page", "list_conflicts", "get_rule_context",
+         "get_wiki_status", "list_runs", "get_run", "start_build", "sync_feishu"]
 MODERN = "2026-07-28"  # the protocol where each request carries what it is itself
 RPC = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 

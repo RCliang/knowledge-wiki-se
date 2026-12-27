@@ -161,11 +161,13 @@ async def serving(tmp_path, model, built=True, **options):
 
 async def feishu_sends(app, what):
     """Feishu hands over one message event through the SDK's dispatcher; returns when the bot is done
-    with it."""
+    with it. What is waited for is that one more message has been dealt with since, not that the
+    count passed through exactly one more value: a message waiting behind this one is dealt with in
+    the same breath, and a check that pauses can miss the value in between."""
     bot = app.state.bot
     dealt = bot.dealt
     bot.transport.handler._do_without_validation(json.dumps(what).encode("utf-8"))
-    await until(lambda: bot.dealt == dealt + 1)
+    await until(lambda: bot.dealt > dealt)
 
 
 class Recording(ScriptedLLM):
